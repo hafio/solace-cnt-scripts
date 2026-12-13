@@ -31,7 +31,13 @@ scripts/dev.ps1 build      # Windows -- the host's target
 `build` emits `dist/solace-util-<os>-<arch>` (Windows gets a `.exe` suffix). `TARGET_OS` and
 `TARGET_ARCH` pick the target; unset means the host. `dist` cross-compiles all four release
 targets -- linux/amd64, linux/arm64, darwin/arm64, windows/amd64 -- in one go. Both build
-with `CGO_ENABLED=0 -trimpath -ldflags '-s -w -X solace/internal/cli.version=<version>'`.
+with `CGO_ENABLED=0 -trimpath` and `-ldflags '-s -w -X <a> -X <b>'`, where `<a>` is
+`solace/internal/cli.version=<version>` and `<b>` is
+`github.com/hafio/go-deploy-utility/internal/libver.value=<libver>`.
+
+`<libver>` is the shared module's version from `go list -m`: the pinned tag in `go.mod`, or
+`devel` when `go.work` replaces the module with a local checkout. It is computed once per
+run, and the linker ignores it until the binary links `internal/libver`.
 
 `<version>` is `git describe --tags --dirty --always`: on a tag push HEAD is exactly
 the pushed tag, so a release binary reports e.g. `v1.2.3`, matching the GitHub

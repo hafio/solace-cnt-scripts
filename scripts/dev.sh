@@ -129,13 +129,24 @@ task_regen() {
 # build_one <os> <arch> -- compile the CLI for one target into dist/. The
 # target lands in the binary name because the release job merges every leg
 # with merge-multiple: identical names would silently overwrite.
+#
+# LIBVER stamps the go-deploy-utility version the binary was built against: the
+# pinned tag, or "devel" when go.work replaces the module with a checkout (or
+# go list fails). Computed on the first build in a run, so dist asks once. The
+# linker ignores the -X until the binary links that package. Reset here so a
+# LIBVER in the caller's environment never reaches the ldflags.
+LIBVER=""
 build_one() {
   local os=$1 arch=$2 out="${DIST_DIR}/${BIN_NAME}-$1-$2"
+  if [[ -z "${LIBVER:-}" ]]; then
+    LIBVER="$(go list -m -f '{{if .Replace}}devel{{else}}{{.Version}}{{end}}' github.com/hafio/go-deploy-utility 2>/dev/null || true)"
+    [[ -z "${LIBVER}" ]] && LIBVER="devel"
+  fi
   [[ "${os}" == "windows" ]] && out="${out}.exe"
   mkdir -p "${DIST_DIR}"
   step "  ${os}/${arch}"
   CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
-    cap go build -trimpath -ldflags "-s -w -X solace/internal/cli.version=${VERSION}" -o "${out}" .
+    cap go build -trimpath -ldflags "-s -w -X solace/internal/cli.version=${VERSION} -X github.com/hafio/go-deploy-utility/internal/libver.value=${LIBVER}" -o "${out}" .
 }
 
 # CI sets TARGET_OS/TARGET_ARCH (from the BUILD_TARGETS repo variable); unset

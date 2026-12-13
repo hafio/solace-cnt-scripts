@@ -8,9 +8,9 @@ services:
     restart: always
     privileged: false
     cap_drop:
-      - ALL
+    - ALL
     security_opt:
-      - no-new-privileges=true
+    - no-new-privileges=true
     cpuset: "0-1"
     mem_limit: 6898m
     shm_size: 2g

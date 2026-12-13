@@ -168,7 +168,16 @@ function Task-regen {
 # Build-One compiles the CLI for one target into dist/. The target lands in the
 # binary name because the release job merges every leg with merge-multiple:
 # identical names would silently overwrite.
+# LibVer stamps the go-deploy-utility version the binary was built against: the
+# pinned tag, or "devel" when go.work replaces the module with a checkout (or
+# go list fails). Computed on the first build in a run, so dist asks once. The
+# linker ignores the -X until the binary links that package.
+$script:LibVer = $null
 function Build-One($os, $arch) {
+  if (-not $script:LibVer) {
+    $script:LibVer = (& go list -m -f '{{if .Replace}}devel{{else}}{{.Version}}{{end}}' github.com/hafio/go-deploy-utility 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $script:LibVer) { $script:LibVer = 'devel' }
+  }
   $out = Join-Path $DistDir "$BinName-$os-$arch"
   if ($os -eq 'windows') { $out = "$out.exe" }
   if (-not (Test-Path $DistDir)) { New-Item -ItemType Directory -Path $DistDir | Out-Null }
@@ -176,7 +185,7 @@ function Build-One($os, $arch) {
   $oldGoos = $env:GOOS; $oldGoarch = $env:GOARCH; $oldCgo = $env:CGO_ENABLED
   $env:CGO_ENABLED = '0'; $env:GOOS = $os; $env:GOARCH = $arch
   try {
-    return (Cap go build -trimpath -ldflags "-s -w -X solace/internal/cli.version=$Version" -o $out .)
+    return (Cap go build -trimpath -ldflags "-s -w -X solace/internal/cli.version=$Version -X github.com/hafio/go-deploy-utility/internal/libver.value=$($script:LibVer)" -o $out .)
   } finally {
     $env:GOOS = $oldGoos; $env:GOARCH = $oldGoarch; $env:CGO_ENABLED = $oldCgo
   }
