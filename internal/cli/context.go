@@ -147,7 +147,11 @@ type App struct {
 // so config errors surface before any work, and help still works without a valid
 // env (cobra skips PreRun for --help). By then a.Platform is settled, which is
 // what config.Load needs to scope its defaults and validation. cmd is the command
-// about to run: announceCommands needs it to stay quiet where nothing executes.
+// about to run: announceCommands needs it to stay quiet where nothing executes, and it
+// decides the check -- the full one (config.Load) for validate, deploy and generate,
+// the light one (config.LoadLight) for every other command, which needs only the keys it
+// uses. A broker command on the light check still needs the broker named
+// (config.Config.RequireBrokerTarget), refused here, before any prompt.
 func (a *App) load(cmd *cobra.Command) error {
 	path, err := config.ResolveEnvPath(a.BaseDir, a.EnvName)
 	if err != nil {
@@ -159,12 +163,24 @@ func (a *App) load(cmd *cobra.Command) error {
 	// The operator's --allow-command approvals go in here, before Validate runs
 	// inside Load, so the execution guard sees the same allowlist the executors
 	// will. Passing them as an argument is what keeps them out of the schema.
-	cfg, err := config.Load(path, a.Platform, a.AllowCommand...)
+	full := needsFullEnv(cmd)
+	loadEnv := config.LoadLight
+	if full {
+		loadEnv = config.Load
+	}
+	cfg, err := loadEnv(path, a.Platform, a.AllowCommand...)
 	if err != nil {
 		return err
 	}
+	if !full && underBroker(cmd) {
+		if err := cfg.RequireBrokerTarget(a.Platform); err != nil {
+			return err
+		}
+	}
 	a.Cfg = cfg
-	a.fillStandaloneNodeName()
+	if err := a.fillStandaloneNodeName(full); err != nil {
+		return err
+	}
 	if a.NewRunner != nil {
 		// A test-supplied runner: it does not execute, so there are no binaries
 		// worth resolving and announcing.
@@ -193,9 +209,13 @@ func (a *App) load(cmd *cobra.Command) error {
 // operator names the pods off kubernetes.name), and HA keeps all three names mandatory
 // at load, because each one keys a group-table entry every host renders and no host
 // knows another machine's name -- see config.FillStandaloneNodeName.
-func (a *App) fillStandaloneNodeName() {
+//
+// full is the full check: a host name taken as the routername is then held to the
+// node-name rule the file's own would be (config.Config.CheckFilledNodeName), and a host
+// whose name breaks it has to state redundancy.primary.name.
+func (a *App) fillStandaloneNodeName(full bool) error {
 	if !a.Platform.IsContainer() {
-		return
+		return nil
 	}
 	name, err := a.hostname()
 	if err != nil {
@@ -203,11 +223,18 @@ func (a *App) fillStandaloneNodeName() {
 		// the render simply carries an empty routername. Say so rather than failing a
 		// command that may not need it.
 		warn("cannot read this host's name for the broker's routername: %v", err)
-		return
+		return nil
 	}
-	if a.Cfg.FillStandaloneNodeName(name) {
-		step("routername not configured; using this host's name: %s", name)
+	if !a.Cfg.FillStandaloneNodeName(name) {
+		return nil
 	}
+	if full {
+		if err := a.Cfg.CheckFilledNodeName(); err != nil {
+			return err
+		}
+	}
+	step("routername not configured; using this host's name: %s", name)
+	return nil
 }
 
 // hostname reads this host's name through the App's seam, defaulting to os.Hostname.
@@ -269,10 +296,10 @@ func (a *App) announceKubeContext() {
 // runs -- so the information sits with `==> env file:` in the preamble instead of
 // repeating itself between report lines on every call.
 //
-// The set is exactly the four fields the execution guard exists for (kubernetes.command,
-// docker.command, podman.command, docker.compose), read through their guarded accessors:
-// those are the binaries CONFIG TEXT chose, which is the whole reason their location is
-// worth showing. The tool's own fixed helpers (mkdir, chown, rm, sh, systemctl) were
+// The set is exactly the command lines the execution guard exists for (the cluster CLI
+// of kubernetes.cli, the engine of docker.cli or podman, and docker.compose), read
+// through their guarded accessors: those are the binaries CONFIG TEXT chose, which is
+// the whole reason their location is worth showing. The tool's own fixed helpers (mkdir, chown, rm, sh, systemctl) were
 // chosen here, not by an env file, so they are announced only under --verbose.
 //
 // It never fails. A name that resolves nowhere is skipped silently: this is a report,

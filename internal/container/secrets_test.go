@@ -314,13 +314,11 @@ func certCreate(rr *capRunner, name string) (capCall, bool) {
 
 // TestDeployPodmanLoadsTheBundleIntoTheStore covers podman's whole delivery: the
 // bundle goes into podman's secret store on stdin with no label, the
-// unit mounts it from there, and nothing lands on the host -- not even with a
-// baseDir configured, which is where earlier builds wrote it.
+// unit mounts it from there, and nothing lands on the host beside the unit.
 func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	want := certFixture(t, cfg)
 	cfg.Podman.QuadletDir = t.TempDir()
-	cfg.Podman.BaseDir = t.TempDir()
 
 	m, rr, _ := newCapMgr(cfg, config.Podman)
 	m.Geteuid = func() int { return -1 }
@@ -358,7 +356,7 @@ func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 		}
 	}
 
-	unit, err := os.ReadFile(filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Container.Name+".container"))
+	unit, err := os.ReadFile(filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Name+".container"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,8 +366,8 @@ func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 	if strings.Contains(string(unit), "PRIVATE KEY") {
 		t.Error("the unit must reference the secret, not carry it")
 	}
-	if entries, err := os.ReadDir(cfg.Podman.BaseDir); err != nil || len(entries) != 0 {
-		t.Errorf("nothing may be written to podman.baseDir any more: %v %v", entries, err)
+	if entries, err := os.ReadDir(cfg.Podman.QuadletDir); err != nil || len(entries) != 1 {
+		t.Errorf("the unit is the one file a deploy writes to the host: %v %v", entries, err)
 	}
 }
 
@@ -421,7 +419,7 @@ func TestDeployPodmanFailsBeforeWritingAnythingOnABadCert(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err == nil {
 		t.Fatal("Deploy must fail when the certificate cannot be read")
 	}
-	unit := filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Container.Name+".container")
+	unit := filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Name+".container")
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
 		t.Error("no quadlet unit may be written when the certificate cannot be read")
 	}
@@ -461,7 +459,7 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			want := certFixture(t, cfg)
 			cfg.Podman.QuadletDir = t.TempDir()
 			// The unit is already current, so the label is the only possible trigger.
-			unit := filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Container.Name+".container")
+			unit := filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Name+".container")
 			if err := os.WriteFile(unit, render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -481,7 +479,7 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			if err := m.Deploy(context.Background(), config.Primary); err != nil {
 				t.Fatalf("Deploy: %v", err)
 			}
-			restarted := hasCall(rr, "systemctl", withUser(cfg, "restart", cfg.Podman.Container.Name+".service"))
+			restarted := hasCall(rr, "systemctl", withUser(cfg, "restart", cfg.Podman.Name+".service"))
 			if asked != tc.wantAsked || restarted != tc.wantAsked {
 				t.Errorf("asked=%t restarted=%t, want both %t:\n%+v", asked, restarted, tc.wantAsked, rr.calls)
 			}
@@ -665,124 +663,12 @@ func TestCertSecretRemovalFailureIsFatal(t *testing.T) {
 	}
 }
 
-// writeLegacyBundle puts a file where earlier builds wrote podman's bundle.
-func writeLegacyBundle(t *testing.T, cfg *config.Config) string {
-	t.Helper()
-	cfg.Podman.BaseDir = t.TempDir()
-	path := filepath.FromSlash(render.ServerCertBundlePath(cfg))
-	if err := os.WriteFile(path, []byte("-----BEGIN PRIVATE KEY-----\nOLD\n-----END PRIVATE KEY-----\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-// TestLegacyBundleIsRemovedOnDeployAndRemove: a host an earlier build deployed holds
-// the private key as <baseDir>/<name>-tls-servercertificate.pem. Upgrading must not
-// leave it there, so deploy (once the new unit no longer names it) and remove both
-// delete it -- with or without TLS still configured, since the file outlives that
-// setting -- and leave the directory itself, which may hold other brokers' files.
-func TestLegacyBundleIsRemovedOnDeployAndRemove(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		tls  bool
-		run  func(*Manager) error
-	}{
-		{"deploy", true, func(m *Manager) error { return m.Deploy(context.Background(), config.Primary) }},
-		{"remove", true, func(m *Manager) error { return m.Delete(context.Background(), false) }},
-		{"remove without tls", false, func(m *Manager) error { return m.Delete(context.Background(), false) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := ctrCfg(config.Podman, "false")
-			if tc.tls {
-				certFixture(t, cfg)
-			}
-			cfg.Podman.QuadletDir = t.TempDir()
-			path := writeLegacyBundle(t, cfg)
-			m, _, buf := newCapMgr(cfg, config.Podman)
-			m.Geteuid = func() int { return -1 }
-			if err := tc.run(m); err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Errorf("the legacy bundle holds a private key and must not survive %s", tc.name)
-			}
-			if _, err := os.Stat(cfg.Podman.BaseDir); err != nil {
-				t.Errorf("podman.baseDir itself must be left in place: %v", err)
-			}
-			if !strings.Contains(buf.String(), "removed legacy server certificate bundle") {
-				t.Errorf("the removal should be reported:\n%s", buf.String())
-			}
-		})
-	}
-}
-
-// TestDeletePodmanToleratesAMissingBundle covers the normal case after the upgrade:
-// no legacy file under a configured baseDir, or no baseDir at all.
-func TestDeletePodmanToleratesAMissingBundle(t *testing.T) {
-	for _, base := range []string{t.TempDir(), ""} {
-		cfg := ctrCfg(config.Podman, "false")
-		cfg.Podman.QuadletDir = t.TempDir()
-		cfg.Podman.BaseDir = base
-		certFixture(t, cfg)
-
-		m, _, buf := newCapMgr(cfg, config.Podman)
-		m.Geteuid = func() int { return -1 }
-		if err := m.Delete(context.Background(), false); err != nil {
-			t.Errorf("baseDir=%q: a missing legacy bundle must not fail the teardown: %v", base, err)
-		}
-		if strings.Contains(buf.String(), "legacy") {
-			t.Errorf("baseDir=%q: nothing to remove, so nothing to say:\n%s", base, buf.String())
-		}
-	}
-}
-
-// TestLegacyBundleRemovalFailureIsFatal covers the delete's error path on both
-// commands. A non-empty directory standing where the file belongs is the cheapest
-// way to make os.Remove fail without depending on permissions, which differ across
-// the OSes this suite runs on. Remove still attempts the store secrets.
-func TestLegacyBundleRemovalFailureIsFatal(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		run  func(*Manager) error
-	}{
-		{"deploy", func(m *Manager) error { return m.Deploy(context.Background(), config.Primary) }},
-		{"remove", func(m *Manager) error { return m.Delete(context.Background(), false) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := ctrCfg(config.Podman, "false")
-			certFixture(t, cfg)
-			cfg.Podman.QuadletDir = t.TempDir()
-			cfg.Podman.BaseDir = t.TempDir()
-			path := filepath.FromSlash(render.ServerCertBundlePath(cfg))
-			if err := os.MkdirAll(filepath.Join(path, "occupied"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			m, rr, _ := newCapMgr(cfg, config.Podman)
-			m.Geteuid = func() int { return -1 }
-			err := tc.run(m)
-			if err == nil {
-				t.Fatalf("%s must fail when the legacy bundle cannot be removed", tc.name)
-			}
-			for _, want := range []string{"legacy server certificate bundle", "PRIVATE KEY", path} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q must say %q", err, want)
-				}
-			}
-			if tc.name == "remove" &&
-				!hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-tls-servercertificate"}) {
-				t.Errorf("remove must still clear the store secrets:\n%+v", rr.calls)
-			}
-		})
-	}
-}
-
 // TestDryRunNeedsNoCertificateOnDisk is the previewability guarantee, one level up
 // from the pre-shared key's: a preview must work before any certificate exists, show
 // the store write, probe nothing and write nothing.
 func TestDryRunNeedsNoCertificateOnDisk(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
-	cfg.Podman.BaseDir = t.TempDir()
 	cfg.TLS.CertKey = filepath.Join(t.TempDir(), "absent.key")
 	cfg.TLS.Cert = filepath.Join(t.TempDir(), "absent.crt")
 
@@ -797,39 +683,8 @@ func TestDryRunNeedsNoCertificateOnDisk(t *testing.T) {
 	if strings.Contains(out, "PRIVATE KEY") || strings.Contains(out, "secret inspect") {
 		t.Errorf("a preview must not print key material or probe the store:\n%s", out)
 	}
-	if entries, err := os.ReadDir(cfg.Podman.BaseDir); err != nil || len(entries) != 0 {
+	if entries, err := os.ReadDir(cfg.Podman.QuadletDir); err != nil || len(entries) != 0 {
 		t.Errorf("a dry-run must write nothing: %v %v", entries, err)
-	}
-}
-
-// TestEchoPreviewsTheLegacyBundleRemoval covers the dry-run half of the clean-up on
-// both commands: a preview says what it would remove and removes nothing. A dry-run
-// that actually deleted a private key is the mistake worth a test of its own.
-func TestEchoPreviewsTheLegacyBundleRemoval(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		run  func(*Manager) error
-	}{
-		{"deploy", func(m *Manager) error { return m.Deploy(context.Background(), config.Primary) }},
-		{"remove", func(m *Manager) error { return m.Delete(context.Background(), false) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := ctrCfg(config.Podman, "false")
-			certFixture(t, cfg)
-			cfg.Podman.QuadletDir = t.TempDir()
-			path := writeLegacyBundle(t, cfg)
-
-			m, buf := newEchoMgr(cfg, config.Podman)
-			if err := tc.run(m); err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			if !strings.Contains(buf.String(), "would remove legacy server certificate bundle") {
-				t.Errorf("the preview should say it would remove the legacy bundle:\n%s", buf.String())
-			}
-			if _, err := os.Stat(path); err != nil {
-				t.Errorf("a dry-run must not delete the legacy bundle: %v", err)
-			}
-		})
 	}
 }
 

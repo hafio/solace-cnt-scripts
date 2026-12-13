@@ -193,7 +193,7 @@ func TestComposeSecretEnvNamesCannotBeSystemVars(t *testing.T) {
 
 	for _, name := range hostile {
 		cfg := ctrCfg(config.Docker, "true")
-		cfg.Docker.Container.Name = name
+		cfg.Docker.Name = name
 		cfg.SEMP.AdditionalUsers = []config.AdditionalUser{
 			{Username: name + "-x", Password: "p", AccessLevel: "read-only"},
 		}
@@ -213,7 +213,7 @@ func TestComposeSecretEnvNamesCannotBeSystemVars(t *testing.T) {
 			varName, _, _ := strings.Cut(pair, "=")
 			for _, bad := range hostile {
 				if strings.EqualFold(varName, bad) {
-					t.Errorf("container.name %q produced the child variable %q, which the loader reads", name, varName)
+					t.Errorf("docker.name %q produced the child variable %q, which the loader reads", name, varName)
 				}
 			}
 			// The structural reason it cannot: a fixed literal suffix always

@@ -12,23 +12,38 @@
 #
 # EVERY key the schema accepts appears below. A commented-out key is optional and shows
 # the default that applies when omitted. Decoding is strict: an unknown or misspelled
-# key is a hard error.
+# key is a hard error naming the key and its line. A file written for an earlier
+# release is converted by hand with docs/migration.md.
+#
+# validate, deploy and generate read the whole file. Every other command needs only the
+# keys it uses: a broker command on Kubernetes needs kubernetes.name and namespace.
 
 # timezone: Asia/Singapore          # omitted -> the broker keeps the image default
 
 image:
-  repo: solace-pubsub-standard      # mandatory
-  tag: "10.26.0.8755"               # mandatory
-  registry: registry.example.com    # optional prefix; omit for docker.io
+  registry: registry.example.com    # the registry host alone, with an optional :port;
+                                    # omit for docker.io. A path goes in name
+  name: solace-pubsub-standard      # mandatory: the repository path
+  tag: "10.26.0.8755"               # mandatory: a release tag. A digest is refused
   user: repo-user                   # registry login: Kubernetes builds the pull secret,
   pass: CHANGE-ME-registry          # docker/podman run `<runtime> login`. secret
+  # userEnv: SOLACE_REGISTRY_USER   # ...or name the variable holding it instead
   # passEnv: SOLACE_REGISTRY_PASS   # ...or name the variable holding it instead
+
+# extraHosts:                       # docker and podman only: entries written to the
+                                    # container's /etc/hosts. Refused on Kubernetes,
+                                    # where the operator's resource has no field for
+                                    # them -- resolve the names in the cluster's DNS
+#   - ip: 10.0.0.21                 # an IPv4 or IPv6 literal, or host-gateway (podman
+                                    # needs 5.3 or later for these)
+#     hostnames:
+#       - mq1.internal              # each name once across the whole list
 
 # scaling: omit to take platform defaults. maxConnections is the Solace scaling tier and
 # FIXES how many cores the broker gets on every platform -- there is no cpu COUNT key in
 # this schema. It must be exactly one of the five values below; a value between tiers is
 # rejected, not rounded. Memory is the tier's default and stays overridable, and on docker
-# and podman so is WHICH cores (<docker|podman>.container.cpuset).
+# and podman so is WHICH cores (<docker|podman>.resources.cpuset).
 #
 # Every key below is ALSO settable under the broker setting name this tool emits for it
 # (e.g. `system_scaling_maxconnectioncount` for maxConnections) -- see docs/configuration.md
@@ -57,32 +72,39 @@ image:
 # built-in users are `admin` and `monitor` on every platform, which is the broker's own
 # naming and what the Kubernetes operator requires.
 semp:
-  adminPass: CHANGE-ME-admin        # secret. Mandatory on docker/podman; on
-                                    # Kubernetes, unset means kubernetes.adminSecret
-                                    # is referenced, or the operator generates one
+  adminPass: CHANGE-ME-admin        # secret. Mandatory on docker/podman. On Kubernetes
+                                    # this tool builds <kubernetes.name>-admin from it;
+                                    # unset, kubernetes.secrets.credentials.existing is
+                                    # referenced, or the operator generates one
   # adminPassEnv: SOLACE_ADMIN_PASS # ...or name the variable holding it instead
   monitorPass: CHANGE-ME-monitor    # Kubernetes monitor user. secret; needs adminPass
   # monitorPassEnv: SOLACE_MON_PASS # ...or name the variable holding it instead
   # additionalUsers:                # extra CLI users beyond admin/monitor. Every field
-  #   - username: appuser           # is required; password takes the same
-  #     accessLevel: read-only      # literal-or-passwordEnv choice as above
-  #     password: CHANGE-ME-appuser # accessLevel: none | read-only | mesh-manager |
-  #   - username: rouser            #   read-write | admin
-  #     accessLevel: mesh-manager   # Created at boot on every platform. Username must
-  #     passwordEnv: SOLACE_ROPASS  # start with a letter or _, 1-32 chars; on Kubernetes
-                                    # no . or - either (they ride the pod ENVIRONMENT
-                                    # there, from <kubernetes.name>-additional-users --
-                                    # the CRD cannot mount a Secret as files)
+                                    # is required; password takes the same
+                                    # literal-or-passwordEnv choice as above.
+                                    # accessLevel: none | read-only | mesh-manager |
+                                    # read-write | admin. Created at boot on every
+                                    # platform. Username: a lower-case letter, then
+                                    # lower-case letters, digits, - and ., 1-32 chars;
+                                    # on Kubernetes no . or - either (they ride the pod
+                                    # ENVIRONMENT there, from the Secret
+                                    # <kubernetes.name>-additional-users)
+  # - username: appuser
+  #   accessLevel: read-only
+  #   password: CHANGE-ME-appuser
+  # - username: rouser
+  #   accessLevel: mesh-manager
+  #   passwordEnv: SOLACE_ROPASS
 
 tls:                                # uncomment cert+certKey together once you have a
                                     # real pair: `broker generate` and `broker deploy`
-                                    # build the TLS Secret from these files.
+                                    # build the TLS Secret from these files, named
+                                    # <kubernetes.name>-tls on Kubernetes.
                                     #
                                     # Leave them out to use a Secret that already
-                                    # exists -- name it in kubernetes.tlsServerSecret
+                                    # exists -- name it in kubernetes.secrets.tls.existing
                                     # and nothing here reads a certificate at all.
-                                    # Kubernetes names the built Secret after
-                                    # kubernetes.tlsServerSecret, or <name>-tls
+                                    # Both at once is refused.
                                     #
                                     # HOST paths. A relative one resolves against THIS
                                     # FILE's directory; an absolute one is used as-is
@@ -96,17 +118,23 @@ tls:                                # uncomment cert+certKey together once you h
                                     # an unencrypted key
   # certPassphraseEnv: SOLACE_TLS_PASS   # ...or name the variable holding it instead
   # cas:                            # the CA chain presented after cert, in order;
-  #   - certs/intermediate.crt      # trusted CAs are broker.domainCerts instead
+  # - certs/intermediate.crt        # trusted CAs are broker.domainCerts instead
 
 # The HA group: whether there is one, who is in it, and the key its members
 # authenticate to each other with. Omitting `enabled` means false -- HA provisions three
 # brokers, so it is opted into rather than inherited.
 redundancy:
   enabled: true
+  # sameHost: false                 # docker/podman: true runs all three nodes on this
+                                    # one host as <name>-primary, -backup and -monitor
+                                    # (a test bed, not a resilient group); <name>-monitor
+                                    # must stay within 63 characters
   primary:
-    name: solace-primary            # the broker's routername. MANDATORY on containers in
-                                    # HA; in standalone it is optional and this host's own
-                                    # hostname is used when omitted
+    name: solace-primary            # the broker's routername: lower-case letters,
+                                    # digits, - and . only. MANDATORY on containers in
+                                    # HA; in standalone it is optional and this host's
+                                    # own hostname is used when omitted -- unless that
+                                    # name breaks the rule, when it must be stated
     addr: 10.0.0.11                 # IP or resolvable name; mandatory on containers in HA.
                                     # Also how a host identifies ITSELF when its hostname
                                     # matches no name above -- the cloud case, where the
@@ -136,7 +164,8 @@ redundancy:
 #   cliScriptsDir: cli               # the only folder cli-script/shell-script read; a
 #                                    # relative one resolves against THIS FILE's directory
 #   hostDiagnosticDir: diag-configs  # local folder for gathered diagnostics
-#   productKeys: []                  # `broker configure product-keys`
+#   productKeys:                     # `broker configure product-keys`
+#   - CHANGE-ME-product-key
 #   domainCerts:                     # HOST paths. A relative one resolves against THIS
 #                                    # FILE's directory; an absolute one is used as-is.
 #                                    # A leading ~ expands to the home directory of the
@@ -148,9 +177,9 @@ redundancy:
 #                                    # cannot be read fails the command before anything
 #                                    # is uploaded -- it is not skipped. Unset means no
 #                                    # directories, which is a no-op like an empty files:
-#       - /opt/solace/prod-cas       # plain path -> the default extensions cer, crt, pem
-#       - path: /opt/solace/partner-cas    # ...or a mapping, to name your own set
-#         fileExt: cer,crt,pem       # REPLACES the default for THIS dir only
+#     - /opt/solace/prod-cas         # plain path -> the default extensions cer, crt, pem
+#     - path: /opt/solace/partner-cas    # ...or a mapping, to name your own set
+#       fileExt: cer,crt,pem         # REPLACES the default for THIS dir only
 #     files: {}                      # CA-NAME: FULL host path. Use it for a certificate
 #                                    # whose derived name you do not want, or to load one
 #                                    # file out of a directory of many, e.g.
@@ -180,61 +209,71 @@ redundancy:
 #
 # replication:
 #   sites:                          # exactly 2
-#     - virtualRouterName: "v:tuas9csol1"   # the site's KEY: what activeAt references,
+#   - virtualRouterName: "v:tuas9csol1"   # the site's KEY: what activeAt references,
 #                                   # and the operand the MATE is given as
 #                                   # `replication mate virtual-router-name`. Mandatory,
 #                                   # never derived. QUOTE IT -- the colon
-#       routerNames: [tuas9csol1]   # what this broker ANSWERS TO, matched against its
-#                                   # own `show router-name`. EVERY node of the site's
+#     routerNames:                  # what this broker ANSWERS TO, matched against its
+#     - tuas9csol1                  # own `show router-name`. EVERY node of the site's
 #                                   # HA group, so a backup node also finds itself
-#       endpoints:                  # how the OTHER BROKER dials this one -- never
+#     endpoints:                    # how the OTHER BROKER dials this one -- never
 #                                   # dialled by this tool. At most 2 per transport;
 #                                   # an omitted transport means plainText
-#         - { host: 10.160.132.1, port: 55555 }
-#         - { host: 10.160.132.1, port: 55003, transport: compressed }
-#         - { host: 10.160.132.1, port: 55443, transport: ssl }
-#       via:                        # how THIS TOOL reaches this site when it is the
+#     - host: 10.160.132.1
+#       port: 55555
+#     - host: 10.160.132.1
+#       port: 55003
+#       transport: compressed
+#     - host: 10.160.132.1
+#       port: 55443
+#       transport: ssl
+#     via:                          # how THIS TOOL reaches this site when it is the
 #                                   # MATE. EXACTLY ONE child; the key present IS the
 #                                   # mechanism. Read only by `perform data-replication`
 #                                   # and only from the OTHER site's entry -- a broker
 #                                   # never reads its own, it uses this file's
 #                                   # kubernetes:/docker:/podman: section. Optional:
 #                                   # `configure data-replication` needs none of it
-#         kubernetes:
-#           command: kubectl        # THIS FIELD RUNS A BINARY: same rule as
-#                                   # kubernetes.command -- a bare name from
-#                                   # {kubectl, oc} followed by flags only. Carry the
-#                                   # cluster here: `kubectl --context sg`
-#           namespace: solace-sg
-#           name: solace            # the mate's PubSubPlusEventBroker name
-#     - virtualRouterName: "v:tuas8csol1"
-#       routerNames: [tuas8csol1]
-#       endpoints:
-#         - { host: 10.150.132.1, port: 55443, transport: ssl }
-#       via:
-#         semp:                     # curl, exec'd inside THIS broker's own container --
+#       kubernetes:                 # the same three client keys as the kubernetes
+#                                   # section: carry the mate's cluster here
+#         # cli: kubectl            # kubectl (the default) or oc, found on PATH
+#         # contextFile: ~/.kube/sg # the mate's kubeconfig file
+#         context: sg               # a context of that file
+#         namespace: solace-sg
+#         name: solace              # the mate's PubSubPlusEventBroker name
+#   - virtualRouterName: "v:tuas8csol1"
+#     routerNames:
+#     - tuas8csol1
+#     endpoints:
+#     - host: 10.150.132.1
+#       port: 55443
+#       transport: ssl
+#     via:
+#       semp:                       # curl, exec'd inside THIS broker's own container --
 #                                   # no second kubeconfig anywhere
-#           host: 10.150.132.1      # NOT derived from endpoints: replication runs on
+#         host: 10.150.132.1        # NOT derived from endpoints: replication runs on
 #                                   # the message backbone, so a reachable endpoint
 #                                   # proves nothing about SEMP reachability
-#           port: 1943              # 1943 with tls, 8080 without
-#           tls: true               # declared, never inferred from this broker's own
+#         port: 1943                # 1943 with tls, 8080 without
+#         tls: true                 # declared, never inferred from this broker's own
 #                                   # posture. false is allowed and WARNS: the admin
 #                                   # password then crosses a WAN in the clear
-#           # insecure: false       # skip certificate verification (self-signed mate)
-#           passEnv: SOLACE_DR_ADMIN_PASS   # exactly one of pass/passEnv/passSecret.
+#         # insecure: false         # skip certificate verification (self-signed mate)
+#         passEnv: SOLACE_DR_ADMIN_PASS   # exactly one of pass/passEnv/passSecret.
 #                                   # The username is always the broker's own admin,
 #                                   # and there is no prompt for the password
-#           # pass: ""              # secret; discouraged, this file travels
-#           # passSecret:           # a Secret read with this site's via.kubernetes
-#           #   namespace: solace-dr    # command, or this file's kubernetes.command
-#           #   name: dr-broker-admin   # the mate's admin Secret
-#           #   key: username_admin_password
+#         # pass: ""                # secret; discouraged, this file travels
+#         # passSecret:             # a Secret read with this site's via.kubernetes
+#         #   namespace: solace-dr  # keys, or this file's kubernetes section
+#         #   name: dr-broker-admin # the mate's admin Secret
+#         #   key: username_admin_password
 #   vpns:                           # listed = replication ENABLED at both sites. A VPN
 #                                   # replicating on the broker but absent here is SHUT
 #                                   # DOWN by `configure data-replication`
-#     - { name: ORDERS,   activeAt: "v:tuas9csol1" }
-#     - { name: PAYMENTS, activeAt: "v:tuas8csol1" }
+#   - name: ORDERS
+#     activeAt: "v:tuas9csol1"
+#   - name: PAYMENTS
+#     activeAt: "v:tuas8csol1"
 
 # A real env file declares only the platform(s) it targets: the CLI detects the platform
 # from which of kubernetes:/docker:/podman: is present, so an unused section must be left
@@ -242,52 +281,39 @@ redundancy:
 # prompt. An empty section still counts -- `docker: {}` is enough. All three appear here
 # only so every key has one place to look it up.
 kubernetes:
-  # command: kubectl                # the cluster CLI. A scalar is split on whitespace,
-                                    # so it can carry a profile:
-                                    # `kubectl --kubeconfig /path/.kubeconfig-dev`.
-                                    # THIS FIELD RUNS A BINARY: restricted to a bare
-                                    # name from {kubectl, oc} followed by flags only.
-                                    # A wrapper such as `microk8s kubectl` needs
-                                    # --allow-command microk8s per run.
-                                    # A leading ~ expands to the home directory of the
-                                    # user RUNNING this tool in every argument BUT the
-                                    # first -- `--kubeconfig ~/solace/kubecontext` works,
-                                    # `~/bin/kubectl` does not (the binary is a bare
-                                    # name). Same non-portability as a path key
-  name: dev-broker                  # mandatory
+  # cli: kubectl                    # the cluster CLI: kubectl (the default) or oc, found
+                                    # on PATH. A wrapper such as `microk8s kubectl` has
+                                    # no key: put a kubectl on PATH that runs it
+  # contextFile: ~/.kube/dev        # the kubeconfig file (--kubeconfig); a leading ~
+                                    # expands to the home directory of the user RUNNING
+                                    # this tool
+  # context: dev                    # a context of that file (--context)
+  name: dev-broker                  # mandatory: the PubSubPlusEventBroker name
   namespace: solace                 # mandatory
-  adminSecret: solace-admin-secret  # optional; unset derives <name>-admin when
-                                    # semp.adminPass is set. WITH adminPass, this tool
-                                    # builds the Secret (this name or the derived
-                                    # default) and removes it on teardown; WITHOUT it, a
-                                    # configured name must already exist and is only
-                                    # referenced. Neither: the operator generates
-                                    # <name>-pubsubplus-admin-creds itself
-  # tlsServerSecret: solace-tls-secret  # optional; unset derives <name>-tls when
-                                    # tls.cert/certKey are set. WITH them, this tool
-                                    # builds the Secret (this name or the derived
-                                    # default) and removes it on teardown; WITHOUT
-                                    # them a configured name must already exist (made
-                                    # by hand, or by cert-manager) and is only
-                                    # referenced -- never read, written or deleted.
-                                    # Neither: no tls block in the CR
-  imagePullSecret: solace-image-pull   # optional; unset derives <name>-image-pull
-                                    # when image.user/pass are set. WITH those
-                                    # credentials, this tool builds the Secret (this
-                                    # name or the derived default) and removes it on
-                                    # teardown; WITHOUT them, a configured name is a
-                                    # Secret that already exists and is only
-                                    # referenced -- same rule as tlsServerSecret above
+  # secrets:                        # Secrets that already exist, by name. Each kind
+                                    # is either built by this tool from the material in
+                                    # this file, under a derived name, or named here --
+                                    # never both. A Secret named here is only referenced:
+                                    # never read, written or deleted
+  #   credentials:                  # the admin and monitor passwords (and the psk);
+  #     existing: my-admin          # built as <name>-admin from semp.adminPass. Neither:
+                                    # the operator generates <name>-pubsubplus-admin-creds
+  #   tls:                          # built as <name>-tls from tls.cert/certKey
+  #     existing: my-tls
+  #   imagePull:                    # built as <name>-image-pull from image.user/pass
+  #     existing: my-pull
+  #   additionalUsers:              # built as <name>-additional-users from
+  #     existing: my-users          # semp.additionalUsers
   # imagePullPolicy: IfNotPresent   # Always | IfNotPresent | Never
   updateStrategy: automatedRolling  # automatedRolling | manualPodRestart
   serviceAccount: solace-sa         # optional
-  # securityContext:                # omitted entirely when unset. Ids are plain
-                                    # decimal 0-2147483647; "0" means the operator's
-                                    # default (1000001/1000002), or on OpenShift an
-                                    # id the SCC assigns
+  # securityContext:                # omitted entirely when unset: the operator applies
+                                    # its own 1000001/1000002. Both ids or neither, as
+                                    # plain decimals, or default on both. 0 is refused:
+                                    # the operator would read it as its default
   #   runAsUser: "1000001"
   #   fsGroup: "1000002"
-  # containerSecurity:
+  # containerSecurity:              # the same rules
   #   runAsUser: "1000001"
   #   runAsGroup: "1000002"
   storage:                          # two ways to get a data volume. Naming both is
@@ -301,154 +327,205 @@ kubernetes:
   #     backup: solace-backup-pvc   # standalone file does not deploy are ignored.
   #     monitor: solace-monitor-pvc # `broker remove --delete-data` NEVER deletes these
                                     # -- the volume may predate this broker
-  # msgNode:                        # message-node pod resources. No cpu key: CPU is
-  #   mem: 3410Mi                   # fixed by scaling.maxConnections, and setting one
-                                    # is a load-time error
+  # resources:                      # message-node pod resources. No cpu key: CPU is
+  #   memory: 3410Mi                # fixed by scaling.maxConnections. Defaults to the
+                                    # scaling tier's memory
   # operator:                       # cluster-scoped EventBroker Operator
-  #   image: solace/pubsubplus-eventbroker-operator:1.4.2   # unqualified on purpose:
-                                    # image.registry is prefixed onto it, so a mirrored
-                                    # operator needs no second registry key
+  #   image:
+  #     registry: ""                # unset: image.registry is prefixed when set, so a
+                                    # mirrored operator needs no second registry key
+  #     name: solace/pubsubplus-eventbroker-operator
+  #     tag: "1.4.2"
   #   namespace: pubsubplus-operator-system
   #   watchNamespaces: ""           # comma-separated, de-duplicated. `operator deploy`
                                     # UNIONS this with what the installed operator
                                     # already watches, so several env files can share one
   #   watchBrokerNs: true           # also watch kubernetes.namespace. false with an
                                     # empty watchNamespaces watches EVERY namespace
-  #   cpu: 500m
-  #   mem: 512Mi
-  loadBalancer:
-    ip: 10.0.0.50                   # MetalLB requested IP (optional)
-  #   ipPool: sample-ip-pool        # MetalLB address-pool name
-  #   annotations:                  # extra service annotations, "key: value"
-  #     - "external-dns.alpha.kubernetes.io/hostname: broker.example.com"
-  # ports:                          # name=containerPort[:servicePort][/proto]. Unset,
-                                    # the CR carries no service.ports and the operator's
-                                    # own default applies -- for the bundled operator,
-                                    # exactly the list below. Set, your list REPLACES it.
-  #  - tcp-ssh=2222
-  #  - tcp-semp=8080
-  #  - tls-semp=1943
-  #  - tcp-smf=55555
-  #  - tcp-smfcomp=55003
-  #  - tls-smf=55443
-  #  - tcp-smfroute=55556
-  #  - tcp-web=8008
-  #  - tls-web=1443
-  #  - tcp-rest=9000
-  #  - tls-rest=9443
-  #  - tcp-amqp=5672
-  #  - tls-amqp=5671
-  #  - tcp-mqtt=1883
-  #  - tls-mqtt=8883
-  #  - tcp-mqttweb=8000
-  #  - tls-mqttweb=8443
+  #   resources:
+  #     cpu: 500m
+  #     memory: 512Mi
+  service:                          # spec.service of the broker CR
+    # type: LoadBalancer            # ClusterIP | NodePort | LoadBalancer
+    loadBalancer:                   # the MetalLB keys; only with type LoadBalancer
+      ip: 10.0.0.50                 # MetalLB requested IP (optional)
+    #   ipPool: sample-ip-pool      # MetalLB address-pool name
+    # annotations:                  # extra Service annotations; key and value are
+    #   external-dns.alpha.kubernetes.io/hostname: broker.example.com    # quoted for you
+    # ports:                        # unset, the CR carries no service.ports and the
+                                    # operator's own default applies -- for the bundled
+                                    # operator, exactly the list below. Set, your list
+                                    # REPLACES it. Every entry needs a name of at most
+                                    # 15 characters (the operator copies it to the
+                                    # broker container's port); port is the Service's,
+                                    # targetPort the container's (unset: the same);
+                                    # protocol TCP (the default) or UDP. Every key:
+                                    #   - name: tcp-smf-alt
+                                    #     port: 55554
+                                    #     targetPort: 55555
+                                    #     protocol: TCP
+    # - name: tcp-ssh
+    #   port: 2222
+    # - name: tcp-semp
+    #   port: 8080
+    # - name: tls-semp
+    #   port: 1943
+    # - name: tcp-smf
+    #   port: 55555
+    # - name: tcp-smfcomp
+    #   port: 55003
+    # - name: tls-smf
+    #   port: 55443
+    # - name: tcp-smfroute
+    #   port: 55556
+    # - name: tcp-web
+    #   port: 8008
+    # - name: tls-web
+    #   port: 1443
+    # - name: tcp-rest
+    #   port: 9000
+    # - name: tls-rest
+    #   port: 9443
+    # - name: tcp-amqp
+    #   port: 5672
+    # - name: tls-amqp
+    #   port: 5671
+    # - name: tcp-mqtt
+    #   port: 1883
+    # - name: tls-mqtt
+    #   port: 8883
+    # - name: tcp-mqttweb
+    #   port: 8000
+    # - name: tls-mqttweb
+    #   port: 8443
   # podAnnotations:                 # key and value are quoted for you
   #   prometheus.io/scrape: "true"
   # podLabels:
   #   example.com/tier: messaging
   # placement:                      # optional pod scheduling. These are SELECTORS --
-  #   labelsPrimary: ["nodetype: solace"]   # this tool never labels your nodes
-  #   labelsBackup: []
-  #   labelsMonitor: []
-  #   tolerationsPrimary: ["dedicated=solace:NoSchedule"]
-  #   tolerationsBackup: []
-  #   tolerationsMonitor: []
-  #   antiAffinityNamespaces: []    # default: [kubernetes.namespace]; drives the
-  #   antiAffinityWeight: 100       # built-in one-broker-per-host spread
+                                    # this tool never labels your nodes
+  #   spread: preferred             # none | preferred | required: how the built-in
+                                    # one-broker-per-host spread is asked for
+  #   labelsPrimary:
+  #   - "nodetype: solace"
+  #   labelsBackup:
+  #   - "nodetype: solace"
+  #   labelsMonitor:
+  #   - "nodetype: solace-monitor"
+  #   tolerationsPrimary:
+  #   - "dedicated=solace:NoSchedule"
+  #   tolerationsBackup:
+  #   - "dedicated=solace:NoSchedule"
+  #   tolerationsMonitor:
+  #   - "dedicated=solace:NoSchedule"
+  #   antiAffinityNamespaces:       # default: kubernetes.namespace; drives the
+  #   - solace                      # built-in one-broker-per-host spread
+  #   antiAffinityWeight: 100
   #   nodeAffinity:                 # additive; unset leaves the CR as above
   #     preferred:                  # weight 1-100 + ANDed match expressions
-  #       - weight: 80
-  #         match:
-  #           - {key: topology.kubernetes.io/zone, operator: In, values: [az-1]}
+  #     - weight: 80
+  #       match:
+  #       - key: topology.kubernetes.io/zone
+  #         operator: In
+  #         values:
+  #         - az-1
   #     required:                   # one ANDed term; operator In|NotIn|Exists|
-  #       - {key: solace.com/broker, operator: Exists}   # DoesNotExist|Gt|Lt
-  #   podAffinity: []               # terms: weight 0 = required, 1-100 = preferred;
-  #   podAntiAffinity: []           # each needs topologyKey, plus optional
-                                    # matchLabels and namespaces
+  #     - key: solace.com/broker    # DoesNotExist|Gt|Lt
+  #       operator: Exists
+  #   podAffinity:                  # terms: weight 0 = required, 1-100 = preferred;
+  #   - weight: 50                  # each needs topologyKey, plus optional
+  #     topologyKey: kubernetes.io/hostname    # matchLabels and namespaces
+  #     matchLabels:
+  #       app: my-client
+  #   podAntiAffinity:              # the same shape
+  #   - weight: 0
+  #     topologyKey: kubernetes.io/hostname
+  #     matchLabels:
+  #       app: other-broker
   # Unsupported here -- edit the CR directly if you need them: monitoring (the
-  # Prometheus exporter sidecar), service.type (always LoadBalancer), per-port
-  # nodePort, extraEnvVars/extraEnvVarsCM/extraEnvVarsSecret. There is no Kubernetes
-  # healthCheck either: the operator runs its own probes and gates traffic on them.
+  # Prometheus exporter sidecar), per-port nodePort, extraEnvVars/extraEnvVarsCM/
+  # extraEnvVarsSecret, extraHosts. There is no Kubernetes healthCheck either: the
+  # operator runs its own probes and gates traffic on them.
 
 docker:
-  # command: docker                 # a bare name from {docker, docker-compose, nerdctl}
-                                    # then flags only. Same rules as kubernetes.command:
-                                    # THIS FIELD RUNS A BINARY. A wrapper such as
-                                    # `lima nerdctl` needs --allow-command lima.
-                                    # sudo/doas/su/pkexec are never approvable -- run
-                                    # `sudo solace-util broker deploy` instead
-  # compose: docker compose         # omitted -> the runtime plus `compose`. Set to
-                                    # `docker-compose` for the standalone v1 binary
-  container:
-    dataDir: /opt/solace/data       # mandatory, must be ABSOLUTE. Also what
+  # cli: docker                     # the engine program: docker, found on PATH
+  # compose: plugin                 # plugin (`docker compose`, the default) or
+                                    # standalone (the v1 `docker-compose` binary)
+  # context: remote-host            # the docker context every command runs against
+  # projectName: solace-event-brokers   # the compose project name; reaches the
+                                    # compose file in the next release
+  # name: solace                    # container name; also prefixes this host's secret
+                                    # names, so two brokers on one host cannot clash
+  # restart: always                 # no | always | unless-stopped | on-failure
+  # imagePullPolicy: missing        # always | missing | never | daily | weekly |
+                                    # if_not_present
+  # runAs: "1000001:0"              # uid:gid the container runs as; defaults to the
+                                    # broker image's own user and group (default says
+                                    # the same). "0:0" would be host root here, since
+                                    # docker's engine is privileged
+  # readOnlyRoot: false             # this tool supports no read-only root file system
+  dataDir: /opt/solace/data         # mandatory, must be ABSOLUTE. Also what
                                     # `broker remove --delete-data` empties (the directory
                                     # itself stays)
-  #   name: solace                  # container name; also prefixes this host's secret
-                                    # names, so two brokers on one host cannot clash
-  #   runUser: "1000001:0"          # uid:gid the container runs as; defaults to the
-                                    # broker image's own user and group. "0:0" would be
-                                    # host root here, since docker's engine is privileged
-  #   mem: 6898m                    # docker's b|k|m|g suffix, NOT the Mi/Gi
-                                    # kubernetes.msgNode.mem takes. Defaults to the
+  # resources:
+  #   memory: 6898m                 # docker's b|k|m|g suffix, NOT the Mi/Gi
+                                    # kubernetes.resources.memory takes. Defaults to the
                                     # scaling tier's memory
   #   cpuset: 0-1                   # WHICH host cpus the MESSAGING nodes may use, in
                                     # the engines' own syntax (0-3, or 0,2,4). Defaults
                                     # to the tier's cores as 0-(cores-1), and must name
                                     # exactly that many: the count is the tier's
-  #   monitorCpuset: 0              # WHICH cpu the HA monitor runs on, exactly one. It
+  #   monitorCpuset: "0"            # WHICH cpu the HA monitor runs on, exactly one. It
                                     # arbitrates quorum and carries no spool, so it gets
                                     # a fixed 1 cpu and 2g whatever the tier
-  #   ulimits:
-  #     core: -1                    # core-dump size: -1 (unlimited, the default and
+  # ulimits:
+  #   core: "-1"                    # core-dump size: -1 (unlimited, the default and
                                     # Solace's recommendation) or bytes. A dump copies
                                     # the broker's memory, secrets included, so 0 keeps
                                     # none on disk. nofile and memlock are fixed
-  #   healthCheck:                  # opt-in; off leaves the artifact unchanged
-  #     enabled: true               # polls the broker's readiness endpoint. REQUIRES
+  # healthCheck:                    # opt-in; off leaves the artifact unchanged
+  #   enabled: true                 # polls the broker's readiness endpoint. REQUIRES
                                     # broker 10.26+ AND a version-numbered image.tag to
                                     # prove it; older or "latest" fails loud
-  #     cmd: [curl, -fs, "http://localhost:8080/SEMP/v2/monitor"]
-                                    # your own probe argv, run inside the container.
-                                    # Setting it skips the version check. Podman renders
-                                    # it as a command line, so avoid tokens with spaces
-  #     interval: 5s                # the values shown are the defaults
-  #     timeout: 5s
-  #     retries: 3
-  #     startPeriod: 60s
+  #   cmd:                          # your own probe argv, run inside the container.
+  #   - curl                        # Setting it skips the version check. Podman renders
+  #   - -fs                         # it as a command line, so no token may hold a space
+  #   - http://localhost:8080/SEMP/v2/monitor   # or a shell character
+  #   interval: 5s                  # whole seconds; the values shown are the defaults
+  #   timeout: 5s
+  #   retries: 3
+  #   startPeriod: 60s
   # network:
-  #   mode: bridge                  # bridge | host. bridge publishes network.ports and
-                                    # nothing else. host is an opt-in widening: the
-                                    # container shares this host's network, every
-                                    # listener binds on every interface, and only the
-                                    # host firewall decides what reaches it
+  #   mode: bridge                  # unset is the engine's bridge network, which
+                                    # publishes network.ports and nothing else. host is
+                                    # an opt-in widening: the container shares this
+                                    # host's network, every listener binds on every
+                                    # interface, and only the host firewall decides
+                                    # what reaches it
   #   ports:                        # host:container, optionally [ip:] first and /tcp or
-  #     - 8080:8080                 # /udp last; either side may be a lo-hi range.
-  #     - 55555:55555               # NEVER defaulted: omitted, nothing is published.
-  #     - 8300-8302:8300-8302       # An HA member also publishes 8300-8302 and 8741,
-  #     - 8741:8741                 # and SEMP (8080, or 1943 with TLS) for its mate
+  #   - 8080:8080                   # /udp last; either side may be a lo-hi range. A
+  #   - 55555:55555                 # bare port (8080) is the same on both sides and is
+  #   - 8300-8302:8300-8302         # written 8080:8080. NEVER defaulted: omitted,
+  #   - 8741:8741                   # nothing is published. An HA member also publishes
+                                    # 8300-8302 and 8741, and SEMP (8080, or 1943 with
+                                    # TLS) for its mate
 
 podman:
-  # command: podman                 # same rules as docker.command; only `podman`
   # rootful: true                   # unset (or false) = rootless, the DEFAULT: user
-                                    # systemd + `podman unshare` chown, runUser 1000:0,
-                                    # run as this user. true = the rootful engine:
-                                    # system systemd, runUser 1000001:0, and the command
-                                    # needs root. Declared, then checked against who
-                                    # runs the command: true refuses a non-root user,
-                                    # and root without it is refused. `generate` alone
-                                    # does not check. Replaces the removed `rootless:`,
-                                    # which is refused by name
-  # quadletDir: /etc/containers/systemd   # rootless: $XDG_CONFIG_HOME or ~/.config, then
-                                    # containers/systemd; a relative XDG_CONFIG_HOME is refused
-  # baseDir: /opt/solace            # optional and UNUSED. Earlier builds wrote the
-                                    # server-certificate bundle (the PRIVATE KEY) here;
-                                    # it now rides podman's secret store. When set, must
-                                    # be ABSOLUTE, and deploy/remove delete the old
-                                    # <container.name>-tls-servercertificate.pem in it
-  container:
-    dataDir: /opt/solace/data       # mandatory, must be ABSOLUTE (see docker above)
-  #   name: solace
-  #   runUser: "1000:0"             # rootful defaults to the image's own 1000001:0;
+                                    # systemd + `podman unshare` chown, runAs 1000:0,
+                                    # run as this user, units in
+                                    # ~/.config/containers/systemd. true = the rootful
+                                    # engine: system systemd, runAs 1000001:0, units in
+                                    # /etc/containers/systemd, and the command needs
+                                    # root. Declared, then checked against who runs the
+                                    # command: true refuses a non-root user, and root
+                                    # without it is refused. `generate` alone does not
+                                    # check
+  # name: solace                    # same rules as docker.name
+  # restart: always                 # no | on-success | on-failure | on-abnormal |
+                                    # on-watchdog | on-abort | always
+  # imagePullPolicy: missing        # always | missing | never | newer
+  # runAs: "1000:0"                 # rootful defaults to the image's own 1000001:0;
                                     # rootless (the default) is 1000:0, because a rootless
                                     # container's uids come out of this user's subuid
                                     # range and 1000001 would need 1000002 entries
@@ -456,18 +533,21 @@ podman:
                                     # NO subgids: gid 0 maps to your own group. "0:0"
                                     # needs neither and maps container root to you, at
                                     # the cost of in-container isolation
-  #   mem: 6898m                    # same rules as docker.container.mem
-  #   cpuset: 0-1                   # same rules as docker.container.cpuset. Under
+  # readOnlyRoot: false             # same rules as docker.readOnlyRoot
+  dataDir: /opt/solace/data         # mandatory, must be ABSOLUTE (see docker above)
+  # resources:
+  #   memory: 6898m                 # same rules as docker.resources.memory
+  #   cpuset: 0-1                   # same rules as docker.resources.cpuset. Under
                                     # rootless the user@<uid>.service drop-in
                                     # must delegate the cpuset controller; deploy
                                     # refuses a host where it is missing
-  #   monitorCpuset: 0              # same rules as docker.container.monitorCpuset
-  #   ulimits:
-  #     core: -1                    # same rules as docker.container.ulimits.core. Under
+  #   monitorCpuset: "0"            # same rules as docker.resources.monitorCpuset
+  # ulimits:
+  #   core: "-1"                    # same rules as docker.ulimits.core. Under
                                     # rootless user@<uid>.service must grant it
-  #   healthCheck:                  # same shape as docker.container.healthCheck
-  #     enabled: true               # built-in readiness probe; needs broker 10.26+
+  # healthCheck:                    # same shape as docker.healthCheck
+  #   enabled: true                 # built-in readiness probe; needs broker 10.26+
   # network:                        # same rules as docker.network
   #   mode: bridge
   #   ports:
-  #     - 8080:8080
+  #   - 8080:8080

@@ -60,6 +60,12 @@ var bashOnly = []string{
 // on the default was built under.
 const legacyAdminSecretDefault = "solace-admin-secret"
 
+// secretBehindNote is how a warning ends when the source names a Kubernetes Secret and
+// also holds the material it was built from: this tool builds its own Secret from the
+// material under a derived name, and the old one is left in the cluster.
+const secretBehindNote = " stays behind in the cluster: delete it by hand once the broker runs on the new one " +
+	"(docs/migration.md)"
+
 // Convert parses a legacy bash env file and returns the equivalent YAML.
 //
 // platform selects which section the platform-specific variables land in; an
@@ -232,10 +238,25 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 	// key, so it lands at the top level for every platform.
 	d.kv("timezone", v.s("SOLBK_TZ"))
 
+	// image.registry is a registry host alone now. IMAGEREPO_HOST could carry a path
+	// after the host (ghcr.io/solace), which moves to the front of image.name, so the
+	// reference stays the same image.
+	registry, prefix, _ := strings.Cut(v.s("IMAGEREPO_HOST"), "/")
+	name := v.s("SOLBK_IMAGE")
+	if prefix != "" && name != "" {
+		name = prefix + "/" + name
+		warns = append(warns, "IMAGEREPO_HOST carried a path after the registry host; image.registry is the host "+
+			"alone now, so the path was moved to the front of image.name")
+	}
+	if prefix != "" && name == "" {
+		warns = append(warns, "IMAGEREPO_HOST carried a path after the registry host, but SOLBK_IMAGE is empty, so "+
+			"the path was dropped: image.registry is the host alone now and the path belongs in front of image.name; "+
+			"set image.name to the full path and image name")
+	}
 	d.section("image", func(d *doc) {
-		d.kv("repo", v.s("SOLBK_IMAGE"))
+		d.kv("registry", registry)
+		d.kv("name", name)
 		d.kv("tag", v.s("SOLBK_IMG_TAG"))
-		d.kv("registry", v.s("IMAGEREPO_HOST"))
 		d.kv("user", v.s("IMAGEREPO_USER"))
 		d.kv("pass", v.s("IMAGEREPO_PASS"))
 	})
@@ -258,25 +279,27 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 		}
 		d.kv("adminPass", v.s("SOLBK_ADM_PASS"))
 		d.kv("monitorPass", v.s("SOLBK_MON_PASS"))
-		d.block("additionalUsers", func(d *doc) {
-			for i, entry := range v.l("SOLBK_USR_PASS") {
-				user, pass, ok := strings.Cut(entry, "=")
-				if !ok || user == "" {
-					// The entry is reported by position, never by value: a malformed one
-					// is most likely a bare password pasted without its "user=" prefix,
-					// so the text itself is the secret: no value in a log line.
-					warns = append(warns, fmt.Sprintf("SOLBK_USR_PASS entry %d is not user=password (value withheld), dropped", i))
-					continue
-				}
-				d.raw("- username: " + scalar(user))
-				d.raw("  accessLevel: none")
-				d.raw("  password: " + scalar(pass))
-				converted++
+		// The list's dashes sit at the key's own indent, as every list this writes.
+		for i, entry := range v.l("SOLBK_USR_PASS") {
+			user, pass, ok := strings.Cut(entry, "=")
+			if !ok || user == "" {
+				// The entry is reported by position, never by value: a malformed one
+				// is most likely a bare password pasted without its "user=" prefix,
+				// so the text itself is the secret: no value in a log line.
+				warns = append(warns, fmt.Sprintf("SOLBK_USR_PASS entry %d is not user=password (value withheld), dropped", i))
+				continue
 			}
-		})
+			if converted == 0 {
+				d.raw("additionalUsers:")
+			}
+			d.raw("- username: " + scalar(user))
+			d.raw("  accessLevel: none")
+			d.raw("  password: " + scalar(pass))
+			converted++
+		}
 	})
 	if converted > 0 {
-		warns = append(warns, "SOLBK_USR_PASS became admin.additionalUsers with accessLevel: none -- "+
+		warns = append(warns, "SOLBK_USR_PASS became semp.additionalUsers with accessLevel: none -- "+
 			"the bash flow set no access level; give each user the level it actually needs")
 	}
 
@@ -372,41 +395,37 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 	// KUBE is read on every platform even though only the kubernetes section can
 	// carry it. Reading it is what marks it mapped, so a container env file that
 	// still defines one -- a leftover, harmless -- converts without reporting it as
-	// dropped (TestConvertKubeSilentOnContainerPlatform).
-	kube, kubeWarns := kubeCommand(v)
-	warns = append(warns, kubeWarns...)
+	// dropped (TestConvertKubeSilentOnContainerPlatform). Its warnings are about keys only
+	// the kubernetes section writes, so they are kept for that platform alone.
+	kube, kubeWarns := kubeClient(v)
+	if p == config.K8s {
+		warns = append(warns, kubeWarns...)
+	}
 
 	if p == config.K8s {
+		secrets, secretWarns := kubeSecrets(v)
+		warns = append(warns, secretWarns...)
+		ports, portWarns := servicePorts(v.l("SOLBK_PORTS"))
+		warns = append(warns, portWarns...)
+		annotations, annWarns := lbAnnotations(v.l("SOLBK_LOADBALANCER_ANOTN"))
+		warns = append(warns, annWarns...)
+		opImage, opWarns := operatorImage(v.s("SOLOP_IMAGE"))
+		warns = append(warns, opWarns...)
 		d.sectionMarker("kubernetes", func(d *doc) {
-			d.kv("command", kube)
+			d.kv("cli", kube.cli)
+			d.kv("contextFile", kube.contextFile)
+			d.kv("context", kube.context)
 			d.kv("name", v.s("SOLBK_NAME"))
 			d.kv("namespace", v.s("SOLBK_NS"))
-			// SOLBK_USR_SECRET named the k8s Secret, so it lands in the kubernetes section
-			// rather than under admin (where the old schema kept it). SOLBK_ADM_SECRET is
-			// accepted as an alias: the repo's own bootstraps never defined it, but
-			// hand-maintained env files do, and both names described the same Secret.
-			adminSecret := v.s("SOLBK_USR_SECRET")
-			if alias := v.s("SOLBK_ADM_SECRET"); alias != "" {
-				if adminSecret == "" {
-					adminSecret = alias
-				} else if alias != adminSecret {
-					warns = append(warns, fmt.Sprintf("SOLBK_ADM_SECRET=%q and SOLBK_USR_SECRET=%q disagree; "+
-						"kept SOLBK_USR_SECRET (the canonical name)", alias, adminSecret))
+			d.block("secrets", func(d *doc) {
+				for _, k := range []struct{ key, name string }{
+					{"credentials", secrets.credentials},
+					{"tls", secrets.tls},
+					{"imagePull", secrets.imagePull},
+				} {
+					d.block(k.key, func(d *doc) { d.kv("existing", k.name) })
 				}
-			}
-			// The bash tool defaulted this name (SOLBK_USR_SECRET=${SOLBK_USR_SECRET:-
-			// solace-admin-secret}), where this schema derives <kubernetes.name>-admin. A legacy
-			// deployment was built under the bash default, so a file that relied on it gets the
-			// name written out: the converted file must keep pointing its broker at the Secret
-			// it already runs with, not repoint it on the first deploy.
-			if adminSecret == "" {
-				adminSecret = legacyAdminSecretDefault
-			}
-			d.kv("adminSecret", adminSecret)
-			// Both name k8s Secret OBJECTS, so they live beside adminSecret rather than
-			// under tls/image the way the old schema kept them.
-			d.kv("tlsServerSecret", v.s("SOLBK_SVR_SECRET"))
-			d.kv("imagePullSecret", v.s("IMAGEREPO_SECRET"))
+			})
 			d.kv("updateStrategy", v.s("SOLBK_UPDATE_STRATEGY"))
 			d.kv("serviceAccount", v.s("SOLBK_SVC_ACCOUNT"))
 			d.block("storage", func(d *doc) {
@@ -414,25 +433,31 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				d.kv("msgNodeSize", v.s("SOLBK_STORAGE_MSGNODE"))
 				d.kv("monNodeSize", v.s("SOLBK_STORAGE_MONNODE"))
 			})
-			d.block("msgNode", func(d *doc) {
-				// cpu was removed, so carrying the value over would only fail
-				// validation later; it is dropped here with the reason named. The
-				// read still happens so the variable counts as mapped rather than
-				// resurfacing in the unmapped list.
+			d.block("resources", func(d *doc) {
+				// cpu has no key, so carrying the value over would only fail the load
+				// later; it is dropped here with the reason named. The read still happens
+				// so the variable counts as mapped rather than resurfacing in the
+				// unmapped list.
 				if v.s("SOLBK_MSGNODE_CPU") != "" {
 					warns = append(warns, `SOLBK_MSGNODE_CPU is no longer supported: broker CPU is fixed by the scaling `+
-						`tier and derived from scaling.maxConnections, so kubernetes.msgNode.cpu was omitted. `+
+						`tier and derived from scaling.maxConnections, so it was omitted. `+
 						`Check that SOLBK_SCALING_MAXCONN names the tier you sized for`)
 				}
-				d.kv("mem", v.s("SOLBK_MSGNODE_MEM"))
+				d.kv("memory", v.s("SOLBK_MSGNODE_MEM"))
 			})
 			d.block("operator", func(d *doc) {
-				d.kv("image", v.s("SOLOP_IMAGE"))
+				d.block("image", func(d *doc) {
+					d.kv("registry", opImage.registry)
+					d.kv("name", opImage.name)
+					d.kv("tag", opImage.tag)
+				})
 				d.kv("namespace", v.s("SOLOP_NS"))
 				d.kv("watchNamespaces", v.s("SOLOP_WATCH_NS"))
 				boolean(d, "watchBrokerNs", "SOLOP_WATCH_SOLBK_NS")
-				d.kv("cpu", v.s("SOLOP_CPU"))
-				d.kv("mem", v.s("SOLOP_MEM"))
+				d.block("resources", func(d *doc) {
+					d.kv("cpu", v.s("SOLOP_CPU"))
+					d.kv("memory", v.s("SOLOP_MEM"))
+				})
 			})
 			d.block("placement", func(d *doc) {
 				d.list("tolerationsPrimary", v.l("SOLBK_NODETOL_PRI"))
@@ -444,14 +469,28 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				d.list("antiAffinityNamespaces", v.l("SOLBK_ANTIAFFINITY_NS"))
 				num(d, "antiAffinityWeight", "SOLBK_ANTIAFFINITY_WT")
 			})
-			d.block("loadBalancer", func(d *doc) {
-				d.kv("ip", v.s("SOLBK_LOADBALANCER_IP"))
-				d.list("annotations", v.l("SOLBK_LOADBALANCER_ANOTN"))
-				d.kv("ipPool", v.s("SOLBK_IPPOOL"))
+			// The Service: its MetalLB keys, its annotations and its ports. SOLBK_PORTS
+			// means "name=containerPort[:servicePort][/proto]" for k8s and
+			// "host:container" for the container platforms, so it is read under exactly
+			// one of them.
+			d.block("service", func(d *doc) {
+				d.block("loadBalancer", func(d *doc) {
+					d.kv("ip", v.s("SOLBK_LOADBALANCER_IP"))
+					d.kv("ipPool", v.s("SOLBK_IPPOOL"))
+				})
+				d.pairs("annotations", annotations)
+				if len(ports) > 0 {
+					d.raw("ports:")
+					for _, sp := range ports {
+						d.raw("- name: " + scalar(sp.name))
+						d.raw("  port: " + strconv.Itoa(sp.port))
+						if sp.targetPort != 0 {
+							d.raw("  targetPort: " + strconv.Itoa(sp.targetPort))
+						}
+						d.kv("  protocol", sp.protocol)
+					}
+				}
 			})
-			// SOLBK_PORTS means "name=port[/proto]" for k8s and "host:container"
-			// for the container platforms, so it is read under exactly one of them.
-			d.list("ports", v.l("SOLBK_PORTS"))
 		})
 	}
 
@@ -462,16 +501,27 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 		// container env file as mapped, so it is dropped with the reason named
 		// instead of resurfacing in the generic unmapped list.
 		for _, sec := range []struct{ name, target string }{
-			{"IMAGEREPO_SECRET", "kubernetes.imagePullSecret"},
-			{"SOLBK_SVR_SECRET", "kubernetes.tlsServerSecret"},
+			{"IMAGEREPO_SECRET", "kubernetes.secrets.imagePull.existing"},
+			{"SOLBK_SVR_SECRET", "kubernetes.secrets.tls.existing"},
 		} {
 			if v.s(sec.name) != "" {
 				warns = append(warns, sec.name+" names a Kubernetes Secret ("+sec.target+
 					"), which has no "+string(p)+" equivalent -- dropped")
 			}
 		}
+		// CONTAINER_RUNTIME named the engine binary. docker.cli takes only docker, and
+		// podman's engine is always podman, so anything else has no home (answer 7A, the
+		// same as KUBE): the default is written and the warning says what to do.
+		cli := ""
+		if rt := strings.TrimSpace(v.s("CONTAINER_RUNTIME")); rt != "" && rt != string(p) {
+			warns = append(warns, fmt.Sprintf("CONTAINER_RUNTIME=%q has no %s key: the engine is %s, found on "+
+				"PATH, so it was dropped -- put a %s on PATH that runs what you need (a link, or a two-line "+
+				"script)", rt, string(p), string(p), string(p)))
+		} else if rt == "docker" && p == config.Docker {
+			cli = "docker"
+		}
 		d.sectionMarker(string(p), func(d *doc) {
-			d.kv("command", v.s("CONTAINER_RUNTIME"))
+			d.kv("cli", cli)
 			if p == config.Docker {
 				// docker.mode was removed along with run mode: docker deploys through
 				// compose and nothing else, so there is no key left to carry the value
@@ -507,27 +557,27 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				if !rootless {
 					d.raw("rootful: true")
 				}
-				d.kv("quadletDir", v.s("QUADLET_DIR"))
-				// No podman.baseDir: it is optional, and its only remaining use is
-				// deleting a certificate file an earlier build of THIS tool wrote --
-				// which the bash scripts never did.
+				// The quadlet directory follows from podman.rootful now, and has no key.
+				if dir := strings.TrimSpace(v.s("QUADLET_DIR")); dir != "" {
+					warns = append(warns, fmt.Sprintf("QUADLET_DIR=%q has no key: the quadlet directory follows "+
+						"from podman.rootful (/etc/containers/systemd rootful, ~/.config/containers/systemd "+
+						"rootless), so it was dropped", dir))
+				}
 			}
+			d.kv("name", v.s("CONTAINER_NAME"))
+			d.kv("runAs", v.s("SOLBK_RUN_USER"))
 			d.block("network", func(d *doc) {
 				d.kv("mode", v.s("SOLBK_NETWORK_MODE"))
 				d.list("ports", v.l("SOLBK_PORTS"))
 			})
-			d.block("container", func(d *doc) {
-				d.kv("name", v.s("CONTAINER_NAME"))
-				d.kv("runUser", v.s("SOLBK_RUN_USER"))
-				d.kv("dataDir", v.s("SOLBK_DATA_DIR"))
-				// No cpuset: nothing in the bootstraps named one, so a converted file
-				// takes the scaling tier's default range.
-				//
-				// ulimits.core is the one limit still configurable, so it carries over
-				// as written; Load then holds it to -1 or a byte count, naming the key.
-				d.block("ulimits", func(d *doc) {
-					d.kv("core", v.s("SOLBK_ULIMIT_CORE"))
-				})
+			d.kv("dataDir", v.s("SOLBK_DATA_DIR"))
+			// No cpuset: nothing in the bootstraps named one, so a converted file
+			// takes the scaling tier's default range.
+			//
+			// ulimits.core is the one limit still configurable, so it carries over
+			// as written; Load then holds it to -1 or a byte count, naming the key.
+			d.block("ulimits", func(d *doc) {
+				d.kv("core", v.s("SOLBK_ULIMIT_CORE"))
 			})
 			// shmSize and the nofile and memlock ulimits became fixed constants, so
 			// there is no key left to carry a value into -- emitting one would produce
@@ -540,9 +590,8 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				{"SOLBK_ULIMIT_MEMLOCK", "ulimits.memlock", config.ContainerMemLock},
 			} {
 				if got := v.s(r.name); got != "" {
-					warns = append(warns, fmt.Sprintf("%s is no longer supported: %s.container.%s was removed "+
-						"and is fixed at %s, so it was dropped (the source set %q)",
-						r.name, string(p), r.key, r.fixed, got))
+					warns = append(warns, fmt.Sprintf("%s is no longer supported: %s has no key and is fixed "+
+						"at %s, so it was dropped (the source set %q)", r.name, r.key, r.fixed, got))
 				}
 			}
 		})
@@ -551,27 +600,224 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 	return d.b.String(), warns
 }
 
-// kubeCommand resolves the bash KUBE variable to the kubernetes.command value. KUBE was
-// the cluster CLI, expanded unquoted so it could carry a whole profile
-// (`kubectl --kubeconfig <file>`, bash/env/customer-sample:7) rather than just a
-// binary name -- exactly what kubernetes.command now holds.
+// kubeCLI is the kubernetes client block a KUBE value converts to: the program, the
+// kubeconfig file and the context.
+type kubeCLI struct{ cli, contextFile, context string }
+
+// kubeClient resolves the bash KUBE variable to kubernetes.cli, contextFile and context.
+// KUBE was the cluster CLI, expanded unquoted so it could carry a whole profile
+// (`kubectl --kubeconfig <file>`, bash/env/customer-sample:7) rather than just a binary
+// name. The schema now has the three keys, and answer 7A maps KUBE to them:
+//
+//	oc                            cli: oc
+//	kubectl --kubeconfig <file>   cli: kubectl, contextFile: <file>
+//	kubectl --context <name>      cli: kubectl, context: <name>
+//	anything else                 cli: kubectl, and a warning naming what was dropped
+//
+// "Anything else" is a wrapper (`microk8s kubectl`), a path to the binary, or another
+// flag: none has a key, so the file gets the plain kubectl and the warning says to put a
+// kubectl on PATH that does what the old value did.
 //
 // It is read unconditionally, even on a container platform, so the variable is
 // consumed silently there instead of being reported unmapped.
 //
 // KUBE="echo" (bash/env/sample:7) was the bash trick for seeing what would run.
-// Carried over literally it would turn every cluster call into a no-op whose
-// stdout the output-parsing steps then misread -- worse than dropping it -- so it
-// yields a warning and no value. The replacement is `generate`, which renders the
-// artifact a command would apply instead of faking the command away. The match is
-// exact: "/bin/echo" or "echo -n" passes through, a deliberate scope limit.
-func kubeCommand(v *vars) (string, []string) {
+// Carried over it would turn every cluster call into a no-op whose stdout the
+// output-parsing steps then misread -- worse than dropping it -- so it yields a warning
+// and no value. The replacement is `generate`, which renders the artifact a command would
+// apply instead of faking the command away.
+func kubeClient(v *vars) (kubeCLI, []string) {
 	kube := strings.TrimSpace(v.s("KUBE"))
+	if kube == "" {
+		return kubeCLI{}, nil
+	}
 	if strings.EqualFold(kube, "echo") {
-		return "", []string{`KUBE="echo" was the bash trick for previewing commands, dropped -- ` +
+		return kubeCLI{}, []string{`KUBE="echo" was the bash trick for previewing commands, dropped -- ` +
 			`use "solace-util generate <target>" to see the artifact a command would apply`}
 	}
-	return kube, nil
+	words := strings.Fields(kube)
+	out := kubeCLI{cli: words[0]}
+	ok := words[0] == "kubectl" || words[0] == "oc"
+	for i := 1; ok && i < len(words); i++ {
+		flag, val, inline := strings.Cut(words[i], "=")
+		if !inline {
+			if i+1 >= len(words) {
+				ok = false
+				break
+			}
+			i++
+			val = words[i]
+		}
+		switch {
+		case flag == "--kubeconfig" && out.contextFile == "":
+			out.contextFile = val
+		case flag == "--context" && out.context == "":
+			out.context = val
+		default:
+			ok = false
+		}
+	}
+	if !ok {
+		// The value is a command line from the operator's own file, not a secret, so it is
+		// named: the warning is only useful if it says what to rebuild.
+		return kubeCLI{cli: "kubectl"}, []string{fmt.Sprintf("KUBE=%q has no home in kubernetes.cli, contextFile "+
+			"and context: wrote cli: kubectl and dropped the rest -- put a kubectl on PATH that does what the old "+
+			"value did (a link, or a two-line script for a wrapper such as microk8s kubectl)", kube)}
+	}
+	return out, nil
+}
+
+// legacySecrets is what kubeSecrets resolves the three Secret-name variables to: the
+// names written as kubernetes.secrets.<kind>.existing, each empty when the file holds the
+// material instead.
+type legacySecrets struct{ credentials, tls, imagePull string }
+
+// kubeSecrets maps the three Secret names of the bash file -- SOLBK_USR_SECRET (or its
+// alias SOLBK_ADM_SECRET) for the admin credentials, SOLBK_SVR_SECRET for TLS,
+// IMAGEREPO_SECRET for the image pull -- to kubernetes.secrets.<kind>.existing.
+//
+// This tool builds each Secret from the material in the file under a derived name, or
+// uses the one named in existing, never both. So a source that holds the material as well
+// as a name keeps the material, and the name is dropped with a warning that the old Secret
+// stays behind in the cluster (answer C2). A name with no material behind it is the
+// Secret the broker runs with, and is written as existing.
+//
+// The admin name has one more case: the bash tool defaulted it to solace-admin-secret
+// when SOLBK_USR_SECRET was unset. A legacy deployment that relied on it was built under
+// that name, so with no admin password in the file the converted one keeps pointing at it.
+func kubeSecrets(v *vars) (legacySecrets, []string) {
+	var out legacySecrets
+	var warns []string
+	adminSecret := v.s("SOLBK_USR_SECRET")
+	if alias := v.s("SOLBK_ADM_SECRET"); alias != "" {
+		if adminSecret == "" {
+			adminSecret = alias
+		} else if alias != adminSecret {
+			warns = append(warns, fmt.Sprintf("SOLBK_ADM_SECRET=%q and SOLBK_USR_SECRET=%q disagree; "+
+				"kept SOLBK_USR_SECRET (the canonical name)", alias, adminSecret))
+		}
+	}
+	if v.s("SOLBK_ADM_PASS") != "" {
+		if adminSecret == "" {
+			adminSecret = legacyAdminSecretDefault
+		}
+		warns = append(warns, fmt.Sprintf("SOLBK_ADM_PASS was written as semp.adminPass, so this tool builds the "+
+			"credentials Secret as <kubernetes.name>-admin; the old Secret %q%s", adminSecret, secretBehindNote))
+	} else {
+		if adminSecret == "" {
+			adminSecret = legacyAdminSecretDefault
+		}
+		out.credentials = adminSecret
+	}
+	if name := v.s("SOLBK_SVR_SECRET"); name != "" {
+		if v.s("SOLBK_TLS_CERT") != "" || v.s("SOLBK_TLS_CERTKEY") != "" {
+			warns = append(warns, fmt.Sprintf("SOLBK_TLS_CERT and SOLBK_TLS_CERTKEY were written as tls.cert and "+
+				"tls.certKey, so this tool builds the TLS Secret as <kubernetes.name>-tls; the old Secret %q%s",
+				name, secretBehindNote))
+		} else {
+			out.tls = name
+		}
+	}
+	if name := v.s("IMAGEREPO_SECRET"); name != "" {
+		if v.s("IMAGEREPO_USER") != "" || v.s("IMAGEREPO_PASS") != "" {
+			warns = append(warns, fmt.Sprintf("IMAGEREPO_USER and IMAGEREPO_PASS were written as image.user and "+
+				"image.pass, so this tool builds the image-pull Secret as <kubernetes.name>-image-pull; the old "+
+				"Secret %q%s", name, secretBehindNote))
+		} else {
+			out.imagePull = name
+		}
+	}
+	return out, warns
+}
+
+// servicePort is one kubernetes.service.ports entry as the converter writes it.
+type servicePort struct {
+	name             string
+	port, targetPort int
+	protocol         string
+}
+
+// servicePorts converts the k8s SOLBK_PORTS entries, "name=containerPort[:servicePort]
+// [/proto]", to kubernetes.service.ports: port is the Service's port (the servicePort, or
+// the container port when there is none) and targetPort the container's, written only
+// when it differs. The protocol is upper-cased, the one spelling the schema takes. An
+// entry that is not that shape is dropped by position with a warning.
+func servicePorts(entries []string) ([]servicePort, []string) {
+	var out []servicePort
+	var warns []string
+	for i, entry := range entries {
+		name, rest, ok := strings.Cut(entry, "=")
+		proto := ""
+		if j := strings.LastIndex(rest, "/"); j >= 0 {
+			proto = strings.ToUpper(rest[j+1:])
+			rest = rest[:j]
+		}
+		container, service, split := strings.Cut(rest, ":")
+		if !split {
+			service = container
+		}
+		c, errC := strconv.Atoi(container)
+		sp, errS := strconv.Atoi(service)
+		if !ok || name == "" || errC != nil || errS != nil {
+			warns = append(warns, fmt.Sprintf("SOLBK_PORTS entry %d is not name=containerPort[:servicePort][/proto], "+
+				"dropped", i))
+			continue
+		}
+		e := servicePort{name: name, port: sp, protocol: proto}
+		if c != sp {
+			e.targetPort = c
+		}
+		out = append(out, e)
+	}
+	return out, warns
+}
+
+// lbAnnotations converts SOLBK_LOADBALANCER_ANOTN's "key: value" entries to the
+// kubernetes.service.annotations map. An entry with no key is dropped by position.
+func lbAnnotations(entries []string) (map[string]string, []string) {
+	out := map[string]string{}
+	var warns []string
+	for i, entry := range entries {
+		k, val, ok := strings.Cut(entry, ":")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			warns = append(warns, fmt.Sprintf("SOLBK_LOADBALANCER_ANOTN entry %d is not \"key: value\", dropped", i))
+			continue
+		}
+		out[k] = strings.TrimSpace(val)
+	}
+	return out, warns
+}
+
+// imageRef is a kubernetes.operator.image block as the converter writes it.
+type imageRef struct{ registry, name, tag string }
+
+// operatorImage splits SOLOP_IMAGE, one reference string, into the registry, name and tag
+// of kubernetes.operator.image. The first path part is the registry when it holds a '.' or
+// a ':' or is localhost, the rule docker itself applies; a digest becomes the tag, which
+// the schema reads as a digest when it starts with sha256:.
+func operatorImage(ref string) (imageRef, []string) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return imageRef{}, nil
+	}
+	var out imageRef
+	rest := ref
+	if first, after, ok := strings.Cut(rest, "/"); ok &&
+		(strings.ContainsAny(first, ".:") || first == "localhost") {
+		out.registry, rest = first, after
+	}
+	if name, digest, ok := strings.Cut(rest, "@"); ok {
+		out.name, out.tag = name, digest
+		return out, nil
+	}
+	if j := strings.LastIndex(rest, ":"); j >= 0 {
+		out.name, out.tag = rest[:j], rest[j+1:]
+		return out, nil
+	}
+	out.name = rest
+	return out, []string{"SOLOP_IMAGE has no tag; kubernetes.operator.image.tag was left unset, so this tool's " +
+		"default operator tag applies"}
 }
 
 // redundancy normalises the two bash spellings: the k8s bootstrap wrote
@@ -639,7 +885,7 @@ func (d *doc) list(key string, vals []string) {
 	}
 	d.raw(key + ":")
 	for _, val := range vals {
-		d.raw("  - " + scalar(val))
+		d.raw("- " + scalar(val))
 	}
 }
 

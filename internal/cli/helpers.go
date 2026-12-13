@@ -37,6 +37,39 @@ func renderOnly(c *cobra.Command) *cobra.Command {
 	return c
 }
 
+// fullEnvAnnotation marks the commands that read the whole env file -- validate,
+// deploy and generate, on the broker, the operator and the top level -- and so load it
+// with config.Load, the full check. Every other command loads it with config.LoadLight,
+// which needs only the keys that command uses (app.load).
+const fullEnvAnnotation = "solace_full_env"
+
+// fullEnv tags a command as reading the whole env file, and returns it so registration
+// can wrap inline the way renderOnly does.
+func fullEnv(c *cobra.Command) *cobra.Command {
+	if c.Annotations == nil {
+		c.Annotations = map[string]string{}
+	}
+	c.Annotations[fullEnvAnnotation] = "true"
+	return c
+}
+
+// needsFullEnv reports whether cmd reads the whole env file (fullEnv). A nil command is
+// the full check, the stricter of the two.
+func needsFullEnv(cmd *cobra.Command) bool {
+	return cmd == nil || cmd.Annotations[fullEnvAnnotation] == "true"
+}
+
+// underBroker reports whether cmd sits in the `broker` group, whose commands all act on
+// the broker the env file names.
+func underBroker(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == "broker" {
+			return true
+		}
+	}
+	return false
+}
+
 // withLong attaches extended help to a command built by leaf or dispatchLeaf,
 // which take a Short and nothing else. It returns the command so registration can
 // wrap inline the way onlyOn and renderOnly do -- onlyOn(withLong(leaf(...), x), ...)

@@ -8,15 +8,16 @@ import (
 // A TLS Secret can come from either side: this tool builds it from files the env file
 // names, or the operator created it themselves and the env file only says which one the
 // broker should use. What tells the two apart is whether tls.cert/tls.certKey are
-// supplied; `kubernetes.tlsServerSecret` names the Secret in both cases, and may be left
-// unset when the files are supplied, since Config.TLSServerSecretName then derives
-// <kubernetes.name>-tls -- the three states imagepullsecret_test.go pins for the
-// image-pull Secret. These pin that split and the half-states it makes possible.
+// supplied: with them Config.TLSServerSecretName derives <kubernetes.name>-tls, without
+// them `kubernetes.secrets.tls.existing` names the Secret to use -- the states
+// imagepullsecret_test.go pins for the image-pull Secret. Both together are a load
+// error. These pin that split and the half-states it makes possible.
 
-// tlsCfg is a valid Kubernetes config with the TLS fields under the caller's control.
+// tlsCfg is a valid Kubernetes config with the TLS fields under the caller's control:
+// secret is kubernetes.secrets.tls.existing.
 func tlsCfg(secret, cert, key string) *Config {
 	c := validK8sConfig()
-	c.K8s.TLSServerSecret = secret
+	c.K8s.Secrets.TLS.Existing = secret
 	c.TLS.Cert = cert
 	c.TLS.CertKey = key
 	return c
@@ -45,12 +46,42 @@ func TestNamingTheTLSSecretDoesNotInventCertPaths(t *testing.T) {
 // TestSuppliedCertsMakeTheSecretOurs is the other half: files present means this tool
 // builds it, which is what `broker generate` renders and `broker remove` cleans up.
 func TestSuppliedCertsMakeTheSecretOurs(t *testing.T) {
-	c := tlsCfg("solace-tls-secret", "certs/tls.crt", "certs/tls.key")
+	c := tlsCfg("", "certs/tls.crt", "certs/tls.key")
 	if !c.ManagesTLSSecret() {
 		t.Error("a supplied cert/key pair is what makes the Secret ours to build")
 	}
 	if err := c.Validate(K8s); err != nil {
 		t.Errorf("a fully supplied pair must validate: %v", err)
+	}
+}
+
+// TestTLSMaterialAndExistingNameAreRefused: files say build the Secret, a name says it
+// already exists. Both is two stories, refused naming both keys and the derived name.
+func TestTLSMaterialAndExistingNameAreRefused(t *testing.T) {
+	err := tlsCfg("solace-tls-secret", "certs/tls.crt", "certs/tls.key").Validate(K8s)
+	if err == nil {
+		t.Fatal("a Secret name beside tls.cert and tls.certKey must be refused")
+	}
+	for _, want := range []string{"kubernetes.secrets.tls.existing", "tls.cert", "tls.certKey", "mybroker-tls"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+}
+
+// TestTLSExistingNameFollowsTheSecretNameRule: the name this tool's own key takes is held
+// to the same Secret-name rule the module holds credentials.existing to, and the refusal
+// names the key without showing the name.
+func TestTLSExistingNameFollowsTheSecretNameRule(t *testing.T) {
+	err := tlsCfg("Bad_Name", "", "").Validate(K8s)
+	if err == nil || !strings.Contains(err.Error(), "kubernetes.secrets.tls.existing") {
+		t.Fatalf("a malformed name must be refused naming the key, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "Bad_Name") {
+		t.Errorf("the error must not echo the name: %v", err)
+	}
+	if err := tlsCfg("tls-secret", "", "").Validate(K8s); err != nil {
+		t.Errorf("a well-formed name must validate: %v", err)
 	}
 }
 
@@ -65,11 +96,11 @@ func TestTLSCertAndKeyMustBeSetTogetherOnKubernetes(t *testing.T) {
 		{"key alone", "", "certs/tls.key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tlsCfg("solace-tls-secret", tc.cert, tc.key).Validate(K8s)
+			err := tlsCfg("", tc.cert, tc.key).Validate(K8s)
 			if err == nil {
 				t.Fatal("half a pair must be refused")
 			}
-			for _, want := range []string{"tls.cert", "tls.certKey", "tlsServerSecret"} {
+			for _, want := range []string{"tls.cert", "tls.certKey", "kubernetes.secrets.tls.existing"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q should name %q -- including the way out", err, want)
 				}
@@ -93,16 +124,15 @@ func TestSuppliedCertsDeriveASecretName(t *testing.T) {
 }
 
 // TestTLSServerSecretNameFollowsTheStates pins every state of the resolver the CR, the
-// Secret builder, the delete set and the server-certs routing all read. The configured
-// name wins whether or not this tool builds the Secret behind it; a default is derived
-// only when there are files to build it from, never invented for an unnamed Secret with
-// nothing behind it.
+// Secret builder, the delete set and the server-certs routing all read. Files derive
+// the name whatever kubernetes.secrets.tls.existing says; without files the stated name
+// is the answer; a name is never invented for an unnamed Secret with nothing behind it.
 func TestTLSServerSecretNameFollowsTheStates(t *testing.T) {
 	cases := []struct {
 		name, secret, cert, key, want string
 		noK8sName                     bool
 	}{
-		{name: "named and built from files", secret: "custom-tls", cert: "certs/tls.crt", key: "certs/tls.key", want: "custom-tls"},
+		{name: "files beat a stated name", secret: "custom-tls", cert: "certs/tls.crt", key: "certs/tls.key", want: "mybroker-tls"},
 		{name: "named, brought by the operator", secret: "byo-tls", want: "byo-tls"},
 		{name: "files but no name derives", cert: "certs/tls.crt", key: "certs/tls.key", want: "mybroker-tls"},
 		{name: "neither names nothing"},

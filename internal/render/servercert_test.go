@@ -69,7 +69,7 @@ func TestServerCertIsASecretOnBothEngines(t *testing.T) {
 		}
 		cert := certs[0]
 		if want := c.ContainerBlock(p).Name + certSuffix; cert.Name != want {
-			t.Errorf("%s: cert secret name = %q, want %q (derived from container.name)", p, cert.Name, want)
+			t.Errorf("%s: cert secret name = %q, want %q (derived from the container name)", p, cert.Name, want)
 		}
 		if list[len(list)-1].Name != cert.Name {
 			t.Errorf("%s: the certificate must be appended LAST (got %q last); prepending it would shift every "+
@@ -133,10 +133,10 @@ func TestServerCertificateReachesTheContainerOnBothEngines(t *testing.T) {
 	if !strings.Contains(quadlet, wantSecret) {
 		t.Errorf("quadlet must mount the certificate from podman's store (%q):\n%s", wantSecret, quadlet)
 	}
-	// No host file at all: not the operator's certificate, and not the bundle an
-	// earlier build wrote under baseDir -- which is 0600 and owned by container
-	// root, so the default non-root broker could not read it.
-	for _, host := range []string{pc.TLS.Cert, pc.TLS.CertKey, ServerCertBundlePath(pc)} {
+	// No host file at all: not the operator's certificate and not a bundle written on
+	// the host -- which would be 0600 and owned by container root, so the default
+	// non-root broker could not read it.
+	for _, host := range []string{pc.TLS.Cert, pc.TLS.CertKey} {
 		if strings.Contains(quadlet, host) {
 			t.Errorf("quadlet must NOT name the host file %q: the certificate rides the secret store\n%s", host, quadlet)
 		}
@@ -163,41 +163,6 @@ func TestServerCertificateReachesTheContainerOnBothEngines(t *testing.T) {
 		if strings.Contains(body, certMount) {
 			t.Errorf("%s mentions %q with no certificate configured:\n%s", name, certMount, body)
 		}
-	}
-}
-
-// TestServerCertBundlePathIsPosixAndUnderBaseDir pins the LEGACY path: where an
-// earlier build wrote podman's bundle, and so the one file
-// container.removeLegacyCertBundle deletes. If it drifted from what those builds
-// wrote, an upgraded host would keep a private key on disk with nothing to say so.
-func TestServerCertBundlePathIsPosixAndUnderBaseDir(t *testing.T) {
-	c := load(t, config.Podman)
-	got := ServerCertBundlePath(c)
-	if strings.ContainsRune(got, '\\') {
-		t.Errorf("path %q must use forward slashes: it names a file on the Linux host podman runs on, "+
-			"even when this tool is driven from Windows", got)
-	}
-	if !strings.HasPrefix(got, c.Podman.BaseDir+"/") {
-		t.Errorf("path %q must sit directly under podman.baseDir %q", got, c.Podman.BaseDir)
-	}
-	if !strings.HasSuffix(got, ".pem") {
-		t.Errorf("path %q should end in .pem", got)
-	}
-	// The container name is in the FILENAME, not just the directory, so two brokers
-	// sharing one baseDir cannot overwrite each other's key.
-	if !strings.Contains(got, c.Podman.Container.Name) {
-		t.Errorf("path %q must carry the container name", got)
-	}
-	c2 := load(t, config.Podman)
-	c2.Podman.Container.Name = "other-broker"
-	if ServerCertBundlePath(c2) == got {
-		t.Error("two brokers sharing a baseDir must not share a bundle path")
-	}
-	// A trailing separator on baseDir must not double up.
-	c3 := load(t, config.Podman)
-	c3.Podman.BaseDir = "/opt/solace/"
-	if strings.Contains(ServerCertBundlePath(c3), "//") {
-		t.Errorf("a trailing separator on baseDir produced %q", ServerCertBundlePath(c3))
 	}
 }
 
@@ -229,7 +194,7 @@ func TestFileBackedSecretIsExemptFromSecretPreflight(t *testing.T) {
 // and a defined one would be silently substituted.
 func TestComposeEscapesTheDollarSign(t *testing.T) {
 	c := load(t, config.Docker)
-	c.Docker.Container.HealthCheck = config.HealthCheck{
+	c.Docker.HealthCheck = config.HealthCheck{
 		Enabled: true, Interval: "5s", Timeout: "5s", Retries: 3, StartPeriod: "60s",
 		Cmd: []string{"sh", "-c", "curl -sf http://localhost:$PORT/health || exit 1"},
 	}
@@ -265,7 +230,7 @@ func TestComposeEscapesTheDollarSign(t *testing.T) {
 func TestComposeQuotesIdentifierScalars(t *testing.T) {
 	for _, name := range []string{"yes", "no", "on", "off", "true", "false", "0123", "1.5", "y"} {
 		c := load(t, config.Docker)
-		c.Docker.Container.Name = name
+		c.Docker.Name = name
 		body := string(Compose(c, c.ResolveNode(config.Primary)))
 
 		for _, want := range []string{
@@ -332,7 +297,7 @@ func TestDeployDigestEnvVarIsFixedAndDistinct(t *testing.T) {
 	}
 	c := load(t, config.Docker)
 	for _, name := range []string{"solace", "SOLACE_DEPLOY_SHA256", "x"} {
-		c.Docker.Container.Name = name
+		c.Docker.Name = name
 		for _, s := range ContainerSecrets(c, config.Docker) {
 			if s.EnvVar() == DeployDigestEnvVar {
 				t.Errorf("container %q: secret %s folds to %q, the deploy digest's variable", name, s.Name, s.EnvVar())

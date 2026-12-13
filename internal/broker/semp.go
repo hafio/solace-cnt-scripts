@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/containerart/workload"
+
 	"solace/internal/config"
 )
 
@@ -22,9 +24,9 @@ import (
 
 // defaultSEMPPort is the broker's own plaintext SEMP port, the fallback used
 // only when no TLS port can be resolved (TLS is preferred; plaintext with a
-// warning is the last resort); host networking -- an opt-in now that bridge is
-// the default, and what sempPort reads an empty mode in a hand-built Config as --
-// binds it directly on the mate host's interface.
+// warning is the last resort); host networking -- an opt-in, since an empty
+// network.mode is the engine's bridge network -- binds it directly on the mate host's
+// interface.
 const defaultSEMPPort = 8080
 
 // defaultTLSSEMPPort is the broker's own TLS SEMP port. The operator's default
@@ -55,7 +57,9 @@ func sempPort(cfg *config.Config, p config.Platform) (port int, tls bool, err er
 	tlsConfigured := cfg.TLS.Cert != "" && cfg.TLS.CertKey != ""
 
 	net := cfg.NetworkBlock(p)
-	if net.Mode != "bridge" {
+	// network.mode is not filled: anything but host is the engine's bridge network,
+	// which publishes network.ports.
+	if cfg.HostNetwork(p) {
 		if tlsConfigured {
 			return defaultTLSSEMPPort, true, nil
 		}
@@ -82,17 +86,17 @@ func sempPort(cfg *config.Config, p config.Platform) (port int, tls bool, err er
 }
 
 // bridgeHostPort returns the host-side port of the bridge-mode network.ports
-// entry whose container side is containerPort, or false if none maps it.
+// entry whose container side is containerPort over tcp, or false if none maps it.
+// Each entry is read with the module's ParsePort, so a bare port (8080, the same on
+// both sides, which the artifacts write as 8080:8080) is found too; a range on
+// either side is not one port and is passed over.
 func bridgeHostPort(ports []string, containerPort string) (int, bool) {
 	for _, entry := range ports {
-		parts := strings.Split(entry, ":")
-		if len(parts) < 2 {
+		p, fe := workload.ParsePort(entry)
+		if fe != nil || p.Protocol == "udp" || p.Container != containerPort {
 			continue
 		}
-		if strings.TrimSuffix(parts[len(parts)-1], "/tcp") != containerPort {
-			continue
-		}
-		if port, err := strconv.Atoi(parts[len(parts)-2]); err == nil {
+		if port, err := strconv.Atoi(p.Host); err == nil {
 			return port, true
 		}
 	}
@@ -184,6 +188,11 @@ type backupTarget struct {
 // machine, this request crosses the network between hosts, so the plaintext
 // case always carries a warning naming the fix.
 func (o *Ops) backupSEMPTarget() (backupTarget, error) {
+	// A light load leaves semp.adminPass empty when semp.adminPassEnv names a variable
+	// this shell has not set; the mate is never sent an empty password.
+	if err := o.Cfg.UnsetSecret(&o.Cfg.SEMP.AdminPass); err != nil {
+		return backupTarget{}, err
+	}
 	ip := o.Cfg.Redundancy.Backup.Addr
 	if ip == "" {
 		return backupTarget{}, fmt.Errorf("redundancy.backup.addr is not set; the coordinated redundancy test needs it to reach " +

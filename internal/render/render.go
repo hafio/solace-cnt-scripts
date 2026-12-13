@@ -40,6 +40,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/containerart/compose"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 
 	"solace/internal/config"
 )
@@ -70,7 +71,7 @@ const (
 func BrokerCR(c *config.Config) []byte {
 	var b strings.Builder
 
-	repo := c.Image.Repo
+	repo := c.Image.Name
 	if c.Image.Registry != "" {
 		repo = c.Image.Registry + "/" + repo
 	}
@@ -83,7 +84,8 @@ func BrokerCR(c *config.Config) []byte {
 	fmt.Fprint(&b, "spec:\n")
 	fmt.Fprint(&b, "  image:\n")
 	// Quoted: a tag such as 10.10 is a valid tag and, bare, a YAML float (10.1). The
-	// characters are held to the reference grammar at load (config.validateImage).
+	// characters are held to the reference grammar at load (the shared module's image
+	// check).
 	fmt.Fprintf(&b, "    repository: %q\n", repo)
 	fmt.Fprintf(&b, "    tag: %q\n", c.Image.Tag)
 	// A closed, already-validated enum, so it is emitted bare like updateStrategy.
@@ -102,7 +104,7 @@ func BrokerCR(c *config.Config) []byte {
 		fmt.Fprintf(&b, "    name: %s\n", c.K8s.ServiceAccount)
 	}
 	// The three states of config.Config.AdminSecretName: a Secret this tool builds from
-	// semp.adminPass (named, or <kubernetes.name>-admin), one it only references, or none
+	// semp.adminPass (<kubernetes.name>-admin), one it only references, or none
 	// -- the field omitted, and the Solace operator generates
 	// <kubernetes.name>-pubsubplus-admin-creds with a random password of its own.
 	adminSecret := c.AdminSecretName()
@@ -164,7 +166,7 @@ func BrokerCR(c *config.Config) []byte {
 	if s.CPU != "" {
 		fmt.Fprintf(&b, "    messagingNodeCpu: %q\n", s.CPU)
 	}
-	fmt.Fprintf(&b, "    messagingNodeMemory: %s\n", c.K8s.MsgNode.Mem)
+	fmt.Fprintf(&b, "    messagingNodeMemory: %s\n", c.K8s.Resources.Memory)
 
 	fmt.Fprint(&b, "  storage:\n")
 	if c.K8s.Storage.Class != "" {
@@ -188,9 +190,8 @@ func BrokerCR(c *config.Config) []byte {
 		fmt.Fprintf(&b, "  timezone: %q\n", c.Timezone)
 	}
 
-	// Keyed on the resolved name (config.Config.TLSServerSecretName), not the raw field: a
-	// supplied cert/key pair with no name configured builds <kubernetes.name>-tls, and the
-	// CR has to reference that same name. All four fields are always written together --
+	// Keyed on the resolved name (config.Config.TLSServerSecretName): a supplied cert/key
+	// pair builds <kubernetes.name>-tls, and the CR has to reference that same name. All four fields are always written together --
 	// the CRD defaults serverTlsConfigSecret to example-tls-secret and swaps the two
 	// filename defaults, so leaving any one to the CRD is a pod that cannot mount.
 	if name := c.TLSServerSecretName(); name != "" {
@@ -206,20 +207,36 @@ func BrokerCR(c *config.Config) []byte {
 	writeStringMap(&b, "  podLabels:\n", c.K8s.PodLabels)
 	writeNodeAssignment(&b, c)
 
+	svc := c.K8s.Service
 	fmt.Fprint(&b, "  service:\n")
-	fmt.Fprint(&b, "    type: LoadBalancer\n")
-	writeLBAnnotations(&b, c.K8s.LoadBalancer)
-	// Omitted entirely when kubernetes.ports is unset, so the CRD's default for
+	// A closed enum the shared module has checked, emitted bare. A Config built in code
+	// without ApplyDefaults carries none and gets the type this renderer always wrote.
+	svcType := svc.Type
+	if svcType == "" {
+		svcType = "LoadBalancer"
+	}
+	fmt.Fprintf(&b, "    type: %s\n", svcType)
+	writeLBAnnotations(&b, svc)
+	// Omitted entirely when kubernetes.service.ports is unset, so the CRD's default for
 	// spec.service.ports -- the operator's own list -- applies; a bare `ports:` would be a
-	// null left for the apiserver to interpret. A list that IS set replaces that default whole.
-	if len(c.K8s.Ports) > 0 {
+	// null left for the apiserver to interpret. A list that IS set replaces that default
+	// whole. port is the Service's port and targetPort the broker container's (0: the same
+	// number); an empty protocol is TCP, which this renderer always wrote.
+	if len(svc.Ports) > 0 {
 		fmt.Fprint(&b, "    ports:\n")
-		for _, entry := range c.K8s.Ports {
-			p := parsePort(entry)
-			fmt.Fprintf(&b, "    - containerPort: %s\n", p.container)
-			fmt.Fprintf(&b, "      name: %s\n", p.name)
-			fmt.Fprintf(&b, "      protocol: %s\n", p.proto)
-			fmt.Fprintf(&b, "      servicePort: %s\n", p.service)
+		for _, sp := range svc.Ports {
+			target := sp.TargetPort
+			if target == 0 {
+				target = sp.Port
+			}
+			proto := sp.Protocol
+			if proto == "" {
+				proto = "TCP"
+			}
+			fmt.Fprintf(&b, "    - containerPort: %d\n", target)
+			fmt.Fprintf(&b, "      name: %s\n", sp.Name)
+			fmt.Fprintf(&b, "      protocol: %s\n", proto)
+			fmt.Fprintf(&b, "      servicePort: %d\n", sp.Port)
 		}
 	}
 
@@ -265,24 +282,24 @@ func writeCustomVolumeMounts(b *strings.Builder, c *config.Config) {
 func writeSecurity(b *strings.Builder, k config.K8sConfig) {
 	if sc := k.SecurityContext; sc.Configured() {
 		fmt.Fprint(b, "  securityContext:\n")
-		if sc.RunAsUser != "" {
+		if config.StatedID(sc.RunAsUser) {
 			fmt.Fprintf(b, "    runAsUser: %s\n", sc.RunAsUser)
 		}
-		if sc.FSGroup != "" {
+		if config.StatedID(sc.FSGroup) {
 			fmt.Fprintf(b, "    fsGroup: %s\n", sc.FSGroup)
 		}
 	}
 	if cs := k.ContainerSecurity; cs.Configured() {
 		fmt.Fprint(b, "  brokerContainerSecurity:\n")
-		if cs.RunAsUser != "" {
+		if config.StatedID(cs.RunAsUser) {
 			fmt.Fprintf(b, "    runAsUser: %s\n", cs.RunAsUser)
 		}
-		if cs.RunAsGroup != "" {
+		if config.StatedID(cs.RunAsGroup) {
 			fmt.Fprintf(b, "    runAsGroup: %s\n", cs.RunAsGroup)
 		}
 		// Never readOnlyRootFilesystem: this tool does not support a read-only root
-		// on any platform (docs/container-security.md, rule 6), and the retained
-		// field exists only so Validate can refuse it by name.
+		// on Kubernetes (docs/container-security.md, rule 6), and the key is not one it
+		// reads.
 	}
 }
 
@@ -476,8 +493,12 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-func writeLBAnnotations(b *strings.Builder, lb config.LoadBalancer) {
-	if lb.IP == "" && lb.IPPool == "" && len(lb.Annotations) == 0 {
+// writeLBAnnotations emits spec.service.annotations: the MetalLB keys of
+// kubernetes.service.loadBalancer, then kubernetes.service.annotations in key order,
+// both halves quoted.
+func writeLBAnnotations(b *strings.Builder, svc config.KubeService) {
+	lb := svc.LoadBalancer
+	if lb.IP == "" && lb.IPPool == "" && len(svc.Annotations) == 0 {
 		return
 	}
 	fmt.Fprint(b, "    annotations:\n")
@@ -489,18 +510,17 @@ func writeLBAnnotations(b *strings.Builder, lb config.LoadBalancer) {
 		fmt.Fprintf(b, "      metallb.universe.tf/address-pool: %s\n", lb.IPPool)
 		fmt.Fprintf(b, "      metallb.io/address-pool: %s\n", lb.IPPool)
 	}
-	for _, a := range lb.Annotations {
-		writeKeyValueEntry(b, "      ", a)
+	for _, k := range sortedKeys(svc.Annotations) {
+		fmt.Fprintf(b, "      %q: %q\n", k, svc.Annotations[k])
 	}
 }
 
 // writeKeyValueEntry emits a user-supplied "key: value" fragment as a quoted YAML
-// mapping entry. These configured forms (loadBalancer.annotations,
-// placement.labels*) are free text, so pasting them in verbatim would let a value
-// carrying a colon, a quote or a leading '@' silently corrupt the document;
-// quoting both halves keeps the structure intact whatever the value is -- anything
-// landing in a structured format gets escaped. Validate has already rejected an
-// entry with no key at all.
+// mapping entry. These configured forms (placement.labels*) are free text, so pasting
+// them in verbatim would let a value carrying a colon, a quote or a leading '@' silently
+// corrupt the document; quoting both halves keeps the structure intact whatever the value
+// is -- anything landing in a structured format gets escaped. Validate has already
+// rejected an entry with no key at all.
 func writeKeyValueEntry(b *strings.Builder, indent, entry string) {
 	key, value := cut(entry, ":")
 	fmt.Fprintf(b, "%s%q: %q\n", indent, strings.TrimSpace(key), strings.TrimSpace(value))
@@ -585,8 +605,12 @@ func containerSecretSpecs(c *config.Config) []secretSpec {
 		})
 	}
 	// Only when the key is actually encrypted: an empty passphrase must not
-	// produce a secret the broker would then try to unlock a plain key with.
-	if c.TLS.CertPassphrase != "" {
+	// produce a secret the broker would then try to unlock a plain key with. A
+	// tls.certPassphraseEnv states it too, as ManagesAdminSecret reads
+	// semp.adminPassEnv: the full load refuses that variable unset, and a light load
+	// leaves the value empty but still needs the name, so `remove` deletes the secret
+	// `deploy` created.
+	if c.TLS.CertPassphrase != "" || c.TLS.CertPassphraseEnv != "" {
 		specs = append(specs, secretSpec{
 			envKey:     "tls_servercertificate_passphrase",
 			configKey:  "tls.certPassphrase",
@@ -728,10 +752,7 @@ func ContainerSecrets(c *config.Config, p config.Platform) []ContainerSecret {
 	// deliver it the way they deliver every other credential: docker from the compose
 	// child's environment, podman from its own secret store, each mounted at certMount
 	// with the engine's default 0444 mode, so any run user can read it, root or not.
-	// Nothing is written to the host. (Podman used to bind-mount a 0600 host file here
-	// instead, which the default non-root broker could not read;
-	// container.removeLegacyCertBundle deletes that file from hosts an earlier build
-	// deployed.)
+	// Nothing is written to the host.
 	//
 	// It is NOT a containerSecretSpecs entry, which is the trap worth naming: EnvPairs
 	// walks that list directly, so a spec would emit a second, wrongly spelled
@@ -750,22 +771,6 @@ func ContainerSecrets(c *config.Config, p config.Platform) []ContainerSecret {
 		})
 	}
 	return secrets
-}
-
-// ServerCertBundlePath is where an EARLIER build wrote podman's copy of the
-// server-certificate bundle, as a host file the quadlet unit bind-mounted at
-// certMount. Nothing writes or mounts it any more -- the certificate rides podman's
-// secret store (ContainerSecrets) -- and it survives only so
-// container.removeLegacyCertBundle can delete that file, private key and all, from a
-// host deployed before the change.
-//
-// The container name is in the filename, not just the directory, because two
-// brokers on one host could share a baseDir. Forward slashes always: the value is a
-// path on the Linux host podman runs on, even when this tool is driven from Windows,
-// so filepath must not touch it.
-func ServerCertBundlePath(c *config.Config) string {
-	base := strings.TrimRight(c.Podman.BaseDir, "/")
-	return base + "/" + c.Podman.Container.Name + certSuffix + ".pem"
 }
 
 // EnvPairs ports gen_env_pairs: the ordered broker config for a container host,
@@ -863,11 +868,8 @@ func EnvPairs(c *config.Config, id config.NodeIdentity) []EnvPair {
 	return pairs
 }
 
-// healthPort is where the broker serves its own health-check endpoints.
-const healthPort = "5550"
-
 // healthCmd is the probe argv for a container health check: the configured one, or
-// the built-in readiness probe. /health-check/readiness reports whether the broker
+// the built-in readiness probe (config.BuiltinHealthCmd). /health-check/readiness reports whether the broker
 // is ready to carry traffic rather than merely running, which is the distinction
 // that makes `docker ps`/`compose ps` and podman's auto-restart meaningful. It
 // exists from broker 10.26 onward, and config.Validate refuses to enable the
@@ -877,7 +879,7 @@ func healthCmd(hc config.HealthCheck) []string {
 	if len(hc.Cmd) > 0 {
 		return hc.Cmd
 	}
-	return []string{"curl", "-fs", "http://localhost:" + healthPort + "/health-check/readiness"}
+	return config.BuiltinHealthCmd()
 }
 
 func groupKey(node, suffix string) string {
@@ -889,7 +891,7 @@ func Quadlet(c *config.Config, id config.NodeIdentity) []byte {
 	const p = config.Podman
 	cb := c.ContainerBlock(p)
 	net := c.NetworkBlock(p)
-	uid, gid := splitUser(cb.RunUser)
+	uid, gid := splitUser(cb.RunAs)
 
 	var b strings.Builder
 	fmt.Fprint(&b, "[Unit]\n")
@@ -942,9 +944,9 @@ func Quadlet(c *config.Config, id config.NodeIdentity) []byte {
 	// arbitrates quorum, carries no spool and routes no traffic (config.MonitorCPUs
 	// / MonitorMem). Only the two CAPS change -- shm and the ulimits below are
 	// broker requirements and host ceilings, identical on every role.
-	set, mem := cb.CPUSet, cb.Mem
+	set, mem := cb.Resources.CPUSet, cb.Resources.Memory
 	if id.IsMonitor() {
-		set, mem = cb.MonitorCPUSet, config.MonitorMem
+		set, mem = cb.Resources.MonitorCPUSet, config.MonitorMem
 	}
 	if set != "" {
 		fmt.Fprintf(&b, "PodmanArgs=--cpuset-cpus=%s\n", set)
@@ -974,12 +976,13 @@ func Quadlet(c *config.Config, id config.NodeIdentity) []byte {
 		fmt.Fprintf(&b, "HealthStartPeriod=%s\n", quadlet.EscapePercent(hc.StartPeriod))
 	}
 	// Host networking only when the operator asked for it (the default is bridge);
-	// bridge publishes network.ports as written, and nothing when the list is empty.
+	// bridge publishes network.ports, each entry with both sides written
+	// (publishedPort), and nothing when the list is empty.
 	if net.Mode == "host" {
 		fmt.Fprint(&b, "Network=host\n")
 	} else {
 		for _, port := range net.Ports {
-			fmt.Fprintf(&b, "PublishPort=%s\n", port)
+			fmt.Fprintf(&b, "PublishPort=%s\n", publishedPort(port))
 		}
 	}
 	fmt.Fprintf(&b, "Volume=%s:%s:Z\n", cb.DataDir, dataMount)
@@ -1021,8 +1024,12 @@ func Quadlet(c *config.Config, id config.NodeIdentity) []byte {
 // while `My.Broker` is a container name both engines accept. So this lowercases and
 // maps every other character to '-' rather than validating, because refusing a
 // perfectly good container name over a compose spelling rule would be the wrong
-// trade. The first character needs no repair: config already requires it to be a
-// letter or a digit (engineContainerNameRE), and lowercasing keeps it one.
+// trade. The first character needs no repair: the shared module requires it to be a
+// letter or a digit, and lowercasing keeps it one.
+//
+// docker.projectName, which the module holds to compose's own grammar, is checked now
+// and replaces this derived name in step 2 of the adoption round; until then the file
+// keeps the name it has always had.
 //
 // An empty name yields the empty string, which Compose writes as `name: ""`: a
 // Config built in code without ApplyDefaults has no container name, and inventing
@@ -1072,7 +1079,7 @@ func Compose(c *config.Config, id config.NodeIdentity) []byte {
 	fmt.Fprintf(&b, "    image: %s\n", compose.Escape(c.Image.Ref()))
 	fmt.Fprintf(&b, "    container_name: %s\n", compose.Quote(cb.Name))
 	fmt.Fprintf(&b, "    hostname: %s\n", compose.Quote(id.Hostname))
-	fmt.Fprintf(&b, "    user: %s\n", compose.Quote(cb.RunUser))
+	fmt.Fprintf(&b, "    user: %s\n", compose.Quote(cb.RunAs))
 	fmt.Fprint(&b, "    restart: always\n")
 	// Deny extended privileges and privilege escalation (docs/container-security.md,
 	// rules 1 and 2), as compose.Posture states them. privileged: false is docker's
@@ -1105,9 +1112,9 @@ func Compose(c *config.Config, id config.NodeIdentity) []byte {
 	// arbitrates quorum, carries no spool and routes no traffic (config.MonitorCPUs
 	// / MonitorMem). Only the two CAPS change -- shm and the ulimits below are
 	// broker requirements and host ceilings, identical on every role.
-	set, mem := cb.CPUSet, cb.Mem
+	set, mem := cb.Resources.CPUSet, cb.Resources.Memory
 	if id.IsMonitor() {
-		set, mem = cb.MonitorCPUSet, config.MonitorMem
+		set, mem = cb.Resources.MonitorCPUSet, config.MonitorMem
 	}
 	if set != "" {
 		fmt.Fprintf(&b, "    cpuset: %s\n", compose.Quote(set))
@@ -1136,14 +1143,15 @@ func Compose(c *config.Config, id config.NodeIdentity) []byte {
 		fmt.Fprintf(&b, "      start_period: %s\n", hc.StartPeriod)
 	}
 	// Host networking only when the operator asked for it (the default is bridge).
-	// Bridge publishes network.ports as written and nothing else; an empty list
-	// writes no ports: key at all, since a bare one is a null compose has to guess at.
+	// Bridge publishes network.ports, each entry with both sides written
+	// (publishedPort), and nothing else; an empty list writes no ports: key at all,
+	// since a bare one is a null compose has to guess at.
 	if net.Mode == "host" {
 		fmt.Fprint(&b, "    network_mode: host\n")
 	} else if len(net.Ports) > 0 {
 		fmt.Fprint(&b, "    ports:\n")
 		for _, port := range net.Ports {
-			fmt.Fprintf(&b, "      - %s\n", compose.Quote(port))
+			fmt.Fprintf(&b, "      - %s\n", compose.Quote(publishedPort(port)))
 		}
 	}
 	fmt.Fprint(&b, "    volumes:\n")
@@ -1154,8 +1162,8 @@ func Compose(c *config.Config, id config.NodeIdentity) []byte {
 	fmt.Fprint(&b, "    environment:\n")
 	for _, pair := range EnvPairs(c, id) {
 		// Keys derive from identifier-checked config, so only the value can carry a
-		// `$`. Timezone is the free-text one, and config.Validate refuses a `$` in it
-		// at load; Quote doubles it anyway, as the render-side backstop.
+		// `$`. Timezone is the free-text one, and the shared module refuses a `$` in
+		// it at load; Quote doubles it anyway, as the render-side backstop.
 		fmt.Fprintf(&b, "      %s: %s\n", pair.Key, compose.Quote(pair.Value))
 	}
 	// Secrets are mounted as files under the name of the setting they feed (the
@@ -1177,7 +1185,7 @@ func Compose(c *config.Config, id config.NodeIdentity) []byte {
 	// TopSecrets write nothing for an empty list, but the list is never empty here:
 	// containerSecretSpecs always leads with the admin password, so the bytes are
 	// the same. Names are quoted for the same reason as the service key above: the
-	// secret name is derived from container.name, so it inherits whatever that is.
+	// secret name is derived from the container name, so it inherits whatever that is.
 	shared := make([]compose.Secret, 0, len(secrets))
 	for _, s := range secrets {
 		shared = append(shared, compose.Secret{Name: s.Name, Target: s.Target(), EnvVar: s.EnvVar()})
@@ -1241,27 +1249,6 @@ func SecretPreflight(c *config.Config, p config.Platform) error {
 
 // --- small helpers -----------------------------------------------------------
 
-type portSpec struct{ name, container, service, proto string }
-
-// parsePort splits a "name=containerPort[:servicePort][/proto]" entry, porting
-// the parsing in gen_yaml's ports loop. Defaults: proto TCP, servicePort =
-// containerPort.
-func parsePort(entry string) portSpec {
-	name, rest := cut(entry, "=")
-	proto := "TCP"
-	if i := strings.LastIndex(rest, "/"); i >= 0 {
-		proto = rest[i+1:]
-		rest = rest[:i]
-	}
-	container := rest
-	service := rest
-	if i := strings.Index(rest, ":"); i >= 0 {
-		container = rest[:i]
-		service = rest[i+1:]
-	}
-	return portSpec{name: name, container: container, service: service, proto: proto}
-}
-
 // parseToleration splits "key[=value]:effect", porting gen_yaml's toleration
 // parsing (key before the first ':', effect after the last ':').
 func parseToleration(s string) (key, value, effect string, equal bool) {
@@ -1278,13 +1265,24 @@ func parseToleration(s string) (key, value, effect string, equal bool) {
 	return keyPart, "", effect, false
 }
 
+// publishedPort writes one network.ports entry with both sides, as the module's
+// workload.Port.String writes it: [ip:]host:container[/protocol], an IPv6 address in
+// brackets and the protocol as the entry gave it. workload.ParsePort reads a bare entry
+// (8080, 8300-8302) as the same port on both sides, while an engine handed it bare
+// publishes it on a random host port, so it never reaches the artifact bare; an entry
+// with both sides comes out as written. An entry the module refuses -- load refuses it
+// first, so only a Config built in code gets here -- is written as it stands, for the
+// engine to refuse, rather than dropped.
+func publishedPort(entry string) string {
+	p, f := workload.ParsePort(entry)
+	if f != nil {
+		return entry
+	}
+	return p.String()
+}
+
 // splitUser splits "uid:gid" into its parts; a bare "uid" yields an empty gid.
 func splitUser(u string) (uid, gid string) { return cut(u, ":") }
-
-// splitPair is gone with ulimits.nofile. It split
-// <docker|podman>.container.ulimits.nofile's "soft:hard" into compose's two nested
-// keys; the pair is two int constants now (config.ContainerNoFileSoft/Hard) that
-// the compose renderer writes directly. splitUser above is unrelated and stays.
 
 // cut splits s on the first sep; if sep is absent, before=s and after="".
 func cut(s, sep string) (before, after string) {

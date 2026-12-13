@@ -129,7 +129,10 @@ Two halves, kept in step differently:
 - **What is logic is hand-written** -- the env-file emitter and the ports of
   `render.BrokerCR`, `k8s.GenSecrets`/`GenBroker` and `k8s.GenOperator`. Nothing in the
   suite runs the JavaScript, so a change to any of those Go renderers or to the env-file
-  schema needs the matching edit in the page, and this cross-check before it ships.
+  schema needs the matching edit in the page, and this cross-check before it ships. The
+  page's key names are pinned by no test: after a key move such as the one in
+  [migration.md](migration.md), the downloaded `env.yaml` must also pass
+  `solace-util validate`, which names any key the page still writes in its old spelling.
 
 The cross-check. Open the page, set up a scenario, download `env.yaml`, then:
 
@@ -191,7 +194,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | Path | Contents |
 | --- | --- |
 | `main.go` | Entry point (`cli.Execute()`). |
-| `internal/config` | Env-file schema, loading, defaults, validation, role helpers. |
+| `internal/config` | Env-file schema, loading, defaults, validation, role helpers. The keys shared with solmq-conn-util are the module's `envblock` types, inlined; see [The env file in code](#the-env-file-in-code). |
 | `internal/engine` | Wiring over the shared `runner` package: the `--verbose` announcer, `NoEnv` (every holder but compose refuses child environment), `IsEcho`, and the stream helpers `Run`, `Output` and `Interactive`. Exec, echo and quoting are the shared module's. |
 | `internal/render` | Templating for the broker CR, operator bundle, compose/run/quadlet artifacts. The shared pieces (scalar quoting and escaping, the privilege posture, secret wiring) come from the module's `containerart` packages; the artifacts are checked with `containerart/artifacttest`. |
 | `internal/broker` | Platform-agnostic config/verify operations over an injected transport. |
@@ -204,6 +207,41 @@ git tag v0.1.0 && git push origin v0.1.0
 | `internal/examples` | The embedded env-file templates `examples` prints, and the generator for `env/sample.yaml`. |
 | `env/` | Config files. `sample.yaml` is generated -- edit `internal/examples/assets/full.yaml`. |
 | `solace-yaml-generator.html` | The browser env-file generator; its `GEN` block is generated (see [The env-file generator page](#the-env-file-generator-page)). |
-| `docs/` | [commands.md](commands.md) -- generated CLI reference; [abbreviation.md](abbreviation.md) -- generated glossary of every short form; [configuration.md](configuration.md) -- the env file; [operations.md](operations.md) -- day-2 procedures; [developer.md](developer.md) -- this file; [test.md](test.md) -- the catalogue of every test; [parity.md](parity.md) -- the Docker, Podman and Kubernetes contract shared with the sibling solmq-conn-util. |
+| `docs/` | [commands.md](commands.md) -- generated CLI reference; [abbreviation.md](abbreviation.md) -- generated glossary of every short form; [configuration.md](configuration.md) -- the env file; [operations.md](operations.md) -- day-2 procedures; [developer.md](developer.md) -- this file; [test.md](test.md) -- the catalogue of every test; [migration.md](migration.md) -- moving an env file from an earlier release; [parity.md](parity.md) -- the Docker, Podman and Kubernetes contract shared with the sibling solmq-conn-util. |
 | `scripts/` | `dev.ps1` / `dev.sh` developer tooling. |
 | `graphify-out/` | Persistent knowledge graph of the repo. Rebuild with the `graphify` task. |
+
+## The env file in code
+
+`internal/config` does not declare the shared keys itself. `Config`, `DockerConfig`,
+`PodmanConfig` and `K8sConfig` inline the shared module's blocks from `envblock` (`Image`,
+`Docker`, `Podman`, `Kubernetes`, `Network`, `Resources`, `HealthCheck`, `Secrets`,
+`SecurityContext`, `ContainerSecurity`, `Placement`, `Service` and the `extraHosts` entries)
+and add this tool's own keys beside them (`monitorCpuset`, `dataDir`, `ulimits`, the
+`loadBalancer` keys, the storage and operator blocks, and the rest). The module's other
+packages the config package imports are `containerart/workload` (name, port and cpu-set
+rules), `kube` (the cluster client's check), `tilde` (a leading `~`), `abbrev`, `execguard`,
+`envref` and `podman`. `config` still never imports `convert` or `render`.
+
+The load order is the contract (`load` in `internal/config/load.go`):
+
+1. `DecodeStrict`: an unknown key is refused by its full path and line, with a hint naming
+   `docs/configuration.md` and `docs/migration.md`; a wrong kind of value is named by its key.
+2. `resolveSecretRefs`: the `...Env` references, `image.userEnv` and `image.passEnv` included.
+3. `AllowCommands`, then `ApplyDefaults` -- this tool's defaults, filled **before** the shared
+   check, which fills none of its own. A default that must not be written (`network.mode`) is
+   left empty.
+4. `expandHomePaths`: `tilde.Expand` on every path key; `resolveQuadletDir`.
+5. The check, then `rebaseHostPaths`. `config.Load` runs `Validate`: `refuseUnappliable`
+   (`extraHosts` on Kubernetes), then the module's check of the platform's whole key set
+   (`sharedProblems`, every problem at once), then `validateOwn`, which stops at the first
+   failure. `config.LoadLight` runs `ValidateLight`, which holds only the keys that reach a
+   command line to the module's rules.
+
+A command is marked `fullEnv` in `internal/cli/helpers.go` when it reads the whole file
+(`validate`, `deploy` and `generate`, on `broker` and `operator`, and the top-level
+`validate`); the pre-run hook loads those with `config.Load` and every other command with
+`config.LoadLight`, and a broker command on the light check also calls `RequireBrokerTarget`.
+A key added to the schema is either in the module's block (add it there first) or one of this
+tool's own: decode it with a field, default it in `ApplyDefaults`, check it in `validateOwn`,
+and add its row to [configuration.md](configuration.md) and `internal/examples/assets/full.yaml`.

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -135,6 +136,20 @@ func (c *Config) FillStandaloneNodeName(hostname string) bool {
 	}
 	c.Redundancy.Primary.Name = hostname
 	return true
+}
+
+// CheckFilledNodeName holds the routername FillStandaloneNodeName took from this host's
+// own name to the node-name rule (nodeNameRE), which the full check holds a written
+// redundancy.primary.name to. A host whose name breaks it -- an upper-case letter, an
+// underscore -- has to state redundancy.primary.name, since the name is never lower-cased
+// on load. The host name is not shown.
+func (c *Config) CheckFilledNodeName() error {
+	if n := c.Redundancy.Primary.Name; n == "" || nodeNameRE.MatchString(n) {
+		return nil
+	}
+	return errors.New("redundancy.primary.name is unset, so this standalone broker would take this host's own " +
+		"name as its routername, and that name breaks the node-name rule: lower-case letters, digits, '-' and " +
+		"'.' only. State redundancy.primary.name in the env file")
 }
 
 // ResolveNode returns this host's identity for the given role, honoring

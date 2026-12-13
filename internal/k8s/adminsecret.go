@@ -42,9 +42,10 @@ func AdminSecretInUse(cfg *config.Config) string {
 }
 
 // ReadAdminPassword reads the broker's admin password back out of AdminSecretInUse, for a
-// command that must authenticate when the env file carries no semp.adminPass. It goes
-// through readSecretKey, the reader replication already uses, and adds the next step that
-// fits whichever Secret it was.
+// command that must authenticate when the env file carries no semp.adminPass, or a light
+// command whose semp.adminPassEnv names an unset variable. It goes through readSecretKey,
+// the reader replication already uses, and adds the next step that fits whichever Secret
+// it was.
 func ReadAdminPassword(r runner.Runner, cfg *config.Config) (string, error) {
 	cmd, err := cfg.ClusterCommand()
 	if err != nil {
@@ -55,12 +56,26 @@ func ReadAdminPassword(r runner.Runner, cfg *config.Config) (string, error) {
 	if err == nil {
 		return pass, nil
 	}
-	next := fmt.Sprintf("kubernetes.adminSecret names %s, which this tool references but never creates: it "+
-		"must exist in namespace %s with the key %s -- or set semp.adminPass", name, cfg.K8s.Namespace, adminPassKey)
-	if cfg.AdminSecretName() == "" {
-		next = fmt.Sprintf("semp.adminPass and kubernetes.adminSecret are both unset, so the Solace operator "+
-			"generates %s when it first reconciles the broker -- deploy the broker first, or set semp.adminPass",
-			name)
+	var next string
+	switch {
+	case cfg.ManagesAdminSecret():
+		// A light command whose semp.adminPassEnv names a variable this shell does not
+		// hold: the password is in the Secret deploy built from it.
+		why := "semp.adminPassEnv gives no password in this shell"
+		if unset := cfg.UnsetSecret(&cfg.SEMP.AdminPass); unset != nil {
+			why = unset.Error()
+		}
+		next = fmt.Sprintf("%s. The password is read back from %s instead, the Secret `broker deploy` builds from "+
+			"semp.adminPassEnv: it must exist in namespace %s with the key %s -- deploy the broker first, or "+
+			"export the variable", why, name, cfg.K8s.Namespace, adminPassKey)
+	case cfg.AdminSecretName() == "":
+		next = fmt.Sprintf("semp.adminPass and kubernetes.secrets.credentials.existing are both unset, so the "+
+			"Solace operator generates %s when it first reconciles the broker -- deploy the broker first, or set "+
+			"semp.adminPass", name)
+	default:
+		next = fmt.Sprintf("kubernetes.secrets.credentials.existing names %s, which this tool references but "+
+			"never creates: it must exist in namespace %s with the key %s -- or set semp.adminPass", name,
+			cfg.K8s.Namespace, adminPassKey)
 	}
 	return "", fmt.Errorf("%w\n  %s. Reading it needs `get secrets` in namespace %s", err, next, cfg.K8s.Namespace)
 }
@@ -142,7 +157,8 @@ func (c *Cluster) AdminPasswordPreflight(ctx context.Context) error {
 				"admin Secret and no semp.adminPass: the CR would drop that reference and the operator would generate "+
 				"%s with a new random password, which the broker ignores -- it read its password once, on a fresh "+
 				"data volume -- so nothing would hold its working password.\n"+
-				"  Keep the reference: set kubernetes.adminSecret: %s (or semp.adminPass to that password)",
+				"  Keep the reference: set kubernetes.secrets.credentials.existing: %s (or semp.adminPass to that "+
+				"password)",
 				name, live, generated, live)
 		}
 		return nil
@@ -162,13 +178,15 @@ func (c *Cluster) AdminPasswordPreflight(ctx context.Context) error {
 	if err != nil && kube.Forbidden(stderr) {
 		c.progress().Warn("not checked: whether namespace %s holds an earlier broker's data -- this identity may "+
 			"not get persistentvolumeclaims there. If broker %s was removed with its data kept, set semp.adminPass "+
-			"to its admin password (or kubernetes.adminSecret to a Secret holding it) before deploying: the "+
+			"to its admin password (or kubernetes.secrets.credentials.existing to a Secret holding it) before "+
+			"deploying: the "+
 			"operator would otherwise generate a new password the kept data does not accept", c.ns(), name)
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("check namespace %q for an earlier broker's data before letting the operator generate "+
-			"its admin password: %w\n  Set semp.adminPass (or kubernetes.adminSecret) to deploy without this check",
+			"its admin password: %w\n  Set semp.adminPass (or kubernetes.secrets.credentials.existing) to deploy "+
+			"without this check",
 			c.ns(), err)
 	}
 	var kept []string
@@ -188,7 +206,8 @@ func (c *Cluster) AdminPasswordPreflight(ctx context.Context) error {
 		"semp.adminPass: the operator would generate %s with a new random password, but the data keeps the password "+
 		"it was first deployed with -- the broker reads it only on a fresh data volume -- so nothing would hold its "+
 		"working password, and in HA the standby and monitor pods would never become Ready.\n"+
-		"  Set semp.adminPass to that broker's admin password (or kubernetes.adminSecret to a Secret holding it), "+
+		"  Set semp.adminPass to that broker's admin password (or kubernetes.secrets.credentials.existing to a "+
+		"Secret holding it), "+
 		"or, if the data is not needed, remove it first with `broker remove --delete-data`",
 		name, c.ns(), strings.Join(kept, ", "), unread, generated)
 }

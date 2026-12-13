@@ -9,8 +9,9 @@ import (
 	"solace/internal/config"
 )
 
-// wrappedCfg is haCfg with a multi-token kubernetes.command -- the shape the bash KUBE
-// variable carried (bash/env/customer-sample:7 set a whole kubectl profile).
+// wrappedCfg is haCfg whose cluster command line carries leading arguments: the
+// --kubeconfig and --context that kubernetes.contextFile and kubernetes.context make (the
+// shape the bash KUBE variable carried, a whole kubectl profile).
 //
 // `microk8s` is a chained runner, not a CLI this tool drives, so the execution
 // guard refuses it from config alone; the operator approves it with
@@ -19,7 +20,9 @@ import (
 // config's own TestValidatorAndExecutorAgree.
 func wrappedCfg() *config.Config {
 	cfg := haCfg()
-	cfg.K8s.Command = config.Command{"microk8s", "kubectl", "--kubeconfig", "/tmp/kc"}
+	cfg.K8s.CLI = "microk8s"
+	cfg.K8s.ContextFile = "/tmp/kc"
+	cfg.K8s.Context = "dr"
 	if err := cfg.AllowCommands([]string{"microk8s"}); err != nil {
 		panic("wrappedCfg: " + err.Error()) // a fixture bug, not a test failure
 	}
@@ -30,7 +33,7 @@ func wrappedCfg() *config.Config {
 // hostile or merely unreviewed env file has.
 func unapprovedCfg() *config.Config {
 	cfg := haCfg()
-	cfg.K8s.Command = config.Command{"microk8s", "kubectl"}
+	cfg.K8s.CLI = "microk8s"
 	return cfg
 }
 
@@ -102,11 +105,11 @@ func TestExecutorRefusesUnapprovedRuntime(t *testing.T) {
 // withLeading is the argv prefix wrappedCfg contributes ahead of every subcommand:
 // everything after argv[0].
 func withLeading(rest ...string) []string {
-	return append([]string{"kubectl", "--kubeconfig", "/tmp/kc"}, rest...)
+	return append([]string{"--kubeconfig", "/tmp/kc", "--context", "dr"}, rest...)
 }
 
 // TestClusterHonoursRuntime: every Cluster helper must run argv[0] from
-// kubernetes.command and place its leading arguments ahead of the subcommand.
+// kubernetes.cli and place its leading arguments ahead of the subcommand.
 func TestClusterHonoursRuntime(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -161,7 +164,7 @@ func TestClusterHonoursRuntime(t *testing.T) {
 				t.Errorf("method = %q, want %q", got.method, tc.wantMethod)
 			}
 			if got.name != "microk8s" {
-				t.Errorf("argv[0] = %q, want microk8s (from kubernetes.command)", got.name)
+				t.Errorf("argv[0] = %q, want microk8s (from kubernetes.cli)", got.name)
 			}
 			if !eqArgs(got.args, tc.wantArgs) {
 				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
@@ -233,7 +236,7 @@ func TestTransportHonoursRuntime(t *testing.T) {
 				t.Errorf("method = %q, want %q", got.method, tc.wantMethod)
 			}
 			if got.name != "microk8s" {
-				t.Errorf("argv[0] = %q, want microk8s (from kubernetes.command)", got.name)
+				t.Errorf("argv[0] = %q, want microk8s (from kubernetes.cli)", got.name)
 			}
 			if !eqArgs(got.args, tc.wantArgs) {
 				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
@@ -246,7 +249,7 @@ func TestTransportHonoursRuntime(t *testing.T) {
 // with the default runtime the argv must be byte-identical to what the hardcoded
 // kubectl constant produced, so no existing dry-run assertion shifts.
 func TestRuntimeDefaultArgvUnchanged(t *testing.T) {
-	cfg := haCfg() // Command is config.Command{"kubectl"} -- no leading args
+	cfg := haCfg() // kubernetes.cli is kubectl, with no contextFile or context -- no leading args
 	rr := &recRunner{}
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.kubectl(context.Background(), "get", "pods"); err != nil {

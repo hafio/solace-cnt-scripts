@@ -144,15 +144,13 @@ func eqArgs(a, b []string) bool {
 
 func dockerCfg() *config.Config {
 	c := &config.Config{}
-	c.Docker.Command = config.Command{"docker"}
-	c.Docker.Container.Name = "solace"
+	c.Docker.Name = "solace"
 	return c
 }
 
 func podmanCfg() *config.Config {
 	c := &config.Config{}
-	c.Podman.Command = config.Command{"podman"}
-	c.Podman.Container.Name = "sol-pod"
+	c.Podman.Name = "sol-pod"
 	return c
 }
 
@@ -161,11 +159,11 @@ func podmanCfg() *config.Config {
 func TestTransportExecArgs(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name    string
-		cfg     *config.Config
-		p       config.Platform
-		call    func(tr broker.Transport)
-		want    capCall
+		name string
+		cfg  *config.Config
+		p    config.Platform
+		call func(tr broker.Transport)
+		want capCall
 	}{
 		{
 			"docker Run has no -- and no -i",
@@ -319,15 +317,20 @@ func TestTransportEchoHidesUploadBody(t *testing.T) {
 // password. BackupSEMPPreflight is the exported path that reaches the channel
 // (redundancy-test is its production caller); its error (Echo's empty output
 // carries no 2xx) is expected -- by then the request has been echoed, which is
-// the point.
+// the point. The mate's SEMP port is read from the Ops' own platform's network block,
+// so the Ops is set to podman as production sets it (cli's ops_container.go), and that
+// block is host: an empty network.mode is the engine's bridge, and a bridge with no
+// SEMP port in network.ports is refused before anything is sent.
 func TestTransportEchoHidesSEMPConfig(t *testing.T) {
 	buf := &bytes.Buffer{}
 	cfg := podmanCfg()
+	cfg.Podman.Network.Mode = "host"
 	cfg.Redundancy.Enabled = "true"
 	cfg.SEMP = config.SEMP{AdminPass: "SECRET-ADMIN-PW"}
 	cfg.Redundancy.Backup.Addr = "10.0.0.12"
 	tr := NewTransport(runner.Echo{W: buf}, cfg, config.Podman)
 	o := broker.New(tr, cfg, nil)
+	o.Platform = config.Podman
 
 	if err := o.BackupSEMPPreflight(context.Background()); err == nil {
 		t.Fatal("BackupSEMPPreflight over Echo should fail (empty output carries no 2xx)")
@@ -362,7 +365,7 @@ func TestTransportRefusesWhatContainercliRefuses(t *testing.T) {
 		t.Errorf("Upload with no destination err = %v, want containercli's refusal", err)
 	}
 	nameless := dockerCfg()
-	nameless.Docker.Container.Name = ""
+	nameless.Docker.Name = ""
 	if err := NewTransport(rr, nameless, config.Docker).Run(ctx, config.Primary, "ls"); err == nil ||
 		!strings.Contains(err.Error(), "container name") {
 		t.Errorf("Run with no container name err = %v, want containercli's refusal", err)

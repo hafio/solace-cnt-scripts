@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 
 	"solace/internal/config"
@@ -229,10 +231,10 @@ func (c *Cluster) validate(ctx context.Context, scope validateScope) error {
 
 // validationRows is the one section that is NOT an echo: config.Load already ran
 // Validate over the whole env file before this command's report could even start
-// building, so a malformed kubernetes.ports entry (or any other invalid field)
+// building, so a malformed kubernetes.service.ports entry (or any other invalid field)
 // would have failed loudly right there, before this report ever runs. These rows
 // say so plainly instead of leaving an operator to infer it, and report what
-// Validate actually leaves resolved: cfg.K8s.Ports as the CR will carry it -- or,
+// Validate actually leaves resolved: the Service ports as the CR will carry them -- or,
 // when the env file left it unset, that the CR carries none and the operator's own
 // default applies. That is real,
 // already-checked information -- not merely echoed -- so unlike configRows below
@@ -241,11 +243,11 @@ func (c *Cluster) validate(ctx context.Context, scope validateScope) error {
 func (c *Cluster) validationRows(rep *checkReport) {
 	rep.config = append(rep.config,
 		okRow("env file", "accepted -- an invalid field would have stopped this command before this report could run"))
-	rep.config = append(rep.config, portRows(c.Cfg.K8s.Ports)...)
+	rep.config = append(rep.config, portRows(c.Cfg.K8s.Service.Ports)...)
 }
 
 // portsPerRow groups the ports row into fixed-width chunks rather than one row
-// per port. A full kubernetes.ports list runs to 17 entries or more; one row
+// per port. A full kubernetes.service.ports list runs to 17 entries or more; one row
 // each would make this section alone longer than every other section in the
 // report combined, and one unwrapped line would run far past what every other
 // row in this report reads as (KVRowAt's tag plus the checkKeyWidth key column
@@ -256,17 +258,18 @@ func (c *Cluster) validationRows(rep *checkReport) {
 const portsPerRow = 4
 
 // portRows renders ports as a leading count row plus its pairs wrapped across
-// as many continuation rows as it takes. cfg.K8s.Ports entries are already in
-// the exact "name=port[:service][/proto]" form render.parsePort decodes, so
-// they are printed verbatim -- reformatting them here would risk the report
-// showing something other than what actually gets rendered into the broker CR.
+// as many continuation rows as it takes, each entry as portEntry spells it.
 //
 // An empty list says the operator's default applies, never "none": the CR then
 // carries no spec.service.ports and the installed CRD fills its own list in. No count
 // is given, since which list that is belongs to the operator version, not this file.
-func portRows(ports []string) []checkRow {
-	if len(ports) == 0 {
+func portRows(sps []envblock.ServicePort) []checkRow {
+	if len(sps) == 0 {
 		return []checkRow{okRow("ports", "not set -- the CR omits them and the operator's default applies")}
+	}
+	ports := make([]string, len(sps))
+	for i, sp := range sps {
+		ports[i] = portEntry(sp)
 	}
 	rows := make([]checkRow, 0, len(ports)/portsPerRow+1)
 	for i := 0; i < len(ports); i += portsPerRow {
@@ -283,6 +286,36 @@ func portRows(ports []string) []checkRow {
 	return rows
 }
 
+// portEntry spells one Service port as name=containerPort, then :servicePort when the
+// Service's port differs from the container's (targetPort), then /protocol when the env
+// file states one -- the numbers the broker CR carries, in the compact form one row of the
+// report has room for.
+func portEntry(sp envblock.ServicePort) string {
+	target := sp.TargetPort
+	if target == 0 {
+		target = sp.Port
+	}
+	s := sp.Name + "=" + strconv.Itoa(target)
+	if sp.Port != target {
+		s += ":" + strconv.Itoa(sp.Port)
+	}
+	if sp.Protocol != "" {
+		s += "/" + sp.Protocol
+	}
+	return s
+}
+
+// clusterCmdText is the cluster command line the env file makes, for the report: the
+// guarded command when it builds, else the refusal, which config.Load has already
+// reported and so is not expected here.
+func clusterCmdText(cfg *config.Config) string {
+	cmd, err := cfg.ClusterCommand()
+	if err != nil {
+		return "(refused: " + err.Error() + ")"
+	}
+	return cmd.String()
+}
+
 // configRows is everything readable from the env file alone. Every row is [INFO]:
 // it is what you asked for, not proof of anything.
 func (c *Cluster) configRows(rep *checkReport) {
@@ -296,19 +329,19 @@ func (c *Cluster) configRows(rep *checkReport) {
 		info("namespace", "%s", cfg.K8s.Namespace),
 		info("name", "%s", cfg.K8s.Name),
 		info("image", "%s", cfg.Image.Ref()),
-		// The NAME shown is the derived default when kubernetes.imagePullSecret is unset
-		// and credentials are present, so this reports the Secret that will actually
-		// exist, not merely what the env file spelled out.
+		// The NAME shown is the derived one when image.user and image.pass are present,
+		// so this reports the Secret that will actually exist, not merely what the env
+		// file spelled out.
 		info("image pull", "secret=%s creds=%s",
 			orNone(cfg.ImagePullSecretName()), setOrNone(cfg.ManagesImagePullSecret())),
 		info("redundancy", "%s", mode),
-		info("cluster cmd", "%s", cfg.K8s.Command.String()),
+		info("cluster cmd", "%s", clusterCmdText(cfg)),
 	)
 
 	rep.operator = append(rep.operator,
 		info("image", "%s", operatorImage(cfg)),
-		info("cpu", "%s", orNone(cfg.K8s.Operator.CPU)),
-		info("mem", "%s", orNone(cfg.K8s.Operator.Mem)),
+		info("cpu", "%s", orNone(cfg.K8s.Operator.Resources.CPU)),
+		info("mem", "%s", orNone(cfg.K8s.Operator.Resources.Memory)),
 		// What THIS env file asks for, which is not necessarily what is running: the
 		// operator is shared, so a deploy applies the union of this list and the
 		// installed one. operatorInstallRow reports what the cluster actually says.
@@ -323,13 +356,13 @@ func (c *Cluster) configRows(rep *checkReport) {
 	rep.broker = append(rep.broker,
 		info("update strategy", "%s", orNone(cfg.K8s.UpdateStrategy)),
 		info("scaling tier", "%d connections", cfg.Scaling.MaxConnections),
-		// MsgNode.Mem, not Storage.MsgNodeSize: the first is the container's memory
+		// Resources.Memory, not Storage.MsgNodeSize: the first is the container's memory
 		// limit (rendered as the CR's messagingNodeMemory), the second is the size
 		// of its data volume. They are different numbers with similar names, and
 		// reporting the disk size as "mem" is exactly the confusion this row exists
 		// to prevent.
 		info("cpu", "%s", orNone(cfg.Scaling.CPU)),
-		info("mem", "%s", orNone(cfg.K8s.MsgNode.Mem)),
+		info("mem", "%s", orNone(cfg.K8s.Resources.Memory)),
 		info("message storage", "%s", orNone(cfg.K8s.Storage.MsgNodeSize)),
 		info("monitor storage", "%s", orNone(cfg.K8s.Storage.MonNodeSize)),
 	)
@@ -357,11 +390,8 @@ func (c *Cluster) configRows(rep *checkReport) {
 		// "tls secret: solace-tls-secret" reads as "this tool will create it" in the
 		// case where it will not, and a missing Secret is only discovered by the
 		// operator failing to mount it.
-		origin := "built from tls.cert/tls.certKey"
-		if cfg.K8s.TLSServerSecret == "" {
-			// The derived default is otherwise invisible until something mounts it.
-			origin += "; name derived from kubernetes.name"
-		}
+		// The derived name is otherwise invisible until something mounts it.
+		origin := "built from tls.cert/tls.certKey; name derived from kubernetes.name"
 		if !cfg.ManagesTLSSecret() {
 			origin = "must already exist -- this env file supplies no cert/key"
 		}
@@ -385,8 +415,8 @@ func (c *Cluster) configRows(rep *checkReport) {
 
 	p := cfg.K8s.Placement
 	rep.placement = append(rep.placement,
-		info("loadBalancer", "ip=%s pool=%s",
-			orNone(cfg.K8s.LoadBalancer.IP), orNone(cfg.K8s.LoadBalancer.IPPool)),
+		info("service", "type=%s ip=%s pool=%s", orNone(cfg.K8s.Service.Type),
+			orNone(cfg.K8s.Service.LoadBalancer.IP), orNone(cfg.K8s.Service.LoadBalancer.IPPool)),
 		info("node labels", "p=%d b=%d m=%d",
 			len(p.LabelsPrimary), len(p.LabelsBackup), len(p.LabelsMonitor)),
 		info("anti-affinity", "%d namespace(s)", len(p.AntiAffinityNS)),
@@ -682,11 +712,8 @@ func adminSecretRow(cfg *config.Config) checkRow {
 	name := cfg.AdminSecretName()
 	switch {
 	case name != "" && cfg.ManagesAdminSecret():
-		origin := "built from semp.adminPass, deleted by broker remove"
-		if cfg.K8s.AdminSecret == "" {
-			origin += "; name derived from kubernetes.name"
-		}
-		return info("admin secret", "%s (%s)", name, origin)
+		return info("admin secret", "%s (built from semp.adminPass, deleted by broker remove; name derived from "+
+			"kubernetes.name)", name)
 	case name != "":
 		return info("admin secret", "%s (must already exist -- referenced only, never created or deleted)", name)
 	}

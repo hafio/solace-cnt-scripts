@@ -21,12 +21,11 @@ redundancy:
                                     # on all three hosts
 
 image:
-  repo: solace-pubsub-standard      # mandatory
+  name: solace-pubsub-standard      # mandatory
   tag: "10.26.0.8755"               # mandatory
 
 semp:
   adminPass: CHANGE-ME-admin        # secret, mandatory
 
 docker:
-  container:
-    dataDir: /opt/solace/data       # host bind mount holding the message spool
+  dataDir: /opt/solace/data         # host bind mount holding the message spool

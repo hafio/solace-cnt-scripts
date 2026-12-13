@@ -28,33 +28,40 @@ import (
 // its own cluster CLI, one over SEMP -- so a dispatch that ignored `via` and always took
 // one branch would fail on the other site rather than pass on both.
 const replEnv = "redundancy:\n  enabled: false\n" +
-	"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+	"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 	"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 	"kubernetes:\n  name: dev-broker\n  namespace: solace\n" +
 	"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n" +
 	"replication:\n" +
 	"  sites:\n" +
-	"    - virtualRouterName: \"v:sg1\"\n" +
-	"      routerNames: [sg1]\n" +
-	"      endpoints:\n" +
-	"        - { host: 10.160.132.1, port: 55443, transport: ssl }\n" +
-	"      via:\n" +
-	"        kubernetes:\n" +
-	"          command: kubectl\n" +
-	"          namespace: solace-sg\n" +
-	"          name: sg-broker\n" +
-	"    - virtualRouterName: \"v:dr1\"\n" +
-	"      routerNames: [dr1]\n" +
-	"      endpoints:\n" +
-	"        - { host: 10.150.132.1, port: 55443, transport: ssl }\n" +
-	"      via:\n" +
-	"        semp:\n" +
-	"          host: 10.150.132.1\n" +
-	"          port: 1943\n" +
-	"          tls: true\n" +
-	"          pass: dr-admin-pw\n" +
+	"  - virtualRouterName: \"v:sg1\"\n" +
+	"    routerNames:\n" +
+	"    - sg1\n" +
+	"    endpoints:\n" +
+	"    - host: 10.160.132.1\n" +
+	"      port: 55443\n" +
+	"      transport: ssl\n" +
+	"    via:\n" +
+	"      kubernetes:\n" +
+	"        cli: kubectl\n" +
+	"        namespace: solace-sg\n" +
+	"        name: sg-broker\n" +
+	"  - virtualRouterName: \"v:dr1\"\n" +
+	"    routerNames:\n" +
+	"    - dr1\n" +
+	"    endpoints:\n" +
+	"    - host: 10.150.132.1\n" +
+	"      port: 55443\n" +
+	"      transport: ssl\n" +
+	"    via:\n" +
+	"      semp:\n" +
+	"        host: 10.150.132.1\n" +
+	"        port: 1943\n" +
+	"        tls: true\n" +
+	"        pass: dr-admin-pw\n" +
 	"  vpns:\n" +
-	"    - { name: ORDERS, activeAt: \"v:sg1\" }\n"
+	"  - name: ORDERS\n" +
+	"    activeAt: \"v:sg1\"\n"
 
 // replApp builds an App over replEnv with a recording runner, the shape every test here
 // needs: no cluster, and every kubectl call captured.
@@ -153,7 +160,7 @@ func TestMateSEMPPasswordIsTheMatesNotThisBrokers(t *testing.T) {
 
 // TestMateSEMPPasswordReadsTheNamedSecret covers the passSecret branch: the value comes
 // back decoded, and the read names the MATE's Secret rather than this deployment's
-// adminSecret.
+// admin Secret.
 func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 	// "s3cret\n" -- base64 as a Secret stores it, trailing newline and all.
 	r := &opRunner{output: func(opCall) []byte { return []byte("czNjcmV0Cg==\n") }}
@@ -179,7 +186,7 @@ func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 		t.Errorf("read %q, want the MATE's Secret", argv)
 	}
 	if strings.Contains(argv, a.Cfg.AdminSecretName()) {
-		t.Errorf("read %q, want the mate's Secret rather than this deployment's adminSecret", argv)
+		t.Errorf("read %q, want the mate's Secret rather than this deployment's admin Secret", argv)
 	}
 }
 
@@ -325,7 +332,7 @@ func TestReportReplicationConfigMateAppliedNamesWhatPhase1Stopped(t *testing.T) 
 func TestResolveSitesRefusesAFileWithNoReplication(t *testing.T) {
 	r := &opRunner{}
 	cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 		"semp:\n  adminPass: "+smokeAdminPass+"\n"+
 		"kubernetes:\n  name: dev-broker\n  namespace: solace\n"+
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n", config.K8s)
@@ -1742,7 +1749,7 @@ func TestOpK8sReplicationOpsReadThePodFromTheFlag(t *testing.T) {
 // still comes first, so a broker the file does not describe is refused before anything else.
 func TestOpCtrReplicationOpsRunOnTheContainerEngine(t *testing.T) {
 	env := "redundancy:\n  enabled: false\n  primary:\n    name: pri-host\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"docker: {}\npodman: {}\n" +
 		replEnv[strings.Index(replEnv, "replication:\n"):]

@@ -54,7 +54,7 @@ func healthyRootlessOut(nrOpen string) func(name string, args []string) []byte {
 			return []byte(procLimits(healthySessionCore))
 		case slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings"):
 			// 0:1 is this user mapped to container root; 1:65536 is the subuid
-			// range, which is what covers ctrCfg's runUser of 1000:0.
+			// range, which is what covers ctrCfg's runAs of 1000:0.
 			return []byte("0:1 1:65536 \n")
 		}
 		return nil
@@ -423,7 +423,7 @@ func TestCheckIDMappingRefusesAnUnmappedRunUser(t *testing.T) {
 	}
 	// The diagnosis and the command, not the mechanism: why a rootless container
 	// cannot use an unmapped id belongs in docs/operations.md, not in an error.
-	for _, want := range []string{"1000", "subuid", "runUser", "usermod --add-subuids", "podman system migrate"} {
+	for _, want := range []string{"1000", "subuid", "podman.runAs", "usermod --add-subuids", "podman system migrate"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error must mention %q, got: %v", want, err)
 		}
@@ -448,7 +448,7 @@ func TestCheckIDMappingPassesGidZeroWithAnEmptyGIDMap(t *testing.T) {
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("runUser 1000:0 needs no subgid allocation: %v", err)
 	}
-	if !strings.Contains(buf.String(), "id mapping: runUser 1000:0 is inside") {
+	if !strings.Contains(buf.String(), "id mapping: podman.runAs 1000:0 is inside") {
 		t.Errorf("the row must pass:\n%s", buf)
 	}
 }
@@ -458,7 +458,7 @@ func TestCheckIDMappingPassesGidZeroWithAnEmptyGIDMap(t *testing.T) {
 func TestCheckIDMappingSkipsNamedRunUser(t *testing.T) {
 	m, _, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	m.Cfg.Podman.Container.RunUser = "solace:solace"
+	m.Cfg.Podman.RunAs = "solace:solace"
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("a named runUser must not fail the block: %v", err)
 	}
@@ -943,7 +943,7 @@ func TestPrepHostMkdirFailureExplainsRootless(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed mkdir must fail prep")
 	}
-	for _, want := range []string{"/opt/solace/data", "podman.container.dataDir", "chown"} {
+	for _, want := range []string{"/opt/solace/data", "podman.dataDir", "chown"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the mkdir error must mention %q, got: %v", want, err)
 		}

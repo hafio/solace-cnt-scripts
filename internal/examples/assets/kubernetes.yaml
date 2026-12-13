@@ -13,7 +13,7 @@ redundancy:
                                     # three PVCs instead of one
 
 image:
-  repo: solace-pubsub-standard      # mandatory
+  name: solace-pubsub-standard      # mandatory
   tag: "10.26.0.8755"               # mandatory
 
 semp:

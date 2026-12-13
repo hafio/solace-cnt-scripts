@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
-
 	"solace/internal/config"
 )
 
@@ -79,18 +77,34 @@ SOLBK_STORAGE_MSGNODE="30Gi"
 SOLBK_ADM_PASS="secret-pass"
 `
 
-// strictDecode re-reads generated YAML with the same strict decoder Load uses,
+// k8sEnvNoPass is k8sEnv without the admin password, for the cases where the credentials
+// Secret is the one a name points at rather than one this tool builds from material.
+var k8sEnvNoPass = strings.Replace(k8sEnv, "SOLBK_ADM_PASS=\"secret-pass\"\n", "", 1)
+
+// strictDecode re-reads generated YAML with config.DecodeStrict, the decoder Load uses,
 // so an emitted key that is not in the schema fails the test rather than being
 // silently ignored.
 func strictDecode(t *testing.T, out []byte) *config.Config {
 	t.Helper()
-	var c config.Config
-	dec := yaml.NewDecoder(bytes.NewReader(out))
-	dec.KnownFields(true)
-	if err := dec.Decode(&c); err != nil {
+	c, err := config.DecodeStrict(out)
+	if err != nil {
 		t.Fatalf("generated YAML does not decode against the schema: %v\n%s", err, out)
 	}
-	return &c
+	return c
+}
+
+// checkBlockStyle fails on flow style in generated YAML: outside comments, a '[' anywhere
+// and a '{' that is not the empty map `: {}` of an empty platform section.
+func checkBlockStyle(t *testing.T, out []byte) {
+	t.Helper()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if strings.Contains(line, "[") || (strings.Contains(line, "{") && !strings.HasSuffix(line, ": {}")) {
+			t.Errorf("flow style in generated YAML: %q", line)
+		}
+	}
 }
 
 func convertOK(t *testing.T, src string, p config.Platform) Result {
@@ -120,9 +134,14 @@ func TestConvertUserPasswordsBecomeAdditionalUsers(t *testing.T) {
 	if u.Username != "appuser" || u.Password != "app-pass" || u.AccessLevel != "none" {
 		t.Errorf("converted user = %+v, want appuser/app-pass with the least-privileged level", u)
 	}
+	// The list's dash sits at the key's own indent, under semp.
+	if want := "\n  additionalUsers:\n  - username: appuser\n    accessLevel: none\n"; !strings.Contains(string(res.YAML), want) {
+		t.Errorf("the additional users are not written as a list at the key's indent:\n%s", res.YAML)
+	}
 	// convertOK succeeding is itself the proof that the emitted level is a valid
 	// one: Convert re-reads and validates its own output before returning.
-	for _, want := range []string{"entry 1 is not user=password", "entry 2 is not user=password", "accessLevel: none"} {
+	for _, want := range []string{"entry 1 is not user=password", "entry 2 is not user=password",
+		"SOLBK_USR_PASS became semp.additionalUsers with accessLevel: none"} {
 		if !hasWarning(res.Warnings, want) {
 			t.Errorf("warnings %q should mention %q", res.Warnings, want)
 		}
@@ -130,6 +149,9 @@ func TestConvertUserPasswordsBecomeAdditionalUsers(t *testing.T) {
 	for _, w := range res.Warnings {
 		if strings.Contains(w, secret) {
 			t.Errorf("a warning carried the malformed entry verbatim, which is the password: %q", w)
+		}
+		if strings.Contains(w, "admin.additionalUsers") {
+			t.Errorf("the warning names a key that does not exist (admin.additionalUsers): %q", w)
 		}
 	}
 }
@@ -157,14 +179,36 @@ func TestConvertLegacyK8sEnv(t *testing.T) {
 	if c.Redundancy.Enabled != "true" {
 		t.Errorf("redundancy.enabled = %q, want true", c.Redundancy.Enabled)
 	}
-	if c.Image.Repo != "solace-pubsub-standard" || c.Image.Tag != "latest" || c.Image.Registry != "localhost" {
-		t.Errorf("image = %+v", c.Image)
+	if c.Image.Name != "solace-pubsub-standard" || c.Image.Tag != "latest" || c.Image.Registry != "localhost" {
+		t.Errorf("image = registry %q name %q tag %q", c.Image.Registry, c.Image.Name, c.Image.Tag)
 	}
-	if c.K8s.ImagePullSecret != "registry-pull-secret" || c.Image.User != "docker-user" || c.Image.Pass != "docker-pass" {
-		t.Errorf("image credentials = %+v pullSecret=%q", c.Image, c.K8s.ImagePullSecret)
+	if c.Image.User != "docker-user" || c.Image.Pass != "docker-pass" {
+		t.Error("image.user and image.pass did not carry over")
 	}
-	if c.K8s.TLSServerSecret != "solace-tls-secret" {
-		t.Errorf("kubernetes.tlsServerSecret = %q, want solace-tls-secret", c.K8s.TLSServerSecret)
+	// The fixture names all three Secrets and also holds the material each was built from
+	// (answer C2): the material is written, no name is, and each old Secret is reported as
+	// staying behind in the cluster.
+	for _, name := range []string{"credentials", "tls", "imagePull"} {
+		if strings.Contains(string(res.YAML), "    "+name+":") {
+			t.Errorf("kubernetes.secrets.%s must not be written when the material is:\n%s", name, res.YAML)
+		}
+	}
+	for _, retired := range []string{"adminSecret", "tlsServerSecret", "imagePullSecret", "existing"} {
+		if strings.Contains(string(res.YAML), retired) {
+			t.Errorf("the YAML names %s, which a material-backed conversion does not write:\n%s", retired, res.YAML)
+		}
+	}
+	for _, old := range []string{"solace-cli-secret", "solace-tls-secret", "registry-pull-secret"} {
+		if !hasWarning(res.Warnings, old+`" stays behind`) {
+			t.Errorf("warnings %q should say the old Secret %s stays behind", res.Warnings, old)
+		}
+	}
+	for _, w := range res.Warnings {
+		for _, secret := range []string{"adminpassword123", "docker-pass", "monitorpassword123"} {
+			if strings.Contains(w, secret) {
+				t.Errorf("a warning carried a secret value: %q", w)
+			}
+		}
 	}
 	if c.K8s.Name != "solace-broker" || c.K8s.Namespace != "solace-namespace" {
 		t.Errorf("k8s identity = %q/%q", c.K8s.Name, c.K8s.Namespace)
@@ -175,9 +219,13 @@ func TestConvertLegacyK8sEnv(t *testing.T) {
 	if c.SEMP.AdminPass != "adminpassword123" || c.SEMP.MonitorPass != "monitorpassword123" {
 		t.Error("admin credentials did not carry over")
 	}
-	if c.K8s.Operator.CPU != "500m" || c.K8s.Operator.Mem != "512Mi" {
-		t.Errorf("operator resources = %+v", c.K8s.Operator)
+	if c.K8s.Resources.Memory != "3410Mi" {
+		t.Errorf("kubernetes.resources.memory = %q, want 3410Mi from SOLBK_MSGNODE_MEM", c.K8s.Resources.Memory)
 	}
+	if c.K8s.Operator.Resources.CPU != "500m" || c.K8s.Operator.Resources.Memory != "512Mi" {
+		t.Errorf("operator resources = %+v", c.K8s.Operator.Resources)
+	}
+	checkBlockStyle(t, res.YAML)
 	if c.Scaling.MaxConnections != 100 || c.Scaling.MaxSubscriptions != 50000 {
 		t.Errorf("scaling = %+v", c.Scaling)
 	}
@@ -217,11 +265,10 @@ func TestConvertLegacyK8sEnv(t *testing.T) {
 	if c.Replication.Configured() {
 		t.Errorf("replication must not be carried over from REPL_*, got %+v", c.Replication)
 	}
-	// KUBE was expanded unquoted by the bash scripts, so a whole kubectl profile
-	// has to survive the conversion as kubernetes.command, split into argv.
-	wantRuntime := config.Command{"kubectl", "--kubeconfig", "/home/localadmin/.kubeconfig-dev"}
-	if c.K8s.Command.String() != wantRuntime.String() {
-		t.Errorf("kubernetes.command = %v, want %v", c.K8s.Command, wantRuntime)
+	// KUBE was expanded unquoted by the bash scripts, so a kubectl profile has to survive
+	// the conversion as kubernetes.cli and kubernetes.contextFile (answer 7A).
+	if c.K8s.CLI != "kubectl" || c.K8s.ContextFile != "/home/localadmin/.kubeconfig-dev" || c.K8s.Context != "" {
+		t.Errorf("kubernetes cli/contextFile/context = %q/%q/%q", c.K8s.CLI, c.K8s.ContextFile, c.K8s.Context)
 	}
 	// EXDIR is bash plumbing; every other variable in the file is mapped, so the
 	// only warning allowed here is the replication advisory -- this fixture does set
@@ -232,10 +279,11 @@ func TestConvertLegacyK8sEnv(t *testing.T) {
 	// tier -- so it is dropped with a reason rather than carried over.
 	// SOLBK_DOMAINCERT_FOLDER is the third: the fixture sets both it and
 	// SOLBK_DOMAINCERT_FILES, so the join warning fires every time this fixture
-	// converts.
+	// converts. The fourth is "stays behind", once per Secret the fixture names and
+	// also holds the material for (asserted above).
 	for _, w := range res.Warnings {
 		if strings.Contains(w, "REPL_MATE") || strings.Contains(w, "SOLBK_MSGNODE_CPU") ||
-			strings.Contains(w, "SOLBK_DOMAINCERT_FOLDER") {
+			strings.Contains(w, "SOLBK_DOMAINCERT_FOLDER") || strings.Contains(w, "stays behind") {
 			continue
 		}
 		t.Errorf("unexpected warning converting the sample: %s", w)
@@ -314,37 +362,34 @@ func TestConvertContainer(t *testing.T) {
 	if c.Redundancy.Monitor.Name != "mon-host" || c.Redundancy.PSK != "PSKVALUE" {
 		t.Errorf("redundancy = %+v", c.Redundancy)
 	}
-	if c.Docker.Container.DataDir != "/opt/solace/data" || c.Docker.Container.RunUser != "1000:1000" {
-		t.Errorf("docker.container = %+v", c.Docker.Container)
+	if c.Docker.DataDir != "/opt/solace/data" || c.Docker.RunAs != "1000:1000" || c.Docker.Name != "solace" {
+		t.Errorf("docker dataDir/runAs/name = %q/%q/%q", c.Docker.DataDir, c.Docker.RunAs, c.Docker.Name)
 	}
 	// The retired keys must not be EMITTED: a file carrying one no longer loads, so
 	// writing it would produce a conversion that fails on the tool's own output.
 	// ulimits.core is live, so SOLBK_ULIMIT_CORE carries over as written.
-	u := c.Docker.Container.Ulimits
-	if u.NoFile != "" || u.MemLock != "" || c.Docker.Container.ShmSize != "" {
-		t.Errorf("retired keys were emitted: ulimits=%+v shmSize=%q", u, c.Docker.Container.ShmSize)
-	}
+	u := c.Docker.Ulimits
 	for _, retired := range []string{"nofile", "memlock", "shmSize"} {
 		if strings.Contains(string(res.YAML), retired) {
 			t.Errorf("the YAML still names the retired key %s:\n%s", retired, res.YAML)
 		}
 	}
 	if u.Core != "-1" {
-		t.Errorf("docker.container.ulimits.core = %q, want -1 from SOLBK_ULIMIT_CORE", u.Core)
+		t.Errorf("docker.ulimits.core = %q, want -1 from SOLBK_ULIMIT_CORE", u.Core)
 	}
 	// Nothing in the bootstraps named a cpuset, so the conversion emits none and the
 	// scaling tier supplies it at load. strictDecode stops before ApplyDefaults, so
 	// the default has to be asked for explicitly.
-	if c.Docker.Container.CPUSet != "" {
-		t.Errorf("convert should emit no cpuset, got %q", c.Docker.Container.CPUSet)
+	if c.Docker.Resources.CPUSet != "" {
+		t.Errorf("convert should emit no cpuset, got %q", c.Docker.Resources.CPUSet)
 	}
 	// A SEPARATE decode for the defaulted check: ApplyDefaults would also fill
 	// maxSpoolUsageMB with the container default of 100000, which is the value the
 	// spool assertion below is proving the conversion carried.
 	defaulted := strictDecode(t, res.YAML)
 	defaulted.ApplyDefaults(config.Docker)
-	if defaulted.Docker.Container.CPUSet != "0-1" {
-		t.Errorf("docker.container.cpuset = %q, want the tier default 0-1", defaulted.Docker.Container.CPUSet)
+	if defaulted.Docker.Resources.CPUSet != "0-1" {
+		t.Errorf("docker.resources.cpuset = %q, want the tier default 0-1", defaulted.Docker.Resources.CPUSet)
 	}
 	if c.Docker.Network.Mode != "host" {
 		t.Errorf("docker.network.mode = %q", c.Docker.Network.Mode)
@@ -360,6 +405,7 @@ func TestConvertContainer(t *testing.T) {
 	if !hasWarning(res.Warnings, "assumed docker") {
 		t.Errorf("warnings = %v, want the assumed-docker note", res.Warnings)
 	}
+	checkBlockStyle(t, res.YAML)
 }
 
 // TestConvertRetiredContainerLimitsAreDropped pins that each retired variable is
@@ -371,15 +417,16 @@ func TestConvertRetiredContainerLimitsAreDropped(t *testing.T) {
 	for _, p := range []config.Platform{config.Docker, config.Podman} {
 		res := convertOK(t, ctrEnv, p)
 		for _, tc := range []struct{ name, key, fixed string }{
-			{"SOLBK_SHM_SIZE", "container.shmSize", "2g"},
-			{"SOLBK_ULIMIT_NOFILE", "container.ulimits.nofile", "2448:1048576"},
-			{"SOLBK_ULIMIT_MEMLOCK", "container.ulimits.memlock", "-1"},
+			{"SOLBK_SHM_SIZE", "shmSize", "2g"},
+			{"SOLBK_ULIMIT_NOFILE", "ulimits.nofile", "2448:1048576"},
+			{"SOLBK_ULIMIT_MEMLOCK", "ulimits.memlock", "-1"},
 		} {
 			if !hasWarning(res.Warnings, tc.name+" is no longer supported") {
 				t.Errorf("%s: warnings = %v, want one naming %s", p, res.Warnings, tc.name)
 			}
-			if !hasWarning(res.Warnings, tc.key) {
-				t.Errorf("%s: the %s warning should name %s", p, tc.name, tc.key)
+			if !hasWarning(res.Warnings, tc.key+" has no key and is fixed at "+tc.fixed) {
+				t.Errorf("%s: the %s warning should say %s has no key and is fixed at %s: %v",
+					p, tc.name, tc.key, tc.fixed, res.Warnings)
 			}
 			if !hasWarning(res.Warnings, tc.fixed) {
 				t.Errorf("%s: the %s warning should name the fixed value %s", p, tc.name, tc.fixed)
@@ -393,19 +440,19 @@ func TestConvertRetiredContainerLimitsAreDropped(t *testing.T) {
 }
 
 // TestConvertCarriesTheCoreLimit: SOLBK_ULIMIT_CORE maps to the live
-// <platform>.container.ulimits.core on both engines, as written, with no warning --
+// <platform>.ulimits.core on both engines, as written, with no warning --
 // Load then holds the value to its grammar, naming the key. An unset variable
 // writes no ulimits block at all, so the default applies.
 func TestConvertCarriesTheCoreLimit(t *testing.T) {
 	for _, p := range []config.Platform{config.Docker, config.Podman} {
 		res := convertOK(t, strings.Replace(ctrEnv, `SOLBK_ULIMIT_CORE="-1"`, `SOLBK_ULIMIT_CORE="0"`, 1), p)
 		c := strictDecode(t, res.YAML)
-		b := c.Docker.Container
+		core := c.Docker.Ulimits.Core
 		if p == config.Podman {
-			b = c.Podman.Container
+			core = c.Podman.Ulimits.Core
 		}
-		if b.Ulimits.Core != "0" {
-			t.Errorf("%s: ulimits.core = %q, want 0 from SOLBK_ULIMIT_CORE", p, b.Ulimits.Core)
+		if core != "0" {
+			t.Errorf("%s: ulimits.core = %q, want 0 from SOLBK_ULIMIT_CORE", p, core)
 		}
 		if hasWarning(res.Warnings, "SOLBK_ULIMIT_CORE") {
 			t.Errorf("%s: SOLBK_ULIMIT_CORE maps to a live key and must not be warned about: %v", p, res.Warnings)
@@ -445,14 +492,22 @@ func TestConvertPodmanSection(t *testing.T) {
 	if c.Podman.Rootful {
 		t.Error("PODMAN_ROOTLESS=true is the default now, so podman.rootful must not be set")
 	}
-	if c.Podman.Rootless != nil {
+	if strings.Contains(string(res.YAML), "rootless") {
 		t.Errorf("the retired podman.rootless must never be written:\n%s", res.YAML)
 	}
-	if c.Podman.QuadletDir != "/home/u/.config/containers/systemd" {
-		t.Errorf("podman.quadletDir = %q", c.Podman.QuadletDir)
+	// podman.quadletDir is no key any more: the directory follows from podman.rootful, so
+	// QUADLET_DIR is read, dropped and reported.
+	if strings.Contains(string(res.YAML), "quadletDir") || strings.Contains(string(res.YAML), "/home/u/") {
+		t.Errorf("QUADLET_DIR must not reach the YAML:\n%s", res.YAML)
 	}
-	if c.Podman.Container.Name != "solace" {
-		t.Errorf("podman.container.name = %q", c.Podman.Container.Name)
+	if !hasWarning(res.Warnings, "QUADLET_DIR") || !hasWarning(res.Warnings, "has no key") {
+		t.Errorf("warnings = %v, want QUADLET_DIR reported as having no key", res.Warnings)
+	}
+	if hasWarning(res.Warnings, "no YAML equivalent") {
+		t.Errorf("QUADLET_DIR was read, so it must not be reported unmapped: %v", res.Warnings)
+	}
+	if c.Podman.Name != "solace" {
+		t.Errorf("podman.name = %q", c.Podman.Name)
 	}
 	// The docker section must stay empty when podman was selected.
 	if strings.Contains(string(res.YAML), "\ndocker:") {
@@ -479,7 +534,7 @@ func TestConvertPodmanRootfulKeepsTheLegacyMeaning(t *testing.T) {
 			if !c.Podman.Rootful {
 				t.Errorf("a rootful source must emit podman.rootful: true:\n%s", res.YAML)
 			}
-			if c.Podman.Rootless != nil {
+			if strings.Contains(string(res.YAML), "rootless") {
 				t.Errorf("the retired key must not be written:\n%s", res.YAML)
 			}
 			if got := hasWarning(res.Warnings, "read as false (rootful)"); got != tc.wantWarn {
@@ -516,26 +571,47 @@ func TestConvertBashPlumbingIsSilent(t *testing.T) {
 	}
 }
 
-// TestConvertKubeMapsToK8sRuntime covers the shapes KUBE actually carried in the
-// field: bash expanded it unquoted, so a wrapper or a whole kubectl profile had
-// to survive as argv, not just a binary name.
-func TestConvertKubeMapsToK8sRuntime(t *testing.T) {
+// TestConvertKubeMapsToKubernetesClientKeys is the KUBE table of answer 7A. KUBE was
+// expanded unquoted by bash, so it could carry a whole profile; the schema now has three
+// keys, and only the shapes that fit them convert: oc, or kubectl with --kubeconfig and
+// --context in either spelling. Anything else becomes cli: kubectl with a warning that
+// names the KUBE value (a command line from the operator's own file, not a secret).
+func TestConvertKubeMapsToKubernetesClientKeys(t *testing.T) {
 	cases := []struct {
-		name, kube, want string
+		name, kube                string
+		cli, contextFile, context string
+		warn                      bool
 	}{
-		{"drop-in binary", `KUBE="oc"`, "oc"},
-		{"wrapper", `KUBE="microk8s kubectl"`, "microk8s kubectl"},
-		{"kubeconfig profile", `KUBE="kubectl --kubeconfig /tmp/kc"`, "kubectl --kubeconfig /tmp/kc"},
-		{"absolute path", `KUBE="/usr/local/bin/kubectl"`, "/usr/local/bin/kubectl"},
+		{"drop-in binary", "oc", "oc", "", "", false},
+		{"plain kubectl", "kubectl", "kubectl", "", "", false},
+		{"kubeconfig profile", "kubectl --kubeconfig /tmp/kc", "kubectl", "/tmp/kc", "", false},
+		{"kubeconfig with equals", "kubectl --kubeconfig=/tmp/kc", "kubectl", "/tmp/kc", "", false},
+		{"context", "kubectl --context prod", "kubectl", "", "prod", false},
+		{"context with equals", "kubectl --context=prod", "kubectl", "", "prod", false},
+		{"both flags", "kubectl --kubeconfig /tmp/kc --context prod", "kubectl", "/tmp/kc", "prod", false},
+		{"oc with a kubeconfig", "oc --kubeconfig /tmp/kc", "oc", "/tmp/kc", "", false},
+		{"wrapper", "microk8s kubectl", "kubectl", "", "", true},
+		{"absolute path", "/usr/local/bin/kubectl", "kubectl", "", "", true},
+		{"another flag", "kubectl --namespace x", "kubectl", "", "", true},
+		{"flag with no value", "kubectl --kubeconfig", "kubectl", "", "", true},
+		{"repeated flag", "kubectl --kubeconfig a --kubeconfig b", "kubectl", "", "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := convertOK(t, k8sEnv+tc.kube+"\n", config.K8s)
-			if got := strictDecode(t, res.YAML).K8s.Command; got.String() != tc.want {
-				t.Errorf("kubernetes.command = %q, want %q", got, tc.want)
+			res := convertOK(t, k8sEnv+"KUBE=\""+tc.kube+"\"\n", config.K8s)
+			c := strictDecode(t, res.YAML)
+			if c.K8s.CLI != tc.cli || c.K8s.ContextFile != tc.contextFile || c.K8s.Context != tc.context {
+				t.Errorf("cli/contextFile/context = %q/%q/%q, want %q/%q/%q", c.K8s.CLI, c.K8s.ContextFile,
+					c.K8s.Context, tc.cli, tc.contextFile, tc.context)
 			}
-			if hasWarning(res.Warnings, "KUBE") {
-				t.Errorf("KUBE maps to kubernetes.command now and must not warn; warnings = %v", res.Warnings)
+			if got := hasWarning(res.Warnings, "KUBE="); got != tc.warn {
+				t.Errorf("warned = %v, want %v: %v", got, tc.warn, res.Warnings)
+			}
+			if tc.warn && !hasWarning(res.Warnings, tc.kube) {
+				t.Errorf("the warning should name the KUBE value %q: %v", tc.kube, res.Warnings)
+			}
+			if hasWarning(res.Warnings, "no YAML equivalent") {
+				t.Errorf("KUBE was read, so it must not be reported unmapped: %v", res.Warnings)
 			}
 		})
 	}
@@ -543,7 +619,7 @@ func TestConvertKubeMapsToK8sRuntime(t *testing.T) {
 
 // TestConvertKubeEchoIsDropped pins the one KUBE value that must not carry over:
 // "echo" was the bash trick for previewing commands, and as a real
-// kubernetes.command it would turn every cluster call into a no-op whose stdout the
+// kubernetes.cli it would turn every cluster call into a no-op whose stdout the
 // parsing steps then misread. The warning has to name what replaced it, which is
 // `generate` -- rendering the artifact rather than faking the command away.
 func TestConvertKubeEchoIsDropped(t *testing.T) {
@@ -551,20 +627,26 @@ func TestConvertKubeEchoIsDropped(t *testing.T) {
 	if !hasWarning(res.Warnings, "generate") {
 		t.Errorf("KUBE=echo should warn and point at generate; warnings = %v", res.Warnings)
 	}
-	if got := strictDecode(t, res.YAML).K8s.Command; len(got) != 0 {
-		t.Errorf("kubernetes.command = %q, want it omitted so the kubectl default applies", got)
+	c := strictDecode(t, res.YAML)
+	if c.K8s.CLI != "" || c.K8s.ContextFile != "" || c.K8s.Context != "" {
+		t.Errorf("the client keys = %q/%q/%q, want all omitted so the kubectl default applies",
+			c.K8s.CLI, c.K8s.ContextFile, c.K8s.Context)
 	}
 }
 
 // TestConvertKubeSilentOnContainerPlatform: KUBE belongs to the k8s bootstrap, so
 // a container conversion consumes it without emitting it and without warning.
 func TestConvertKubeSilentOnContainerPlatform(t *testing.T) {
-	res := convertOK(t, ctrEnv+"KUBE=\"kubectl\"\n", config.Docker)
-	if hasWarning(res.Warnings, "KUBE") {
-		t.Errorf("KUBE must be consumed silently on a container platform; warnings = %v", res.Warnings)
-	}
-	if got := strictDecode(t, res.YAML).K8s.Command; len(got) != 0 {
-		t.Errorf("a container conversion must not emit kubernetes.command, got %q", got)
+	// The plain CLI, and the values that warn on kubernetes: none of the client keys is
+	// written on a container platform, so no warning about them is either.
+	for _, kube := range []string{"kubectl", "microk8s kubectl", "echo"} {
+		res := convertOK(t, ctrEnv+"KUBE=\""+kube+"\"\n", config.Docker)
+		if hasWarning(res.Warnings, "KUBE") {
+			t.Errorf("KUBE=%q must be consumed silently on a container platform; warnings = %v", kube, res.Warnings)
+		}
+		if strings.Contains(string(res.YAML), "kubernetes:") || strings.Contains(string(res.YAML), "kubectl") {
+			t.Errorf("a container conversion must not emit the kubernetes client keys:\n%s", res.YAML)
+		}
 	}
 }
 
@@ -1033,46 +1115,117 @@ func TestGeneratedHeader(t *testing.T) {
 // TestConvertAdminSecretAlias covers the SOLBK_ADM_SECRET alias: the repo's own
 // bootstraps only ever defined SOLBK_USR_SECRET, but hand-maintained env files
 // exist that named the same Secret SOLBK_ADM_SECRET, so both convert to
-// kubernetes.adminSecret. When the two disagree the canonical name wins and the
-// choice is reported rather than made in silence.
+// kubernetes.secrets.credentials.existing when the file holds no admin password. When the
+// two disagree the canonical name wins and the choice is reported rather than made in
+// silence.
 func TestConvertAdminSecretAlias(t *testing.T) {
 	t.Run("alias alone maps", func(t *testing.T) {
-		res := convertOK(t, k8sEnv+"SOLBK_ADM_SECRET=\"alias-secret\"\n", config.K8s)
-		if got := strictDecode(t, res.YAML).K8s.AdminSecret; got != "alias-secret" {
-			t.Errorf("kubernetes.adminSecret = %q, want the alias value", got)
+		res := convertOK(t, k8sEnvNoPass+"SOLBK_ADM_SECRET=\"alias-secret\"\n", config.K8s)
+		if got := strictDecode(t, res.YAML).K8s.Secrets.Credentials.Existing; got != "alias-secret" {
+			t.Errorf("kubernetes.secrets.credentials.existing = %q, want the alias value", got)
 		}
 		if hasWarning(res.Warnings, "SOLBK_ADM_SECRET") {
 			t.Errorf("a clean alias mapping should not warn; warnings = %v", res.Warnings)
 		}
 	})
 	t.Run("canonical wins on disagreement", func(t *testing.T) {
-		res := convertOK(t, k8sEnv+"SOLBK_USR_SECRET=\"canonical\"\nSOLBK_ADM_SECRET=\"alias-secret\"\n", config.K8s)
-		if got := strictDecode(t, res.YAML).K8s.AdminSecret; got != "canonical" {
-			t.Errorf("kubernetes.adminSecret = %q, want the canonical SOLBK_USR_SECRET value", got)
+		res := convertOK(t, k8sEnvNoPass+"SOLBK_USR_SECRET=\"canonical\"\nSOLBK_ADM_SECRET=\"alias-secret\"\n", config.K8s)
+		if got := strictDecode(t, res.YAML).K8s.Secrets.Credentials.Existing; got != "canonical" {
+			t.Errorf("kubernetes.secrets.credentials.existing = %q, want the canonical SOLBK_USR_SECRET value", got)
 		}
 		if !hasWarning(res.Warnings, "disagree") {
 			t.Errorf("a conflicting alias must be reported; warnings = %v", res.Warnings)
 		}
 	})
 	t.Run("agreeing alias is silent", func(t *testing.T) {
-		res := convertOK(t, k8sEnv+"SOLBK_USR_SECRET=\"same\"\nSOLBK_ADM_SECRET=\"same\"\n", config.K8s)
-		if got := strictDecode(t, res.YAML).K8s.AdminSecret; got != "same" {
-			t.Errorf("kubernetes.adminSecret = %q, want %q", got, "same")
+		res := convertOK(t, k8sEnvNoPass+"SOLBK_USR_SECRET=\"same\"\nSOLBK_ADM_SECRET=\"same\"\n", config.K8s)
+		if got := strictDecode(t, res.YAML).K8s.Secrets.Credentials.Existing; got != "same" {
+			t.Errorf("kubernetes.secrets.credentials.existing = %q, want %q", got, "same")
 		}
 		if hasWarning(res.Warnings, "SOLBK_ADM_SECRET") {
 			t.Errorf("an agreeing alias should not warn; warnings = %v", res.Warnings)
+		}
+	})
+	t.Run("alias names the old Secret when the password is written", func(t *testing.T) {
+		res := convertOK(t, k8sEnv+"SOLBK_ADM_SECRET=\"alias-secret\"\n", config.K8s)
+		if !hasWarning(res.Warnings, `"alias-secret" stays behind`) {
+			t.Errorf("the alias is the old Secret's name; warnings = %v", res.Warnings)
 		}
 	})
 }
 
 // TestConvertWritesTheLegacyAdminSecretDefault: the bash tool defaulted the admin Secret
 // to solace-admin-secret, and this schema derives <kubernetes.name>-admin instead. A legacy
-// broker was built under the bash default, so a file that relied on it gets the name
-// written out -- converting must not repoint a running broker at a Secret it never had.
+// broker was built under the bash default, so a file that relied on it and holds no admin
+// password gets the name written out as kubernetes.secrets.credentials.existing --
+// converting must not repoint a running broker at a Secret it never had. With a password in
+// the file the material is written instead and the default name is the one reported as
+// staying behind.
 func TestConvertWritesTheLegacyAdminSecretDefault(t *testing.T) {
-	res := convertOK(t, k8sEnv, config.K8s) // no SOLBK_USR_SECRET, no SOLBK_ADM_SECRET
-	if got := strictDecode(t, res.YAML).K8s.AdminSecret; got != "solace-admin-secret" {
-		t.Errorf("kubernetes.adminSecret = %q, want the bash default the legacy broker was built under", got)
+	res := convertOK(t, k8sEnvNoPass, config.K8s) // no SOLBK_USR_SECRET, no SOLBK_ADM_SECRET
+	if got := strictDecode(t, res.YAML).K8s.Secrets.Credentials.Existing; got != "solace-admin-secret" {
+		t.Errorf("kubernetes.secrets.credentials.existing = %q, want the bash default the legacy broker was built under", got)
+	}
+	if hasWarning(res.Warnings, "stays behind") {
+		t.Errorf("no material was written, so no Secret is left behind: %v", res.Warnings)
+	}
+
+	res = convertOK(t, k8sEnv, config.K8s) // password present, no name
+	c := strictDecode(t, res.YAML)
+	if c.K8s.Secrets.Credentials.Existing != "" || c.SEMP.AdminPass != "secret-pass" {
+		t.Errorf("material must be written and no name: existing %q", c.K8s.Secrets.Credentials.Existing)
+	}
+	if !hasWarning(res.Warnings, `"solace-admin-secret" stays behind`) {
+		t.Errorf("the default name is the old Secret to report; warnings = %v", res.Warnings)
+	}
+}
+
+// TestConvertSecretMaterialBeatsTheOldName is answer C2: this tool builds each Secret from
+// the material in the file under a derived name, or uses the one named in existing, never
+// both. A source with a name and the material it was built from keeps the material, drops
+// the name and says the old Secret stays behind; a name with no material is the Secret the
+// broker runs with and becomes existing. Either one of the two material variables counts.
+// No warning carries a secret value.
+func TestConvertSecretMaterialBeatsTheOldName(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, old string
+		behind         bool      // the old Secret is reported as staying behind
+		want           [3]string // credentials, tls, imagePull existing
+	}{
+		{"credentials: password and name", k8sEnv + "SOLBK_USR_SECRET=\"old-admin\"\n", "old-admin", true,
+			[3]string{"", "", ""}},
+		{"credentials: name alone", k8sEnvNoPass + "SOLBK_USR_SECRET=\"old-admin\"\n", "old-admin", false,
+			[3]string{"old-admin", "", ""}},
+		{"tls: cert and name", k8sEnv + "SOLBK_SVR_SECRET=\"old-tls\"\nSOLBK_TLS_CERT=\"/t/c.crt\"\n", "old-tls", true,
+			[3]string{"", "", ""}},
+		{"tls: key and name", k8sEnv + "SOLBK_SVR_SECRET=\"old-tls\"\nSOLBK_TLS_CERTKEY=\"/t/c.key\"\n", "old-tls", true,
+			[3]string{"", "", ""}},
+		{"tls: name alone", k8sEnv + "SOLBK_SVR_SECRET=\"old-tls\"\n", "old-tls", false,
+			[3]string{"", "old-tls", ""}},
+		{"image pull: user and name", k8sEnv + "IMAGEREPO_SECRET=\"old-pull\"\nIMAGEREPO_USER=\"u\"\n", "old-pull", true,
+			[3]string{"", "", ""}},
+		{"image pull: pass and name", k8sEnv + "IMAGEREPO_SECRET=\"old-pull\"\nIMAGEREPO_PASS=\"pw-value\"\n", "old-pull", true,
+			[3]string{"", "", ""}},
+		{"image pull: name alone", k8sEnv + "IMAGEREPO_SECRET=\"old-pull\"\n", "old-pull", false,
+			[3]string{"", "", "old-pull"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := convertOK(t, tc.env, config.K8s)
+			c := strictDecode(t, res.YAML)
+			got := [3]string{c.K8s.Secrets.Credentials.Existing, c.K8s.Secrets.TLS.Existing, c.K8s.Secrets.ImagePull.Existing}
+			if got != tc.want {
+				t.Errorf("existing credentials/tls/imagePull = %q, want %q", got, tc.want)
+			}
+			if has := hasWarning(res.Warnings, `"`+tc.old+`" stays behind`); has != tc.behind {
+				t.Errorf("%q reported as staying behind = %v, want %v: %v", tc.old, has, tc.behind, res.Warnings)
+			}
+			for _, w := range res.Warnings {
+				if strings.Contains(w, "secret-pass") || strings.Contains(w, "pw-value") {
+					t.Errorf("a warning carried a secret value: %q", w)
+				}
+			}
+			checkBlockStyle(t, res.YAML)
+		})
 	}
 }
 
@@ -1083,7 +1236,7 @@ func TestConvertWritesTheLegacyAdminSecretDefault(t *testing.T) {
 func TestConvertK8sSecretNamesAreK8sOnly(t *testing.T) {
 	src := ctrEnv + "IMAGEREPO_SECRET=\"registry-pull-secret\"\nSOLBK_SVR_SECRET=\"solace-tls-secret\"\n"
 	res := convertOK(t, src, config.Docker)
-	for _, want := range []string{"kubernetes.imagePullSecret", "kubernetes.tlsServerSecret"} {
+	for _, want := range []string{"kubernetes.secrets.imagePull.existing", "kubernetes.secrets.tls.existing"} {
 		if !hasWarning(res.Warnings, want) {
 			t.Errorf("warnings %v should name %s", res.Warnings, want)
 		}
@@ -1092,10 +1245,231 @@ func TestConvertK8sSecretNamesAreK8sOnly(t *testing.T) {
 		t.Errorf("the two secrets must not resurface in the unmapped list; warnings = %v", res.Warnings)
 	}
 	out := string(res.YAML)
-	for _, forbidden := range []string{"pullSecret", "tlsServerSecret", "serverSecret"} {
+	for _, forbidden := range []string{"pullSecret", "tlsServerSecret", "serverSecret", "existing", "kubernetes:"} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("container YAML must not carry %s:\n%s", forbidden, out)
 		}
+	}
+}
+
+// TestConvertServicePorts covers SOLBK_PORTS on Kubernetes, "name=containerPort[:servicePort]
+// [/proto]", which becomes kubernetes.service.ports: port is the Service's port (the
+// servicePort, else the container port), targetPort is written only when it differs, and the
+// protocol is upper-cased. An entry of any other shape is dropped by its position, and the
+// ports list sits at the dash-at-the-parent-key indent.
+func TestConvertServicePorts(t *testing.T) {
+	src := k8sEnv + "SOLBK_PORTS=(\"semp=8080\" \"smf=55555:30555\" \"web=8008/tcp\" \"tls=1443:443/udp\" " +
+		"\"bad\" \"=80\" \"x=abc\" \"y=80:zz\")\n"
+	res := convertOK(t, src, config.K8s)
+	c := strictDecode(t, res.YAML)
+	want := []struct {
+		name         string
+		port, target int
+		proto        string
+	}{
+		{"semp", 8080, 0, ""},
+		{"smf", 30555, 55555, ""},
+		{"web", 8008, 0, "TCP"},
+		{"tls", 443, 1443, "UDP"},
+	}
+	got := c.K8s.Service.Ports
+	if len(got) != len(want) {
+		t.Fatalf("service.ports = %+v, want the %d well-formed entries", got, len(want))
+	}
+	for i, w := range want {
+		if got[i].Name != w.name || got[i].Port != w.port || got[i].TargetPort != w.target || got[i].Protocol != w.proto {
+			t.Errorf("service.ports[%d] = %+v, want %+v", i, got[i], w)
+		}
+	}
+	for _, pos := range []string{"4", "5", "6", "7"} {
+		if !hasWarning(res.Warnings, "SOLBK_PORTS entry "+pos+" is not name=containerPort[:servicePort][/proto]") {
+			t.Errorf("entry %s should be reported by position: %v", pos, res.Warnings)
+		}
+	}
+	// A targetPort equal to the port is left out, a differing one is written.
+	if !strings.Contains(string(res.YAML), "    ports:\n    - name: semp\n      port: 8080\n    - name: smf\n      port: 30555\n"+
+		"      targetPort: 55555\n") {
+		t.Errorf("service.ports is not laid out as expected:\n%s", res.YAML)
+	}
+	checkBlockStyle(t, res.YAML)
+}
+
+// TestConvertLoadBalancerAnnotations covers SOLBK_LOADBALANCER_ANOTN's "key: value" entries,
+// which become the kubernetes.service.annotations map, written in key order; an entry with
+// no key (no colon, or nothing before it) is dropped by position. The MetalLB address and
+// pool beside them land under kubernetes.service.loadBalancer.
+func TestConvertLoadBalancerAnnotations(t *testing.T) {
+	src := k8sEnv + "SOLBK_LOADBALANCER_IP=\"10.0.0.5\"\nSOLBK_IPPOOL=\"pool1\"\n" +
+		"SOLBK_LOADBALANCER_ANOTN=(\"service.beta/x: a: b\" \"metallb.universe.tf/allow-shared-ip: key1\" " +
+		"\"nocolon\" \": v\")\n"
+	res := convertOK(t, src, config.K8s)
+	c := strictDecode(t, res.YAML)
+	wantAnn := map[string]string{"metallb.universe.tf/allow-shared-ip": "key1", "service.beta/x": "a: b"}
+	if got := c.K8s.Service.Annotations; len(got) != len(wantAnn) ||
+		got["metallb.universe.tf/allow-shared-ip"] != "key1" || got["service.beta/x"] != "a: b" {
+		t.Errorf("service.annotations = %v, want %v", got, wantAnn)
+	}
+	if lb := c.K8s.Service.LoadBalancer; lb.IP != "10.0.0.5" || lb.IPPool != "pool1" {
+		t.Errorf("service.loadBalancer = %+v", lb)
+	}
+	for _, pos := range []string{"2", "3"} {
+		if !hasWarning(res.Warnings, "SOLBK_LOADBALANCER_ANOTN entry "+pos+" is not") {
+			t.Errorf("entry %s should be reported by position: %v", pos, res.Warnings)
+		}
+	}
+	if !strings.Contains(string(res.YAML), "    annotations:\n      \"metallb.universe.tf/allow-shared-ip\": key1\n"+
+		"      \"service.beta/x\": \"a: b\"\n") {
+		t.Errorf("annotations should be written in key order:\n%s", res.YAML)
+	}
+	checkBlockStyle(t, res.YAML)
+}
+
+// TestOperatorImageSplit covers SOLOP_IMAGE, one reference string, split into
+// kubernetes.operator.image's registry, name and tag. The first path part is the registry
+// when it holds a '.' or a ':' or is localhost; a digest after '@' becomes the tag; a
+// reference with no tag is reported, and nothing is invented for it.
+func TestOperatorImageSplit(t *testing.T) {
+	for _, tc := range []struct {
+		ref  string
+		want imageRef
+		warn bool
+	}{
+		{"", imageRef{}, false},
+		{"  ", imageRef{}, false},
+		{"solace/pubsubplus-eventbroker-operator:1.4.2", imageRef{"", "solace/pubsubplus-eventbroker-operator", "1.4.2"}, false},
+		{"ghcr.io/solacedev/op:1.5", imageRef{"ghcr.io", "solacedev/op", "1.5"}, false},
+		{"localhost/op:1", imageRef{"localhost", "op", "1"}, false},
+		{"reg:5000/op:1", imageRef{"reg:5000", "op", "1"}, false},
+		{"op:1", imageRef{"", "op", "1"}, false},
+		{" op:1 ", imageRef{"", "op", "1"}, false},
+		{"op@sha256:abc", imageRef{"", "op", "sha256:abc"}, false},
+		{"ghcr.io/x/op@sha256:abc", imageRef{"ghcr.io", "x/op", "sha256:abc"}, false},
+		{"ghcr.io/x/op", imageRef{"ghcr.io", "x/op", ""}, true},
+		{"localhost:5000/op", imageRef{"localhost:5000", "op", ""}, true},
+		{"op", imageRef{"", "op", ""}, true},
+	} {
+		got, warns := operatorImage(tc.ref)
+		if got != tc.want {
+			t.Errorf("operatorImage(%q) = %+v, want %+v", tc.ref, got, tc.want)
+		}
+		if (len(warns) > 0) != tc.warn {
+			t.Errorf("operatorImage(%q) warnings = %v, want a warning = %v", tc.ref, warns, tc.warn)
+		}
+	}
+}
+
+// TestConvertOperatorImage is the same split end to end: the three keys land under
+// kubernetes.operator.image, SOLOP_CPU and SOLOP_MEM under operator.resources, and a
+// reference with no tag leaves the tag unset with the warning.
+func TestConvertOperatorImage(t *testing.T) {
+	res := convertOK(t, k8sEnv+"SOLOP_IMAGE=\"ghcr.io/solacedev/op:1.5\"\nSOLOP_CPU=\"250m\"\nSOLOP_MEM=\"1Gi\"\n", config.K8s)
+	op := strictDecode(t, res.YAML).K8s.Operator
+	if op.Image.Registry != "ghcr.io" || op.Image.Name != "solacedev/op" || op.Image.Tag != "1.5" {
+		t.Errorf("operator.image = %+v", op.Image)
+	}
+	if op.Resources.CPU != "250m" || op.Resources.Memory != "1Gi" {
+		t.Errorf("operator.resources = %+v", op.Resources)
+	}
+	if hasWarning(res.Warnings, "SOLOP_IMAGE") {
+		t.Errorf("a full reference needs no warning: %v", res.Warnings)
+	}
+
+	res = convertOK(t, k8sEnv+"SOLOP_IMAGE=\"solace/op\"\n", config.K8s)
+	op = strictDecode(t, res.YAML).K8s.Operator
+	if op.Image.Name != "solace/op" || op.Image.Tag != "" {
+		t.Errorf("operator.image = %+v, want a name and no tag", op.Image)
+	}
+	if !hasWarning(res.Warnings, "SOLOP_IMAGE has no tag") {
+		t.Errorf("a missing tag must be reported: %v", res.Warnings)
+	}
+}
+
+// TestConvertContainerRuntime covers CONTAINER_RUNTIME, which named the engine binary.
+// docker.cli takes only docker, and podman's engine is always podman, so the one value
+// that has a key is docker on docker; anything else is dropped with a warning naming the
+// variable, its value and the platform, and a value that is the platform's own says
+// nothing.
+func TestConvertContainerRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name, runtime string
+		p             config.Platform
+		cli           string
+		warn          bool
+	}{
+		{"docker on docker", "docker", config.Docker, "docker", false},
+		{"podman on docker", "podman", config.Docker, "", true},
+		{"other binary on docker", "nerdctl", config.Docker, "", true},
+		{"podman on podman", "podman", config.Podman, "", false},
+		{"docker on podman", "docker", config.Podman, "", true},
+		{"unset", "", config.Docker, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := ctrEnv
+			if tc.runtime != "" {
+				src += "CONTAINER_RUNTIME=\"" + tc.runtime + "\"\n"
+			}
+			res := convertOK(t, src, tc.p)
+			c := strictDecode(t, res.YAML)
+			if c.Docker.CLI != tc.cli {
+				t.Errorf("docker.cli = %q, want %q", c.Docker.CLI, tc.cli)
+			}
+			if got := hasWarning(res.Warnings, "CONTAINER_RUNTIME="); got != tc.warn {
+				t.Errorf("warned = %v, want %v: %v", got, tc.warn, res.Warnings)
+			}
+			if tc.warn && (!hasWarning(res.Warnings, tc.runtime) || !hasWarning(res.Warnings, "has no "+string(tc.p)+" key")) {
+				t.Errorf("the warning should name the value and the platform key: %v", res.Warnings)
+			}
+			if hasWarning(res.Warnings, "no YAML equivalent") {
+				t.Errorf("CONTAINER_RUNTIME was read, so it must not be reported unmapped: %v", res.Warnings)
+			}
+		})
+	}
+}
+
+// TestConvertListsSitAtTheParentIndent pins the list layout of every emitter path: a list's
+// dash is at the same indent as its parent key (tls.cas, a placement list, the container
+// network.ports), and the whole document is block style.
+func TestConvertListsSitAtTheParentIndent(t *testing.T) {
+	k8s := convertOK(t, k8sEnv+"SOLBK_TLS_CERTCAS=(\"/a\" \"/b\")\nSOLBK_NODETOL_PRI=(\"k=v:NoSchedule\")\n", config.K8s)
+	for _, want := range []string{
+		"  cas:\n  - \"/a\"\n  - \"/b\"\n",
+		"    tolerationsPrimary:\n    - \"k=v:NoSchedule\"\n",
+	} {
+		if !strings.Contains(string(k8s.YAML), want) {
+			t.Errorf("missing %q in:\n%s", want, k8s.YAML)
+		}
+	}
+	checkBlockStyle(t, k8s.YAML)
+
+	ctr := convertOK(t, ctrEnv+"SOLBK_PORTS=(\"8080:8080\" \"55555:55555\")\n", config.Docker)
+	if want := "    ports:\n    - \"8080:8080\"\n    - \"55555:55555\"\n"; !strings.Contains(string(ctr.YAML), want) {
+		t.Errorf("missing %q in:\n%s", want, ctr.YAML)
+	}
+	if got := strictDecode(t, ctr.YAML).Docker.Network.Ports; len(got) != 2 || got[0] != "8080:8080" {
+		t.Errorf("docker.network.ports = %v", got)
+	}
+	checkBlockStyle(t, ctr.YAML)
+}
+
+// TestConvertImageRepoPathWithoutImageWarns covers a legacy IMAGEREPO_HOST that carries a
+// path (ghcr.io/solace) while SOLBK_IMAGE is empty: the path has no image.name to move to,
+// so it is dropped, and the converter must say so. With SOLBK_IMAGE set the path moves and
+// only the moved-path warning fires.
+func TestConvertImageRepoPathWithoutImageWarns(t *testing.T) {
+	base := "SOLBK_IMG_TAG=\"t\"\nSOLBK_ADM_PASS=\"p\"\nSOLBK_NODE_PRI_NAME=\"h\"\nIMAGEREPO_HOST=\"ghcr.io/solace\"\n"
+	const dropped = "SOLBK_IMAGE is empty"
+
+	res := convertOK(t, base, config.Docker)
+	if !hasWarning(res.Warnings, dropped) {
+		t.Errorf("IMAGEREPO_HOST path with an empty SOLBK_IMAGE gave no dropped-path warning: %q", res.Warnings)
+	}
+
+	res = convertOK(t, base+"SOLBK_IMAGE=\"pubsub\"\n", config.Docker)
+	if hasWarning(res.Warnings, dropped) {
+		t.Errorf("SOLBK_IMAGE is set, but the dropped-path warning fired: %q", res.Warnings)
+	}
+	if !hasWarning(res.Warnings, "moved to the front of image.name") {
+		t.Errorf("SOLBK_IMAGE is set, so the moved-path warning should fire: %q", res.Warnings)
 	}
 }
 

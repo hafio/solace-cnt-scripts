@@ -308,10 +308,10 @@ func (c *Cluster) UpdateServerCertSecret(ctx context.Context) error {
 	name := c.Cfg.TLSServerSecretName()
 	if name == "" {
 		return fmt.Errorf("this env file has no TLS Secret to update: set tls.cert and tls.certKey " +
-			"(the Secret is then built as kubernetes.tlsServerSecret, or <kubernetes.name>-tls when that is unset)")
+			"(the Secret is then built as <kubernetes.name>-tls)")
 	}
 	if !c.Cfg.ManagesTLSSecret() {
-		return fmt.Errorf("kubernetes.tlsServerSecret %q names a Secret this env file does not supply the files for, "+
+		return fmt.Errorf("kubernetes.secrets.tls.existing %q names a Secret this env file does not supply the files for, "+
 			"so there is nothing here to rebuild it from.\n"+
 			"  Rotate it where it is managed (kubectl, cert-manager), or set tls.cert and tls.certKey to hand this tool the pair",
 			name)

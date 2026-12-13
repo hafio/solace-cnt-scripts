@@ -3,21 +3,23 @@ package k8s
 import (
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
+
 	"solace/internal/config"
 )
 
-// These build a Config literally rather than through config.Load, so Runtime is
-// set here to what ApplyDefaults would have filled in -- without it every
-// command would run with an empty argv[0].
+// These build a Config literally rather than through config.Load. An empty
+// kubernetes.cli is the cluster command's own default (kubectl), so the cli is
+// stated here only to keep argv[0] visible in the tests that assert it.
 func haCfg() *config.Config {
 	return &config.Config{Redundancy: config.Redundancy{Enabled: "true"}, K8s: config.K8sConfig{
-		Command: config.Command{"kubectl"}, Name: "dev-broker", Namespace: "solace",
+		Kubernetes: envblock.Kubernetes{CLI: "kubectl", Name: "dev-broker", Namespace: "solace"},
 	}}
 }
 
 func saCfg() *config.Config {
 	return &config.Config{Redundancy: config.Redundancy{Enabled: "false"}, K8s: config.K8sConfig{
-		Command: config.Command{"kubectl"}, Name: "dev-broker", Namespace: "solace",
+		Kubernetes: envblock.Kubernetes{CLI: "kubectl", Name: "dev-broker", Namespace: "solace"},
 	}}
 }
 

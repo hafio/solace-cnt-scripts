@@ -98,8 +98,8 @@ func AdminSecret(cfg *config.Config) ([]byte, error) {
 	if name == "" {
 		// Unreachable from a loaded config: Load requires kubernetes.name, and the
 		// password above then derives <kubernetes.name>-admin.
-		return nil, fmt.Errorf("the admin secret has no name: set kubernetes.adminSecret, or " +
-			"kubernetes.name so the default <kubernetes.name>-admin can be derived")
+		return nil, fmt.Errorf("the admin secret has no name: set kubernetes.name so " +
+			"<kubernetes.name>-admin can be derived")
 	}
 	data := map[string][]byte{
 		adminPassKey: []byte(cfg.SEMP.AdminPass),
@@ -173,9 +173,9 @@ func TLSSecret(cfg *config.Config) ([]byte, error) {
 	if name == "" {
 		// Unreachable from a loaded config: Load requires kubernetes.name, and the pair above
 		// then derives <kubernetes.name>-tls. Reaching it means a Config built in code with
-		// neither a Secret name nor a kubernetes.name.
-		return nil, fmt.Errorf("the TLS secret has no name: set kubernetes.tlsServerSecret, or " +
-			"kubernetes.name so the default <kubernetes.name>-tls can be derived")
+		// no kubernetes.name.
+		return nil, fmt.Errorf("the TLS secret has no name: set kubernetes.name so " +
+			"<kubernetes.name>-tls can be derived")
 	}
 	key, crt, err := readTLSMaterial(cfg)
 	if err != nil {
@@ -272,8 +272,8 @@ func dockerRegistrySecret(name, ns string, cfg *config.Config) ([]byte, error) {
 }
 
 // DockerRegistrySecret builds the broker image-pull secret -- named
-// kubernetes.imagePullSecret when set, else the derived default
-// (config.Config.ImagePullSecretName) -- in the broker namespace. Called only when
+// <kubernetes.name>-image-pull (config.Config.ImagePullSecretName) -- in the broker
+// namespace. Called only when
 // ManagesImagePullSecret is true, so the derived name is always a real name here, never "".
 func DockerRegistrySecret(cfg *config.Config) ([]byte, error) {
 	return dockerRegistrySecret(cfg.ImagePullSecretName(), cfg.K8s.Namespace, cfg)
@@ -286,7 +286,7 @@ func DockerRegistrySecret(cfg *config.Config) ([]byte, error) {
 // secret is (config.Config.ImagePullSecretName) is the operator's own deliberate choice:
 // the operator install is one thing shared by every env file in the cluster, so there is
 // no per-file name to derive it from, and "regcred" stays the name whether or not this env
-// file names its own kubernetes.imagePullSecret.
+// file names its own kubernetes.secrets.imagePull.existing.
 const operatorRegcredName = "regcred"
 
 // operatorRegcred builds the operator's image-pull secret under the fixed name

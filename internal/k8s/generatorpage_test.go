@@ -67,30 +67,35 @@ type genHealthCheck struct {
 }
 
 type genDefaults struct {
-	OperatorImage         string             `json:"operatorImage"`
+	OperatorImageName     string             `json:"operatorImageName"`
+	OperatorImageTag      string             `json:"operatorImageTag"`
 	OperatorNamespace     string             `json:"operatorNamespace"`
 	OperatorCPU           string             `json:"operatorCpu"`
 	OperatorMem           string             `json:"operatorMem"`
 	UpdateStrategy        string             `json:"updateStrategy"`
+	ImagePullPolicy       string             `json:"imagePullPolicy"`
+	ServiceType           string             `json:"serviceType"`
+	Spread                string             `json:"spread"`
 	MonNodeSize           string             `json:"monNodeSize"`
-	KubernetesCommand     string             `json:"kubernetesCommand"`
 	CLIScriptsDir         string             `json:"cliScriptsDir"`
 	HostDiagnosticDir     string             `json:"hostDiagnosticDir"`
 	ScalingKubernetes     genScaling         `json:"scalingKubernetes"`
 	ScalingContainer      genScaling         `json:"scalingContainer"`
 	Tiers                 map[string]genTier `json:"tiers"`
-	DockerCommand         string             `json:"dockerCommand"`
-	DockerCompose         string             `json:"dockerCompose"`
-	PodmanCommand         string             `json:"podmanCommand"`
 	PodmanQuadletDir      string             `json:"podmanQuadletDir"`
 	RunUserDocker         string             `json:"runUserDocker"`
 	RunUserPodman         string             `json:"runUserPodman"`
 	RunUserPodmanRootless string             `json:"runUserPodmanRootless"`
 	ContainerName         string             `json:"containerName"`
+	ProjectName           string             `json:"projectName"`
+	DockerRestart         string             `json:"dockerRestart"`
+	PodmanRestart         string             `json:"podmanRestart"`
+	DockerImagePullPolicy string             `json:"dockerImagePullPolicy"`
+	PodmanImagePullPolicy string             `json:"podmanImagePullPolicy"`
+	ReadOnlyRoot          bool               `json:"readOnlyRoot"`
 	DataDir               string             `json:"dataDir"`
 	MonitorCPUSet         string             `json:"monitorCpuset"`
 	UlimitsCore           string             `json:"ulimitsCore"`
-	NetworkMode           string             `json:"networkMode"`
 	HealthCheck           genHealthCheck     `json:"healthCheck"`
 }
 
@@ -135,35 +140,40 @@ func generatorDefaults(t *testing.T) genDefaults {
 			t.Fatalf("maxConnections %d is not a scaling tier any more: drop it from generatorTiers and "+
 				"the page follows on regen", n)
 		}
-		tiers[strconv.Itoa(n)] = genTier{CPU: kt.Scaling.CPU, K8sMem: kt.K8s.MsgNode.Mem,
-			ContainerMem: ct.Docker.Container.Mem, CPUSet: ct.Docker.Container.CPUSet}
+		tiers[strconv.Itoa(n)] = genTier{CPU: kt.Scaling.CPU, K8sMem: kt.K8s.Resources.Memory,
+			ContainerMem: ct.Docker.Resources.Memory, CPUSet: ct.Docker.Resources.CPUSet}
 	}
-	hc := d.Docker.Container.HealthCheck
+	hc := d.Docker.HealthCheck
 	return genDefaults{
-		OperatorImage:         k.K8s.Operator.Image,
+		OperatorImageName:     k.K8s.Operator.Image.Name,
+		OperatorImageTag:      k.K8s.Operator.Image.Tag,
 		OperatorNamespace:     defaultOperatorNS,
-		OperatorCPU:           k.K8s.Operator.CPU,
-		OperatorMem:           k.K8s.Operator.Mem,
+		OperatorCPU:           k.K8s.Operator.Resources.CPU,
+		OperatorMem:           k.K8s.Operator.Resources.Memory,
 		UpdateStrategy:        k.K8s.UpdateStrategy,
+		ImagePullPolicy:       k.K8s.ImagePullPolicy,
+		ServiceType:           k.K8s.Service.Type,
+		Spread:                k.K8s.Placement.Spread,
 		MonNodeSize:           k.K8s.Storage.MonNodeSize,
-		KubernetesCommand:     k.K8s.Command.String(),
 		CLIScriptsDir:         k.Broker.CLIScriptsDir,
 		HostDiagnosticDir:     k.Broker.HostDiagnosticDir,
 		ScalingKubernetes:     scalingOf(k.Scaling),
 		ScalingContainer:      scalingOf(d.Scaling),
 		Tiers:                 tiers,
-		DockerCommand:         d.Docker.Command.String(),
-		DockerCompose:         d.Docker.Compose.String(),
-		PodmanCommand:         p.Podman.Command.String(),
 		PodmanQuadletDir:      p.Podman.QuadletDir,
-		RunUserDocker:         d.Docker.Container.RunUser,
-		RunUserPodman:         p.Podman.Container.RunUser,
-		RunUserPodmanRootless: r.Podman.Container.RunUser,
-		ContainerName:         d.Docker.Container.Name,
-		DataDir:               d.Docker.Container.DataDir,
-		MonitorCPUSet:         d.Docker.Container.MonitorCPUSet,
-		UlimitsCore:           d.Docker.Container.Ulimits.Core,
-		NetworkMode:           d.Docker.Network.Mode,
+		RunUserDocker:         d.Docker.RunAs,
+		RunUserPodman:         p.Podman.RunAs,
+		RunUserPodmanRootless: r.Podman.RunAs,
+		ContainerName:         d.Docker.Name,
+		ProjectName:           d.Docker.ProjectName,
+		DockerRestart:         d.Docker.Restart,
+		PodmanRestart:         p.Podman.Restart,
+		DockerImagePullPolicy: d.Docker.ImagePullPolicy,
+		PodmanImagePullPolicy: p.Podman.ImagePullPolicy,
+		ReadOnlyRoot:          *d.Docker.ReadOnlyRoot,
+		DataDir:               d.Docker.DataDir,
+		MonitorCPUSet:         d.Docker.Resources.MonitorCPUSet,
+		UlimitsCore:           d.Docker.Ulimits.Core,
 		HealthCheck:           genHealthCheck{hc.Interval, hc.Timeout, hc.Retries, hc.StartPeriod},
 	}
 }

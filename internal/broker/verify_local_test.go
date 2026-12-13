@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
+
 	"solace/internal/config"
 )
 
@@ -20,7 +22,10 @@ import (
 // live beside the other Leader tests in broker_test.go and coverage_test.go.
 
 // localCfg is a redundancy-group config with a named node table for role
-// detection, the mate addresses the SEMP channel needs, and admin credentials.
+// detection, the mate addresses the SEMP channel needs, and admin credentials. It
+// states host networking: an empty network.mode is the engine's bridge network, which
+// publishes only network.ports (sempPort), and the mate SEMP tests here reach the
+// broker's own ports.
 func localCfg(redundancy string) *config.Config {
 	return &config.Config{
 		SEMP: config.SEMP{AdminPass: "adminpw"},
@@ -30,6 +35,7 @@ func localCfg(redundancy string) *config.Config {
 			Backup:  config.Node{Name: "bkp-host", Addr: "10.0.0.12"},
 			Monitor: config.Node{Name: "mon-host", Addr: "10.0.0.13"},
 		},
+		Docker: dockerNet(envblock.Network{Mode: "host"}),
 	}
 }
 
@@ -103,14 +109,14 @@ func TestLocalRole(t *testing.T) {
 		want      config.Role
 		wantErr   bool
 	}{
-		{"backup", "anything", config.Backup, false},   // explicit arg wins
-		{"m", "pri-host", config.Monitor, false},        // explicit short form wins over host
-		{"", "pri-host", config.Primary, false},         // detect primary
-		{"", "bkp-host", config.Backup, false},          // detect backup
+		{"backup", "anything", config.Backup, false},        // explicit arg wins
+		{"m", "pri-host", config.Monitor, false},            // explicit short form wins over host
+		{"", "pri-host", config.Primary, false},             // detect primary
+		{"", "bkp-host", config.Backup, false},              // detect backup
 		{"", "mon-host.example.com", config.Monitor, false}, // FQDN vs short name
-		{"", "stranger", "", true},                      // no match -> loud error
-		{"nonsense", "pri-host", "", true},              // bad explicit arg
-		{"", "PRI-HOST", config.Primary, false},         // mixed case: host upper, config lower
+		{"", "stranger", "", true},                          // no match -> loud error
+		{"nonsense", "pri-host", "", true},                  // bad explicit arg
+		{"", "PRI-HOST", config.Primary, false},             // mixed case: host upper, config lower
 	}
 	for _, tc := range cases {
 		o, _ := newLocalOps(t, "true", tc.host, &fakeTransport{})

@@ -34,7 +34,7 @@ func writePlatformEnv(t *testing.T, platforms ...config.Platform) string {
 			break
 		}
 	}
-	body += "image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+	body += "image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n"
 	for _, p := range platforms {
 		switch p {
@@ -94,7 +94,7 @@ func TestResolvesSinglePlatformSilently(t *testing.T) {
 // the tool would have to guess which system to deploy to.
 func TestNoPlatformSectionIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "no-platform.yaml")
-	body := "redundancy:\n  enabled: false\nimage:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+	body := "redundancy:\n  enabled: false\nimage:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write env: %v", err)

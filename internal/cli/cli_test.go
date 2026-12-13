@@ -75,14 +75,13 @@ func writeStandaloneEnv(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "standalone.yaml")
 	content := "redundancy:\n  enabled: false\n" +
 		"image:\n" +
-		"  repo: solace-pubsub-standard\n" +
+		"  name: solace-pubsub-standard\n" +
 		"  tag: \"10.10.1.128\"\n" +
 		"semp:\n" +
 		"  adminPass: " + smokeAdminPass + "\n" +
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n" +
 		"    class: standard\n" +
@@ -135,7 +134,7 @@ func writeCtrStandaloneEnv(t *testing.T) string {
 		"  primary:\n" +
 		"    name: pri-host\n" +
 		"image:\n" +
-		"  repo: solace-pubsub-standard\n" +
+		"  name: solace-pubsub-standard\n" +
 		"  tag: \"10.10.1.128\"\n" +
 		"semp:\n" +
 		"  adminPass: " + smokeAdminPass + "\n" +
@@ -1218,7 +1217,7 @@ func TestDeployBrokerDoesNotApplyOperator(t *testing.T) {
 // read off that one Deployment list: it makes no `get crd` read of its own.
 func TestCheckDeployWarnsWhenOperatorAbsent(t *testing.T) {
 	cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 		"semp:\n  adminPass: "+smokeAdminPass+"\n"+
 		"kubernetes:\n  name: dev-broker\n  namespace: solace\n"+
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n", config.K8s)
@@ -1987,7 +1986,7 @@ func TestOperatorGenerateIsTheWholeInstallStream(t *testing.T) {
 	// deployable stream, not an error. The split version had to fail here, because
 	// `generate secrets operator` had nothing to print and printing nothing would have
 	// looked like success.
-	path := writeStandaloneEnv(t) // no kubernetes.imagePullSecret
+	path := writeStandaloneEnv(t) // no image registry account and no kubernetes.secrets.imagePull
 	bare, err := runRoot(t, []string{"operator", "generate", "--env", path, "--platform", "kubernetes"})
 	if err != nil {
 		t.Fatalf("operator generate without a pull secret err = %v, want nil", err)
@@ -2052,13 +2051,13 @@ func TestConfigStepsDoNotLeakSecrets(t *testing.T) {
 	path := filepath.Join(dir, "cfgsteps.yaml")
 	content := "redundancy:\n  enabled: false\n" +
 		"  primary:\n    name: pri-host\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"tls:\n  cert: " + certPath + "\n  certKey: " + keyPath + "\n" +
 		"docker: {}\n" +
 		"broker:\n" +
 		"  domainCerts:\n    files:\n      myca: " + filepath.ToSlash(filepath.Join(dir, "myca.pem")) + "\n" +
-		"  productKeys:\n    - KEY-1\n"
+		"  productKeys:\n  - KEY-1\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write env: %v", err)
 	}
@@ -2089,12 +2088,11 @@ func TestConfigStepsDoNotLeakSecrets(t *testing.T) {
 func writeK8sDeployAllEnv(t *testing.T, redundancy string) *config.Config {
 	t.Helper()
 	yamlBody := "redundancy:\n  enabled: " + redundancy + "\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	return loadDirect(t, yamlBody, config.K8s)
@@ -2186,13 +2184,12 @@ func writeK8sTLSEnv(t *testing.T, redundancy string) *config.Config {
 		}
 	}
 	yamlBody := "redundancy:\n  enabled: " + redundancy + "\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"tls:\n  cert: '" + crt + "'\n  certKey: '" + key + "'\n" +
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	return loadDirect(t, yamlBody, config.K8s)
@@ -2215,8 +2212,10 @@ func tlsSecretDigest(t *testing.T, cfg *config.Config) string {
 
 // isGetPod / isDeletePod pick the two pod calls the certificate restart turns on out of
 // a deploy's call stream, by their leading verbs.
-func isGetPod(c opCall) bool    { return len(c.args) > 1 && c.args[0] == "get" && c.args[1] == "pod" }
-func isDeletePod(c opCall) bool { return len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "pod" }
+func isGetPod(c opCall) bool { return len(c.args) > 1 && c.args[0] == "get" && c.args[1] == "pod" }
+func isDeletePod(c opCall) bool {
+	return len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "pod"
+}
 
 // TestK8sDeployRestartsForARenewedCertificate: a renewed certificate changes only the
 // TLS Secret, which a running pod does not re-read and the operator does not roll out,
@@ -2342,11 +2341,11 @@ func TestConfigureServerCertsHotSwapsWithoutARestart(t *testing.T) {
 // a terminal, so the same command was interactive or not depending on where it ran.
 func TestDeployNeverLabelsNodes(t *testing.T) {
 	cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 		"semp:\n  adminPass: "+smokeAdminPass+"\n"+
 		"kubernetes:\n  name: dev-broker\n  namespace: solace\n"+
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"+
-		"  placement:\n    labelsPrimary: [\"solace-node: primary\"]\n", config.K8s)
+		"  placement:\n    labelsPrimary:\n    - \"solace-node: primary\"\n", config.K8s)
 	rr := &opRunner{output: func(c opCall) []byte {
 		for _, a := range c.args {
 			if strings.Contains(a, "volumeBindingMode") {
@@ -2496,12 +2495,12 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 }
 
 // operatorManagedK8sCfg is writeK8sDeployAllEnv in the state where the CR names no admin
-// Secret: no semp.adminPass and no kubernetes.adminSecret, so the operator generates
-// dev-broker-pubsubplus-admin-creds.
+// Secret: no semp.adminPass and no kubernetes.secrets.credentials.existing, so the operator
+// generates dev-broker-pubsubplus-admin-creds.
 func operatorManagedK8sCfg(t *testing.T) *config.Config {
 	t.Helper()
 	cfg := writeK8sDeployAllEnv(t, "false")
-	cfg.SEMP.AdminPass, cfg.K8s.AdminSecret = "", ""
+	cfg.SEMP.AdminPass = ""
 	return cfg
 }
 
@@ -2566,7 +2565,8 @@ func TestRemoveBrokerSaysWhereAnOperatorPasswordLives(t *testing.T) {
 	// an operator-generated one that was never made.
 	live := `{"items":[{"metadata":{"name":"dev-broker"},"spec":{"adminCredentialsSecret":"dev-broker-admin"}}]}`
 	out = run(operatorManagedK8sCfg(t), live)
-	if !strings.Contains(out, "kubernetes.adminSecret: dev-broker-admin") || strings.Contains(out, "pubsubplus-admin-creds") {
+	if !strings.Contains(out, "kubernetes.secrets.credentials.existing: dev-broker-admin") ||
+		strings.Contains(out, "pubsubplus-admin-creds") {
 		t.Errorf("with a live CR naming a Secret, the warning must name that Secret:\n%s", out)
 	}
 	if out := run(writeK8sDeployAllEnv(t, "false"), ""); strings.Contains(out, "pubsubplus-admin-creds") {
@@ -2582,16 +2582,15 @@ func TestRemoveBrokerSaysWhereAnOperatorPasswordLives(t *testing.T) {
 // RedundancyCoordinated into its real poll loop (broker.New's 2s x 60 budget,
 // which the CLI has no seam to shorten).
 func TestOpCtrVerifyRedundancyRunsCoordinated(t *testing.T) {
-	host, err := os.Hostname()
-	if err != nil {
-		t.Skipf("os.Hostname unavailable: %v", err)
-	}
+	// A fixed host name rather than os.Hostname: a node name is held to lower-case letters,
+	// digits, '-' and '.', which the machine running the suite need not be named in.
+	const host = "ctr-coordinated-primary"
 	yamlBody := "redundancy:\n  enabled: true\n" +
 		"  primary:\n    name: '" + host + "'\n    addr: 10.0.0.11\n" +
 		"  backup:\n    name: ctr-coordinated-backup\n    addr: 10.0.0.12\n" +
 		"  monitor:\n    name: ctr-coordinated-monitor\n    addr: 10.0.0.13\n" +
 		"  psk: SHARED-PRESHARED-KEY\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n"
 	cfg := loadDirect(t, yamlBody, config.Docker)
 	rr := &opRunner{output: func(c opCall) []byte {
@@ -2605,6 +2604,11 @@ func TestOpCtrVerifyRedundancyRunsCoordinated(t *testing.T) {
 		return nil
 	}}
 	a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
+	a.Hostname = func() (string, error) { return host, nil }
+	// No interface addresses, so detection rests on the name alone and not on how the
+	// machine running the suite is numbered.
+	a.LocalAddrs = func() (map[string]bool, error) { return nil, nil }
+	var err error
 	captureStdout(t, func() { err = opCtrVerifyRedundancy(a) })
 	if err == nil || !strings.Contains(err.Error(), "redundancy configuration/status is not healthy") {
 		t.Fatalf("opCtrVerifyRedundancy (primary, active-but-unhealthy) err = %v, want the redundancy-unhealthy error", err)
@@ -2919,7 +2923,7 @@ func TestContainerRoleDetectsFromHostname(t *testing.T) {
 		"  backup:\n    name: bkp-host\n    addr: 10.0.0.12\n" +
 		"  monitor:\n    name: mon-host\n    addr: 10.0.0.13\n" +
 		"  psk: SHARED-PRESHARED-KEY\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n"
 
 	appOn := func(t *testing.T, body, host string) *App {
@@ -3077,7 +3081,7 @@ func TestContainerRoleDetectsFromHostname(t *testing.T) {
 func TestStandaloneRouternameFallsBackToTheHost(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nameless.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"docker: {}\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -3140,12 +3144,11 @@ func TestK8sSmokeRedundancyUnhealthy(t *testing.T) {
 // domainCertsK8sPrefix is the env-file boilerplate every domain-certs test below
 // shares, up to but not including the broker: section.
 const domainCertsK8sPrefix = "redundancy:\n  enabled: false\n" +
-	"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+	"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 	"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 	"kubernetes:\n" +
 	"  name: dev-broker\n" +
 	"  namespace: solace\n" +
-	"  adminSecret: solace-admin-secret\n" +
 	"  updateStrategy: automatedRolling\n" +
 	"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 
@@ -3189,7 +3192,7 @@ func TestK8sConfigDeleteDomainCertsFromDirs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "domaincerts-dirs.yaml")
 	content := domainCertsK8sPrefix +
 		"broker:\n" +
-		"  domainCerts:\n    dirs:\n      - " + filepath.ToSlash(dir) + "\n"
+		"  domainCerts:\n    dirs:\n    - " + filepath.ToSlash(dir) + "\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write env: %v", err)
 	}
@@ -3235,7 +3238,7 @@ func TestConvertToStdout(t *testing.T) {
 			t.Fatalf("convert err = %v, want nil", err)
 		}
 	})
-	for _, want := range []string{"enabled: \"false\"", "repo: solace-pubsub-standard", "name: pri-host"} {
+	for _, want := range []string{"enabled: \"false\"", "name: solace-pubsub-standard", "name: pri-host"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("converted YAML missing %q:\n%s", want, out)
 		}
@@ -4008,7 +4011,6 @@ func TestDeployNoPromptIsRegisteredOnContainersOnly(t *testing.T) {
 	}
 }
 
-
 // TestK8sLoginOutcomes covers k8sLogin's two real, distinct SEMP outcomes -- a
 // transport failure (error propagates) vs. a successful login (nil) -- which
 // runner.Echo's fixed (nil, nil) OutputInput return can never produce; every
@@ -4037,11 +4039,12 @@ func TestK8sLoginOutcomes(t *testing.T) {
 		}
 	})
 	// Without semp.adminPass the password comes back out of the admin Secret the broker
-	// uses -- here the referenced kubernetes.adminSecret -- on stdout, and reaches curl on
-	// stdin, never argv.
+	// uses -- here the one kubernetes.secrets.credentials.existing names -- on stdout, and
+	// reaches curl on stdin, never argv.
 	t.Run("no semp.adminPass reads the admin Secret", func(t *testing.T) {
 		noPass := *cfg
 		noPass.SEMP.AdminPass = ""
+		noPass.K8s.Secrets.Credentials.Existing = "solace-admin-secret"
 		rr := &opRunner{output: func(c opCall) []byte {
 			if strings.Contains(strings.Join(c.args, " "), "jsonpath={.data.username_admin_password}") {
 				return []byte("czNjcmV0Cg==") // "s3cret\n"
@@ -4070,6 +4073,7 @@ func TestK8sLoginOutcomes(t *testing.T) {
 	t.Run("a failed Secret read never reaches curl", func(t *testing.T) {
 		noPass := *cfg
 		noPass.SEMP.AdminPass = ""
+		noPass.K8s.Secrets.Credentials.Existing = "solace-admin-secret"
 		rr := &opRunner{fail: opFailOn("secret")}
 		a := &App{Cfg: &noPass, Platform: config.K8s, Runner: rr}
 		var loginErr error
@@ -4126,14 +4130,14 @@ func TestSecretsNeverEchoed(t *testing.T) {
 }
 
 // TestK8sGenSecretsMissingCertFile covers emitK8sArtifact's GenSecrets error
-// return: kubernetes.tlsServerSecret is configured but the referenced cert file
-// cannot be read -- a real broken-reference case, otherwise caught only at real
-// deploy time.
+// return: tls.cert and tls.certKey are configured, so this tool builds the TLS Secret,
+// but the referenced cert file cannot be read -- a real broken-reference case, otherwise
+// caught only at real deploy time.
 func TestK8sGenSecretsMissingCertFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "badcert.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"tls:\n" +
 		"  cert: " + filepath.ToSlash(filepath.Join(dir, "missing.crt")) + "\n" +
@@ -4141,8 +4145,6 @@ func TestK8sGenSecretsMissingCertFile(t *testing.T) {
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  tlsServerSecret: solace-tls-secret\n" +
-		"  adminSecret: solace-admin-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -4203,7 +4205,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		cfg.K8s.Command = config.Command{name}
+		cfg.K8s.CLI = name
 		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.K8s}
 		got := captureStderr(t, a.announceCommands)
@@ -4211,16 +4213,15 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 			t.Errorf("announcement =\n%q\nwant\n%q", got, want)
 		}
 	})
-	// docker.compose defaults to the runtime's own `compose` subcommand, so argv[0] is
-	// one binary announced once -- naming it twice would read as two installs.
+	// docker.compose defaults to the plugin, the runtime's own `compose` subcommand, so
+	// argv[0] is one binary announced once -- naming it twice would read as two installs.
 	t.Run("docker names one binary when compose is derived", func(t *testing.T) {
 		name, path := fakeBinaryOnPath(t, "solace-fake-docker")
 		cfg, err := config.Load(writeCtrStandaloneEnv(t), config.Docker)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		cfg.Docker.Command = config.Command{name}
-		cfg.Docker.Compose = config.Command{name, "compose"}
+		cfg.Docker.CLI = name
 		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
@@ -4228,18 +4229,18 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 			t.Errorf("announcement =\n%q\nwant\n%q", got, want)
 		}
 	})
-	// A host carrying only the standalone compose v1 binary runs two different
-	// binaries, and both locations matter.
+	// docker.compose: standalone runs the compose v1 binary, docker-compose, beside the
+	// runtime: two different binaries, and both locations matter.
 	t.Run("docker names a standalone compose binary too", func(t *testing.T) {
 		name, path := fakeBinaryOnPath(t, "solace-fake-docker")
-		compose, composePath := fakeBinaryOnPath(t, "solace-fake-compose")
+		compose, composePath := fakeBinaryOnPath(t, "docker-compose")
 		cfg, err := config.Load(writeCtrStandaloneEnv(t), config.Docker)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		cfg.Docker.Command = config.Command{name}
-		cfg.Docker.Compose = config.Command{compose}
-		allowRuntime(t, cfg, name, compose)
+		cfg.Docker.CLI = name
+		cfg.Docker.Compose = "standalone"
+		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
 		want := "==> using " + name + ": " + path + "\n" +
@@ -4256,7 +4257,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		cfg.K8s.Command = config.Command{"solace-absent-kube"}
+		cfg.K8s.CLI = "solace-absent-kube"
 		allowRuntime(t, cfg, "solace-absent-kube")
 		a := &App{Cfg: cfg, Platform: config.K8s}
 		if got := captureStderr(t, a.announceCommands); got != "" {
@@ -4404,9 +4405,9 @@ func TestRemoveServerCertsOverTheCLI(t *testing.T) {
 func TestRemoveProductKeysOverTheCLI(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
-		"broker:\n  productKeys:\n    - KEY-ONE\n" +
+		"broker:\n  productKeys:\n  - KEY-ONE\n" +
 		"docker: {}\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write env: %v", err)
@@ -4469,7 +4470,7 @@ func TestRemoveDomainCertsOverTheCLI(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "domaincerts-ctr.yaml")
 	content := "redundancy:\n  enabled: false\n" +
 		"  primary:\n    name: pri-host\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"docker: {}\n" +
 		"broker:\n  domainCerts:\n    files:\n      myca: /opt/solace/certs/myca.pem\n"
@@ -4650,7 +4651,7 @@ func TestDisableDefaultUsersConfirmGate(t *testing.T) {
 	})
 }
 
-// TestRemoveServerCertsRefusedOnASecretManagedDeployment: with kubernetes.tlsServerSecret
+// TestRemoveServerCertsRefusedOnASecretManagedDeployment: with kubernetes.secrets.tls.existing
 // set, the operator mounts the certificate and would reconcile it straight back -- so a
 // CLI removal would report success over a broker that still presents it. The refusal has
 // to name the Secret and say what to do instead, since "not supported here" would leave
@@ -4658,13 +4659,12 @@ func TestDisableDefaultUsersConfirmGate(t *testing.T) {
 func TestRemoveServerCertsRefusedOnASecretManagedDeployment(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secret-managed.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
-		"  tlsServerSecret: byo-tls-secret\n" +
+		"  secrets:\n    tls:\n      existing: byo-tls-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -4676,7 +4676,7 @@ func TestRemoveServerCertsRefusedOnASecretManagedDeployment(t *testing.T) {
 	if err == nil {
 		t.Fatal("a CLI removal on a Secret-managed deployment must be refused, not reported as done")
 	}
-	for _, want := range []string{"byo-tls-secret", "tlsServerSecret", "reconcile"} {
+	for _, want := range []string{"byo-tls-secret", "kubernetes.secrets.tls.existing", "reconcile"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %q, want it to mention %q", err, want)
 		}
@@ -4689,7 +4689,7 @@ func TestRemoveServerCertsRefusedOnASecretManagedDeployment(t *testing.T) {
 }
 
 // TestRemoveServerCertsRefusedUnderADerivedTLSSecret is the same refusal with no
-// kubernetes.tlsServerSecret at all: tls.cert/certKey alone now build <kubernetes.name>-tls
+// kubernetes.secrets.tls.existing at all: tls.cert/certKey alone build <kubernetes.name>-tls
 // and the CR mounts it, so the deployment is just as Secret-managed, and the routing has
 // to read the resolved name (config.Config.TLSServerSecretName) to know that. Reading the
 // raw field would fall through to a CLI removal the operator reconciles straight back.
@@ -4703,13 +4703,12 @@ func TestRemoveServerCertsRefusedUnderADerivedTLSSecret(t *testing.T) {
 	}
 	path := filepath.Join(dir, "derived.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
-		"tls:\n  cert: tls.crt\n  certKey: tls.key\n" + // no kubernetes.tlsServerSecret
+		"tls:\n  cert: tls.crt\n  certKey: tls.key\n" + // no kubernetes.secrets.tls.existing
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -4731,13 +4730,12 @@ func TestRemoveServerCertsRefusedUnderADerivedTLSSecret(t *testing.T) {
 func TestConfigureServerCertsRefusesASecretItDoesNotOwn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "byo.yaml")
 	content := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
 		"kubernetes:\n" +
 		"  name: dev-broker\n" +
 		"  namespace: solace\n" +
-		"  adminSecret: solace-admin-secret\n" +
-		"  tlsServerSecret: byo-tls-secret\n" + // named, but no tls.cert/certKey
+		"  secrets:\n    tls:\n      existing: byo-tls-secret\n" + // named, but no tls.cert/certKey
 		"  updateStrategy: automatedRolling\n" +
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -4868,5 +4866,230 @@ func TestMousetrapIsDisabled(t *testing.T) {
 			"it costs a process-table walk on every Execute and would refuse to run a "+
 			"double-clicked binary that should simply work",
 			cobra.MousetrapHelpText)
+	}
+}
+
+// --- the full check and the light one -------------------------------------------
+
+// writeEnvBody writes body as an env file in a fresh temp dir and returns its path.
+func writeEnvBody(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "env.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	return path
+}
+
+// minimalK8sEnv holds only the keys a broker command other than validate, deploy and
+// generate reads on Kubernetes: no image, no storage, no admin password. The full check
+// refuses it; the light one does not.
+const minimalK8sEnv = "redundancy:\n  enabled: false\n" +
+	"kubernetes:\n  name: dev-broker\n  namespace: solace\n"
+
+// minimalDockerEnv is minimalK8sEnv's docker counterpart: the platform section, empty.
+const minimalDockerEnv = "redundancy:\n  enabled: false\ndocker: {}\n"
+
+// TestFullEnvIsOnExactlyTheCommandsThatReadTheWholeFile walks the built tree: the seven
+// commands that read the whole env file -- validate, deploy and generate on the broker, the
+// operator and the top level -- carry fullEnvAnnotation and no other command does, so a new
+// command loads with the light check unless it is tagged on purpose.
+func TestFullEnvIsOnExactlyTheCommandsThatReadTheWholeFile(t *testing.T) {
+	root := newRootCmd(&App{})
+	var got []string
+	walkTree(root, func(c *cobra.Command) {
+		if c.Annotations[fullEnvAnnotation] == "true" {
+			got = append(got, strings.TrimPrefix(c.CommandPath(), root.Name()+" "))
+		}
+	})
+	// cobra sorts each command's children by name, so the walk order is stable.
+	want := []string{"broker deploy", "broker generate", "broker validate",
+		"operator deploy", "operator generate", "operator validate", "validate"}
+	if strings.Join(got, ", ") != strings.Join(want, ", ") {
+		t.Errorf("commands tagged fullEnv = %q, want %q", got, want)
+	}
+}
+
+// TestNeedsFullEnvTreatsNoCommandAsTheFullCheck: app.load picks the check off the command it
+// runs for, and with no command to read it takes the full check, the stricter of the two.
+func TestNeedsFullEnvTreatsNoCommandAsTheFullCheck(t *testing.T) {
+	root := newRootCmd(&App{})
+	for _, tc := range []struct {
+		name string
+		cmd  *cobra.Command
+		want bool
+	}{
+		{"no command", nil, true},
+		{"validate", findCmd(t, root, "validate"), true},
+		{"broker deploy", findCmd(t, root, "broker", "deploy"), true},
+		{"broker status", findCmd(t, root, "broker", "status"), false},
+		{"operator remove", findCmd(t, root, "operator", "remove"), false},
+	} {
+		if got := needsFullEnv(tc.cmd); got != tc.want {
+			t.Errorf("needsFullEnv(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestUnderBrokerIsTheBrokerGroup: underBroker is true for the broker group and every
+// command beneath it, at any depth, and false elsewhere. It decides which light commands
+// need kubernetes.name and kubernetes.namespace before they run.
+func TestUnderBrokerIsTheBrokerGroup(t *testing.T) {
+	root := newRootCmd(&App{})
+	for _, tc := range []struct {
+		name string
+		cmd  *cobra.Command
+		want bool
+	}{
+		{"no command", nil, false},
+		{"broker", findCmd(t, root, "broker"), true},
+		{"broker status", findCmd(t, root, "broker", "status"), true},
+		{"broker configure server-certs", findCmd(t, root, "broker", "configure", "server-certs"), true},
+		{"operator status", findCmd(t, root, "operator", "status"), false},
+		{"validate", findCmd(t, root, "validate"), false},
+	} {
+		if got := underBroker(tc.cmd); got != tc.want {
+			t.Errorf("underBroker(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestLightCommandRunsFromAMinimalEnvFile: a command other than validate, deploy and
+// generate checks only the keys it uses, so `broker status` runs from a file that holds just
+// those -- one the full check refuses for its missing image.
+func TestLightCommandRunsFromAMinimalEnvFile(t *testing.T) {
+	for _, tc := range []struct {
+		platform config.Platform
+		body     string
+	}{
+		{config.K8s, minimalK8sEnv},
+		{config.Docker, minimalDockerEnv},
+	} {
+		t.Run(string(tc.platform), func(t *testing.T) {
+			path := writeEnvBody(t, tc.body)
+			if _, err := config.Load(path, tc.platform); err == nil || !strings.Contains(err.Error(), "image.name") {
+				t.Fatalf("config.Load err = %v, want the full check to refuse the missing image.name", err)
+			}
+			_, err := runRootWith(t, []string{"broker", "status", "--platform", string(tc.platform), "--env", path},
+				func(a *App) {
+					a.Hostname = func() (string, error) { return "light-host", nil }
+					echoRunner(a)
+				})
+			if err != nil {
+				t.Errorf("broker status from the minimal file: %v", err)
+			}
+		})
+	}
+}
+
+// TestRemoveFromAMinimalEnvFileDeletesOnlyWhatItBuilt: `broker remove` on the light check
+// computes its delete set from the file alone -- the broker CR, plus only the Secrets this
+// tool builds under derived names. The admin password makes dev-broker-admin one of them;
+// the TLS and image-pull Secrets the file only names are never deleted, and `auth can-i
+// delete` is asked only for the kinds the removal deletes.
+func TestRemoveFromAMinimalEnvFileDeletesOnlyWhatItBuilt(t *testing.T) {
+	path := writeEnvBody(t, minimalK8sEnv+
+		"  secrets:\n    tls:\n      existing: byo-tls\n    imagePull:\n      existing: byo-pull\n"+
+		"semp:\n  adminPass: "+smokeAdminPass+"\n")
+	rr := &opRunner{}
+	_, err := runRootWith(t, []string{"broker", "remove", "--no-prompt", "--platform", "kubernetes", "--env", path},
+		func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
+	if err != nil {
+		t.Fatalf("broker remove from the minimal file: %v\n%s", err, rr.dump())
+	}
+	var crDeleted, secretsProbed bool
+	var deleted []string
+	for _, c := range rr.calls {
+		switch {
+		case opCanI(c):
+			for i, a := range c.args {
+				if a != "can-i" || i+2 >= len(c.args) {
+					continue
+				}
+				resource := strings.SplitN(c.args[i+2], "/", 2)[0]
+				secretsProbed = secretsProbed || resource == "secrets"
+				if c.args[i+1] != "delete" || (resource != "secrets" && !strings.HasPrefix(resource, "pubsubpluseventbrokers")) {
+					t.Errorf("asked %v: the removal deletes only the broker CR and its own Secrets", c.args)
+				}
+			}
+		case c.method == "RunInput" && opArgvMatch(c, "delete"):
+			crDeleted = crDeleted || strings.Contains(c.stdin, "kind: PubSubPlusEventBroker")
+		case len(c.args) > 2 && c.args[0] == "delete" && c.args[1] == "secret":
+			deleted = append(deleted, c.args[2])
+		}
+	}
+	if !crDeleted {
+		t.Errorf("the broker CR was not deleted:\n%s", rr.dump())
+	}
+	if strings.Join(deleted, " ") != "dev-broker-admin" || !secretsProbed {
+		t.Errorf("deleted Secrets %q (secrets probed: %v), want only dev-broker-admin, the one this tool "+
+			"builds:\n%s", deleted, secretsProbed, rr.dump())
+	}
+}
+
+// TestRemoveWithNoNamespaceIsRefusedBeforeAnyPrompt: a broker command on the light check
+// still needs the broker it acts on, so `broker remove` from a Kubernetes file with no
+// kubernetes.namespace is refused at load by name -- before the delete question is put and
+// before anything runs, even with a terminal ready to answer yes.
+func TestRemoveWithNoNamespaceIsRefusedBeforeAnyPrompt(t *testing.T) {
+	path := writeEnvBody(t, "redundancy:\n  enabled: false\nkubernetes:\n  name: dev-broker\n")
+	rr := &opRunner{}
+	var reads int
+	_, err := runRootWith(t, []string{"broker", "remove", "--platform", "kubernetes", "--env", path},
+		func(a *App) {
+			a.NewRunner = func(*App) runner.Runner { return rr }
+			a.Interactive = func() bool { return true }
+			a.PromptIn = exportconfigReadCounter{Reader: strings.NewReader("y\n"), n: &reads}
+		})
+	if err == nil || !strings.Contains(err.Error(), "must not be empty: kubernetes.namespace") {
+		t.Fatalf("broker remove err = %v, want the refusal naming kubernetes.namespace", err)
+	}
+	if reads != 0 {
+		t.Errorf("the prompt was read %d time(s); the refusal must come before any question", reads)
+	}
+	if len(rr.calls) != 0 {
+		t.Errorf("nothing may run once the file is refused:\n%s", rr.dump())
+	}
+}
+
+// TestExtraHostsOnKubernetesIsRefusedOnALightCommand: what cannot be applied is refused on
+// every command, so a light one such as `broker status` refuses extraHosts in a Kubernetes
+// file too, rather than dropping it in silence.
+func TestExtraHostsOnKubernetesIsRefusedOnALightCommand(t *testing.T) {
+	path := writeEnvBody(t, minimalK8sEnv+
+		"extraHosts:\n- ip: 10.0.0.5\n  hostnames:\n  - mate.example.com\n")
+	rr := &opRunner{}
+	_, err := runRootWith(t, []string{"broker", "status", "--platform", "kubernetes", "--env", path},
+		func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
+	if err == nil || !strings.Contains(err.Error(), "extraHosts cannot be applied on Kubernetes") {
+		t.Fatalf("broker status err = %v, want the extraHosts refusal", err)
+	}
+	if len(rr.calls) != 0 {
+		t.Errorf("nothing may run once the file is refused:\n%s", rr.dump())
+	}
+}
+
+// TestHostNameOutsideTheNodeNameRuleFailsOnlyTheFullCheck: a standalone container file with
+// no redundancy.primary.name takes this host's name as the routername. A host named outside
+// the node-name rule -- here with upper-case letters, which are never lowered -- fails a
+// full command naming redundancy.primary.name, without showing the host's name, while a
+// light command proceeds.
+func TestHostNameOutsideTheNodeNameRuleFailsOnlyTheFullCheck(t *testing.T) {
+	path := writeEnvBody(t, "redundancy:\n  enabled: false\n"+
+		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
+		"semp:\n  adminPass: "+smokeAdminPass+"\n"+
+		"docker: {}\n")
+	upper := func(a *App) {
+		a.Hostname = func() (string, error) { return "Broker-Host", nil }
+		echoRunner(a)
+	}
+	_, err := runRootWith(t, []string{"broker", "generate", "--platform", "docker", "--env", path}, upper)
+	if err == nil || !strings.Contains(err.Error(), "redundancy.primary.name") {
+		t.Errorf("broker generate err = %v, want the full check to name redundancy.primary.name", err)
+	} else if strings.Contains(err.Error(), "Broker-Host") {
+		t.Errorf("err = %v shows the host's name", err)
+	}
+	if _, err := runRootWith(t, []string{"broker", "status", "--platform", "docker", "--env", path}, upper); err != nil {
+		t.Errorf("broker status err = %v, want the light check to proceed", err)
 	}
 }

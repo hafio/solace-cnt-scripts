@@ -2,7 +2,7 @@ package config
 
 import (
 	"fmt"
-	"regexp"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -14,9 +14,10 @@ import (
 // CPU is a property of the tier, not a knob: sizing a broker by connection count
 // and then sizing its CPU independently is how a 200k-connection broker ends up
 // on 2 cores, so the env file states the tier and this table states the cores.
-// Mem is only the tier's *default* -- kubernetes.msgNode.mem and the container blocks'
-// mem both still override it, because memory headroom depends on the message
-// mix in a way core count does not.
+// Mem is the tier's default and its floor: kubernetes.resources.memory and the
+// container blocks' resources.memory may still raise it, because memory headroom
+// depends on the message mix in a way core count does not, but never lower it
+// (validateTierMemory).
 type scalingTier struct {
 	cpu string // messagingNodeCpu (k8s); the container cpuset's core count (cpuSetRange); never settable
 	mem string // Kubernetes quantity; containerMem rewrites it for the engines
@@ -53,12 +54,6 @@ func tierFor(maxConnections int) (scalingTier, bool) {
 	return t, ok
 }
 
-// containerMemRE is docker's and podman's own memory syntax: an integer then one
-// of b/k/m/g. It exists because this schema sits a Kubernetes quantity
-// (kubernetes.msgNode.mem, "3410Mi") next to a container one that rejects that exact
-// spelling, so the likeliest mistake is copying the k8s form across.
-var containerMemRE = regexp.MustCompile(`(?i)^[0-9]+[bkmg]$`)
-
 // containerMem rewrites a tier's Kubernetes quantity into the suffix docker's
 // mem_limit and podman's --memory= accept. Both conventions count in binary units
 // -- Kubernetes spells the mebibyte "Mi", the engines spell it "m" -- so this
@@ -92,9 +87,10 @@ func cpuSetRange(cores string) string {
 	return "0-" + strconv.Itoa(n-1)
 }
 
-// cpuSetCount is how many cpus a cpuSetRE-shaped value names: "0-3" is four,
-// "0,2,4" is three, "0-3,8" is five. Only reachable after the regex has matched,
-// so every half parses and no range runs backwards.
+// cpuSetCount is how many cpus a cpuset names: "0-3" is four, "0,2,4" is three,
+// "0-3,8" is five. Only reachable after workload.ValidCPUSet has accepted the value
+// (the shared module's check, or validateContainer for monitorCpuset), so every half
+// parses and no range runs backwards.
 func cpuSetCount(s string) int {
 	n := 0
 	for _, part := range strings.Split(s, ",") {
@@ -148,20 +144,20 @@ func (c *Config) applyScalingTierDefaults(p Platform) {
 	// container platforms cap cpu with a cpuset instead of a core count (below).
 	c.Scaling.CPU = t.cpu
 	if p == K8s {
-		setDefault(&c.K8s.MsgNode.Mem, t.mem)
+		setDefault(&c.K8s.Resources.Memory, t.mem)
 	}
 	if p.IsContainer() {
 		// Both blocks are filled whichever container platform is active, matching
-		// applyContainerDefaults' existing parity for name/runUser/dataDir.
+		// applyContainerDefaults' parity for name/runAs/dataDir.
 		mem := containerMem(t.mem)
-		setDefault(&c.Docker.Container.Mem, mem)
-		setDefault(&c.Podman.Container.Mem, mem)
+		setDefault(&c.Docker.Resources.Memory, mem)
+		setDefault(&c.Podman.Resources.Memory, mem)
 		// The tier's cores as a cpuset, not as a count: --cpus= is a fractional
 		// quota and a broker sized by whole cores wants the cores. Same setDefault
-		// semantics as mem -- which cpus are free is the operator's knowledge.
+		// semantics as memory -- which cpus are free is the operator's knowledge.
 		set := cpuSetRange(t.cpu)
-		setDefault(&c.Docker.Container.CPUSet, set)
-		setDefault(&c.Podman.Container.CPUSet, set)
+		setDefault(&c.Docker.Resources.CPUSet, set)
+		setDefault(&c.Podman.Resources.CPUSet, set)
 	}
 }
 
@@ -181,19 +177,100 @@ func (c *Config) validateScaling() error {
 		return fmt.Errorf("scaling.maxGuaranteedMsgMB must be 10 or 30 (got: %d); the broker accepts "+
 			"only those two sizes, in MB, and 30 needs broker 10.25.1 or later", m)
 	}
-	if c.Scaling.MaxPool != 0 {
-		// Removed rather than aliased: silently forwarding it would leave two keys
-		// for one setting, and an env file setting both would have no defined
-		// winner. That is NOT what the destination-name alias every other
-		// setting gets (scalingKeys, below) does: setting both spellings of one
-		// of those at once is a load failure naming both, so there is never an
-		// undecided winner there. maxPool had no such mechanism, which is why it
-		// was removed rather than added as a third spelling.
-		return fmt.Errorf("scaling.maxPool was removed; it named the same broker setting as "+
-			"scaling.maxSpoolUsageMB, which now feeds messagespool_maxspoolusage on every platform -- "+
-			"rename it to scaling.maxSpoolUsageMB (got: %d)", c.Scaling.MaxPool)
-	}
 	return nil
+}
+
+// validateTierMemory refuses a stated memory below the tier's default, on every
+// platform. The tier is the sizing Solace publishes for its connection count, so a limit
+// under it starves a broker the env file has declared that load for; more is the
+// operator's to give. Only the active platform's key is read, in bytes. A value that
+// does not parse stays quiet here: it is the module's to refuse, and its check runs
+// first. validateScaling runs before this, so the tier exists.
+func (c *Config) validateTierMemory(p Platform) error {
+	t, ok := tierFor(c.Scaling.MaxConnections)
+	if !ok {
+		return nil
+	}
+	var key, stated, least string
+	var parse func(string) (*big.Rat, bool)
+	switch {
+	case p == K8s:
+		key, stated, least, parse = "kubernetes.resources.memory", c.K8s.Resources.Memory, t.mem, kubeBytes
+	case p.IsContainer():
+		key, stated, least, parse = platformKey(p)+".resources.memory", c.ContainerBlock(p).Resources.Memory,
+			containerMem(t.mem), engineBytes
+	default:
+		return nil
+	}
+	got, ok := parse(stated)
+	want, _ := kubeBytes(t.mem)
+	if !ok || got.Cmp(want) >= 0 { // an empty value does not parse either
+		return nil
+	}
+	return fmt.Errorf("%s is below %s, the tier's memory for scaling.maxConnections %d: raise it to at "+
+		"least %s, or leave the key out to take the tier's default", key, least, c.Scaling.MaxConnections, least)
+}
+
+// kubeBytes reads a Kubernetes quantity in the module's grammar as bytes: digits with an
+// optional single fraction, then nothing, a decimal suffix k, M, G, T, P or E, a binary
+// one Ki to Ei, or an exponent of one or two digits such as e6. ok is false for anything
+// else, a milli suffix included.
+func kubeBytes(s string) (*big.Rat, bool) {
+	i := 0
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '.') {
+		i++
+	}
+	num, suffix := s[:i], s[i:]
+	whole, frac, dot := strings.Cut(num, ".")
+	if !isDigits(whole) || dot && !isDigits(frac) {
+		return nil, false
+	}
+	const decimal, binary = "kMGTPE", "KMGTPE"
+	mult := big.NewInt(1)
+	switch {
+	case suffix == "":
+	case len(suffix) == 1 && strings.Contains(decimal, suffix):
+		mult.Exp(big.NewInt(10), big.NewInt(int64(3*(strings.Index(decimal, suffix)+1))), nil)
+	case len(suffix) == 2 && suffix[1] == 'i' && strings.IndexByte(binary, suffix[0]) >= 0:
+		mult.Lsh(mult, uint(10*(strings.IndexByte(binary, suffix[0])+1)))
+	case suffix[0] == 'e' && len(suffix) <= 3 && isDigits(suffix[1:]):
+		n, _ := strconv.Atoi(suffix[1:])
+		mult.Exp(big.NewInt(10), big.NewInt(int64(n)), nil)
+	default:
+		return nil, false
+	}
+	n, _ := new(big.Int).SetString(whole+frac, 10)
+	den := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
+	return new(big.Rat).SetFrac(n.Mul(n, mult), den), true
+}
+
+// engineBytes reads docker's and podman's memory form as bytes: digits, then b for
+// bytes, or k, m or g, in either case, for binary multiples (k is 1024). ok is false for
+// anything else, a bare number included: the module refuses that as having no unit.
+func engineBytes(s string) (*big.Rat, bool) {
+	if s == "" {
+		return nil, false
+	}
+	i := strings.IndexByte("bBkKmMgG", s[len(s)-1])
+	n, shift := s[:len(s)-1], uint(10*(i/2))
+	if i < 0 || !isDigits(n) {
+		return nil, false
+	}
+	v, _ := new(big.Int).SetString(n, 10)
+	return new(big.Rat).SetInt(v.Lsh(v, shift)), true
+}
+
+// isDigits reports whether s is one or more ASCII digits.
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // --- the dual-spelling allowlist ---------------------------------------------
@@ -209,12 +286,12 @@ func (c *Config) validateScaling() error {
 // scalingKey is one YAML-settable scaling field.
 type scalingKey struct {
 	yamlName string              // the schema's own name, e.g. "maxConnections"
-	dest     string              // the destination broker setting, or "" when there is none
+	dest     string              // the destination broker setting
 	field    func(*Scaling) *int // the one typed field either spelling writes
 }
 
-// scalingKeys enumerates every mapped setting plus maxPool, in struct field
-// order -- which is also the order scalingKeyList renders an error in.
+// scalingKeys enumerates every mapped setting, in struct field order -- which is
+// also the order scalingKeyList renders an error in.
 //
 // Every entry's destination is the name BOTH platforms emit: the key inside the
 // CR's spec.systemScaling, and the environment variable name for docker and
@@ -236,20 +313,13 @@ var scalingKeys = []scalingKey{
 	{"maxBridges", "system_scaling_maxbridgecount", func(s *Scaling) *int { return &s.MaxBridges }},
 	{"maxSubscriptions", "system_scaling_maxsubscriptioncount", func(s *Scaling) *int { return &s.MaxSubscriptions }},
 	{"maxGuaranteedMsgMB", "system_scaling_maxguaranteedmessagesize", func(s *Scaling) *int { return &s.MaxGuaranteedMsgMB }},
-	// maxPool has no destination: the broker setting it once named is now
-	// maxSpoolUsageMB's alone (validateScaling, above). It stays in the table
-	// purely so a file carrying the removed key decodes far enough to reach
-	// that explanation instead of dying here with a generic unknown-key error
-	// -- the whole reason the field is retained at all (config.go).
-	{"maxPool", "", func(s *Scaling) *int { return &s.MaxPool }},
 }
 
 // scalingDenylist names scaling-shaped keys that must never decode, because
 // the field they would set is DERIVED rather than read from the file
 // (Scaling.CPU, yaml:"-"). Checked ahead of the allowlist lookup so the
-// message explains WHY, the way kubernetes.msgNode.cpu's removal does
-// (validateK8s) -- a bare unknown-key message would read as a typo rather
-// than a schema rule.
+// message explains WHY -- a bare unknown-key message would read as a typo
+// rather than a schema rule.
 var scalingDenylist = map[string]string{
 	"cpu": "scaling.cpu is fixed by the maxConnections tier and derived once ApplyDefaults runs; " +
 		"there is no cpu key in this schema",
@@ -264,9 +334,7 @@ func scalingKeyIndex() map[string]*scalingKey {
 	for i := range scalingKeys {
 		k := &scalingKeys[i]
 		idx[k.yamlName] = k
-		if k.dest != "" {
-			idx[k.dest] = k
-		}
+		idx[k.dest] = k
 	}
 	return idx
 }
@@ -278,10 +346,6 @@ func scalingKeyIndex() map[string]*scalingKey {
 func scalingKeyList() string {
 	parts := make([]string, len(scalingKeys))
 	for i, k := range scalingKeys {
-		if k.dest == "" {
-			parts[i] = k.yamlName
-			continue
-		}
 		parts[i] = fmt.Sprintf("%s (or %s)", k.yamlName, k.dest)
 	}
 	return strings.Join(parts, ", ")
@@ -324,8 +388,7 @@ type scalingSpelling struct {
 // field with no YAML key at all), and refused as a collision when the setting
 // is already claimed by a DIFFERENT spelling earlier in this same mapping --
 // keyed by the field rather than the key text, since two spellings of one
-// setting must never both be honoured with no defined winner (the problem
-// that got maxPool removed instead of aliased, above). Every failure is
+// setting must never both be honoured with no defined winner. Every failure is
 // collected into one *yaml.TypeError rather than returned as soon as it is
 // found: callUnmarshaler splices a *TypeError's Errors into the document's
 // own error list and keeps decoding, while any OTHER error type panics
@@ -363,8 +426,8 @@ func (s *Scaling) decodeScalingEntry(
 	}
 	k, ok := index[name]
 	if !ok {
-		return []string{fmt.Sprintf("line %d: scaling.%s is not a scaling setting; expected one of: %s",
-			keyNode.Line, name, scalingKeyList())}
+		return []string{fmt.Sprintf("line %d: scaling.%s is not a scaling setting; expected one of: %s "+
+			"(docs/migration.md lists the keys that went)", keyNode.Line, name, scalingKeyList())}
 	}
 	if prev, dup := seen[k]; dup {
 		if prev.key == name {

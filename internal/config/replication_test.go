@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -23,7 +24,8 @@ func validReplication() Replication {
 					{Host: "10.0.0.1", Port: 55443, Transport: TransportSSL},
 				},
 				Via: ReplVia{Kubernetes: &ReplViaKube{
-					Command:   Command{"kubectl", "--context", "site-a"},
+					CLI:       "kubectl",
+					Context:   "site-a",
 					Namespace: "solace-a",
 					Name:      "solace",
 				}},
@@ -150,17 +152,20 @@ func TestValidateReplicationRejects(t *testing.T) {
 			}
 		}, "repeats the address already given"},
 		{"via with both mechanisms", func(r *Replication) {
-			r.Sites[1].Via.Kubernetes = &ReplViaKube{Command: Command{"kubectl"}, Namespace: "n", Name: "b"}
+			r.Sites[1].Via.Kubernetes = &ReplViaKube{CLI: "kubectl", Namespace: "n", Name: "b"}
 		}, "declares both kubernetes and semp"},
-		{"kube without command", func(r *Replication) {
-			r.Sites[0].Via.Kubernetes.Command = nil
-		}, "via.kubernetes.command must be set"},
 		{"kube without namespace", func(r *Replication) {
 			r.Sites[0].Via.Kubernetes.Namespace = ""
 		}, "via.kubernetes.namespace must be set"},
 		{"kube without name", func(r *Replication) {
 			r.Sites[0].Via.Kubernetes.Name = ""
 		}, "via.kubernetes.name must be set"},
+		{"kube namespace not a DNS label", func(r *Replication) {
+			r.Sites[0].Via.Kubernetes.Namespace = "Solace_A"
+		}, "replication.sites[0].via.kubernetes.namespace"},
+		{"kube name not a DNS label", func(r *Replication) {
+			r.Sites[0].Via.Kubernetes.Name = "-solace"
+		}, "replication.sites[0].via.kubernetes.name"},
 		{"semp without host", func(r *Replication) {
 			r.Sites[1].Via.SEMP.Host = ""
 		}, "via.semp.host must be set"},
@@ -354,9 +359,88 @@ func TestReplicationLocate(t *testing.T) {
 	})
 }
 
+// TestValidateReplViaKubernetesClientKeys holds a site's three client keys to the module's
+// client rules, as kube.Config.Check applies them, and names the site's own key
+// (replication.sites[i].via.kubernetes.<key>) in the refusal, never the Config field the
+// module's error names and never the value. It calls validateReplVia itself, so the
+// execution guard that Validate runs first (and whose messages quote a token) is not in
+// the way. The accepted rows are the shapes a real site has: oc, a kubeconfig file, a
+// context.
+func TestValidateReplViaKubernetesClientKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply func(*ReplViaKube)
+		key   string // the key the refusal names; empty when the row is accepted
+		value string // the value that must not be shown
+	}{
+		{"oc with a file and a context", func(k *ReplViaKube) {
+			k.CLI, k.ContextFile, k.Context = "oc", "/home/ops/.kube/site-a", "site-a"
+		}, "", ""},
+		{"the default cli", func(k *ReplViaKube) { k.CLI = "" }, "", ""},
+		{"a program that is not kubectl or oc", func(k *ReplViaKube) { k.CLI = "curl" },
+			"replication.sites[0].via.kubernetes.cli", "curl"},
+		{"a context file that starts with a dash", func(k *ReplViaKube) { k.ContextFile = "-x.yaml" },
+			"replication.sites[0].via.kubernetes.contextFile", "-x.yaml"},
+		{"a context file with whitespace", func(k *ReplViaKube) { k.ContextFile = "/home/ops/my kube" },
+			"replication.sites[0].via.kubernetes.contextFile", "my kube"},
+		{"a context file that starts with a tilde", func(k *ReplViaKube) { k.ContextFile = "~/.kube/site-a" },
+			"replication.sites[0].via.kubernetes.contextFile", "site-a"},
+		{"a context that is not one word", func(k *ReplViaKube) { k.Context = "site a" },
+			"replication.sites[0].via.kubernetes.context", "site a"},
+		{"a context that starts with a dash", func(k *ReplViaKube) { k.Context = "-site" },
+			"replication.sites[0].via.kubernetes.context", "-site"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := *validReplication().Sites[0].Via.Kubernetes
+			tc.apply(&k)
+			err := validateReplVia("replication.sites[0]", ReplVia{Kubernetes: &k})
+			if tc.key == "" {
+				if err != nil {
+					t.Errorf("must be accepted: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("must be refused naming %s", tc.key)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("error %q should name %s", err, tc.key)
+			}
+			if strings.Contains(err.Error(), "Config.") {
+				t.Errorf("error %q must name the site's key, not the module's Config field", err)
+			}
+			if strings.Contains(err.Error(), tc.value) {
+				t.Errorf("error %q must not show the value %q", err, tc.value)
+			}
+		})
+	}
+}
+
+// TestSiteClientErrorNamesTheSiteKey: the module's client check names a field of its own
+// Config; siteClientError renames it to the site's key and keeps the rest of the message,
+// and an error that names no Config field is kept whole, with the cause wrapped.
+func TestSiteClientErrorNamesTheSiteKey(t *testing.T) {
+	const at = "replication.sites[1].via.kubernetes"
+	for _, tc := range []struct{ in, want string }{
+		{"Config.CLI must be empty, kubectl or oc", at + ".cli must be empty, kubectl or oc"},
+		{"Config.ContextFile starts with '-'", at + ".contextFile starts with '-'"},
+		{"Config.Context is not a context name", at + ".context is not a context name"},
+	} {
+		if got := siteClientError(at, errors.New(tc.in)).Error(); got != tc.want {
+			t.Errorf("siteClientError(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	cause := errors.New("something the module worded without a field")
+	err := siteClientError(at, cause)
+	if !errors.Is(err, cause) || !strings.HasPrefix(err.Error(), at+": ") {
+		t.Errorf("siteClientError = %v, want the site key, a colon and the wrapped cause", err)
+	}
+}
+
 // TestSiteCommandGuarded proves the second enforcement point: a site's cluster CLI is
 // re-checked when the command is fetched, not only at load, because the mate channel is
-// built straight from a *Config and must not assume Validate ran.
+// built straight from a *Config and must not assume Validate ran. The command line is
+// built from the site's three client keys.
 func TestSiteCommandGuarded(t *testing.T) {
 	c := replConfig(validReplication())
 
@@ -368,9 +452,22 @@ func TestSiteCommandGuarded(t *testing.T) {
 		t.Errorf("SiteCommand = %v", got)
 	}
 
+	t.Run("builds the kubeconfig and context flags from the keys", func(t *testing.T) {
+		r := validReplication()
+		r.Sites[0].Via.Kubernetes.CLI = "oc"
+		r.Sites[0].Via.Kubernetes.ContextFile = "/home/ops/.kube/a"
+		got, err := replConfig(r).SiteCommand("v:sol-a")
+		if err != nil {
+			t.Fatalf("SiteCommand: %v", err)
+		}
+		if want := "oc --kubeconfig /home/ops/.kube/a --context site-a"; got.String() != want {
+			t.Errorf("SiteCommand = %q, want %q", got.String(), want)
+		}
+	})
+
 	t.Run("rejects a binary off the allowlist", func(t *testing.T) {
 		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.Command = Command{"curl"}
+		bad.Sites[0].Via.Kubernetes.CLI = "curl"
 		if _, err := replConfig(bad).SiteCommand("v:sol-a"); err == nil {
 			t.Error("a site command outside the kubernetes allowlist must be refused")
 		}
@@ -378,23 +475,20 @@ func TestSiteCommandGuarded(t *testing.T) {
 
 	t.Run("rejects a shell metacharacter", func(t *testing.T) {
 		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.Command = Command{"kubectl;", "rm"}
+		bad.Sites[0].Via.Kubernetes.Context = "site;rm"
 		if _, err := replConfig(bad).SiteCommand("v:sol-a"); err == nil {
 			t.Error("a site command carrying a metacharacter must be refused")
 		}
 	})
 
-	// The two field names now differ only by prefix (kubernetes.command, renamed
-	// from kubernetes.runtime, vs replication.sites[N].via.kubernetes.command),
-	// which makes this assertion sharper than it used to be: naming the
-	// top-level field instead of the site's own would be one word away from
-	// passing a looser check.
-	t.Run("names the site's own field, not kubernetes.command", func(t *testing.T) {
+	// The guard names the key a token came from: the site's own cli key, not the
+	// kubernetes section's and not a position in a list the file never wrote.
+	t.Run("names the site's own key, not kubernetes.cli", func(t *testing.T) {
 		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.Command = Command{"curl"}
+		bad.Sites[0].Via.Kubernetes.CLI = "curl"
 		err := replConfig(bad).Validate(K8s)
-		if err == nil || !strings.Contains(err.Error(), "replication.sites[0].via.kubernetes.command") {
-			t.Errorf("Validate must name the site's own field, got: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "replication.sites[0].via.kubernetes.cli") {
+			t.Errorf("Validate must name the site's own key, got: %v", err)
 		}
 	})
 
@@ -419,7 +513,7 @@ func TestSiteCommandGuarded(t *testing.T) {
 func TestReplicationPassEnvResolves(t *testing.T) {
 	t.Setenv("MATE_PASS", "from-env")
 	c := replConfig(validReplication())
-	if err := c.resolveSecretRefs(); err != nil {
+	if err := c.resolveSecretRefs(false); err != nil {
 		t.Fatalf("resolveSecretRefs: %v", err)
 	}
 	if got := c.Replication.Sites[1].Via.SEMP.Pass; got != "from-env" {

@@ -40,8 +40,8 @@ type operatorTmplVars struct {
 // Image.Registry/ when set (010:2019); the imagePullSecrets block is emitted only when
 // registry credentials are present (config.Config.ManagesImagePullSecret). The regcred
 // Secret it references is this tool's own fixed-name artifact, built from those same
-// credentials -- so a kubernetes.imagePullSecret naming a Secret the operator created
-// themselves, with no credentials behind it, gives the operator bundle nothing to
+// credentials -- so a kubernetes.secrets.imagePull.existing naming a Secret the operator
+// created themselves, with no credentials behind it, gives the operator bundle nothing to
 // reference, and the block stays omitted.
 //
 // watch is the WATCH_NAMESPACE value to substitute, and is a PARAMETER rather than
@@ -68,8 +68,8 @@ func RenderOperator(cfg *config.Config, opNS, watch string) ([]byte, error) {
 		Namespace:      opNS,
 		WatchNamespace: watch,
 		Image:          operatorImage(cfg),
-		CPU:            op.CPU,
-		Mem:            op.Mem,
+		CPU:            op.Resources.CPU,
+		Mem:            op.Resources.Memory,
 		PullSecret:     cfg.ManagesImagePullSecret(),
 	}
 	t, err := template.New("operator").Parse(operatorBundle)
@@ -168,17 +168,11 @@ func renderOperatorNS(cfg *config.Config) string {
 	return defaultOperatorNS
 }
 
-// operatorImage is the operator image reference a deploy will actually pull:
-// Operator.Image with Image.Registry/ prefixed when set (010:2019). RenderOperator
-// substitutes it into the bundle and CheckEnv reports it, both from this one definition,
-// so the report cannot name an image the apply does not use. Image.Ref() is not the
-// helper for this: it composes repo:tag, which Operator.Image already carries.
-func operatorImage(cfg *config.Config) string {
-	if cfg.Image.Registry != "" {
-		return cfg.Image.Registry + "/" + cfg.K8s.Operator.Image
-	}
-	return cfg.K8s.Operator.Image
-}
+// operatorImage is the operator image reference a deploy will actually pull
+// (config.Config.OperatorImage). RenderOperator substitutes it into the bundle and
+// CheckEnv reports it, both from this one definition, so the report cannot name an image
+// the apply does not use.
+func operatorImage(cfg *config.Config) string { return cfg.OperatorImage() }
 
 // watchNamespace and the rest of the watch-scope handling live in watch.go: the value is
 // reconciled against the running operator rather than rendered from config alone,

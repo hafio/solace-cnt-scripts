@@ -600,6 +600,8 @@ solace-util broker deploy [flags]
 
 Also available as: dp
 
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
@@ -624,6 +626,8 @@ solace-util broker generate [flags]
 Also available as: gen
 
 Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is nothing here for it to approve.
+
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -1024,6 +1028,8 @@ solace-util broker validate [flags]
 
 Also available as: vld
 
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
@@ -1133,6 +1139,8 @@ Also available as: dp
 
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
 
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
@@ -1158,6 +1166,8 @@ Also available as: gen
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
 
 Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is nothing here for it to approve.
+
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -1322,6 +1332,8 @@ Also available as: vld
 
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
 
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
@@ -1342,6 +1354,8 @@ solace-util validate [flags]
 ```
 
 Also available as: vld
+
+Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |

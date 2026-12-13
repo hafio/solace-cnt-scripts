@@ -259,6 +259,12 @@ func writeCommand(b *strings.Builder, c *cobra.Command, isRoot bool) {
 			"no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is " +
 			"nothing here for it to approve.\n\n")
 	}
+	// The same annotation that picks the full check at load (app.load), so the reference
+	// cannot promise a light check to a command that runs the full one.
+	if _, ok := c.Annotations[fullEnvAnnotation]; ok {
+		b.WriteString("Reads the whole env file and runs the full check. Every other command needs only " +
+			"the keys it uses, so it runs from a file that holds just those.\n\n")
+	}
 	if !isRoot {
 		writeFlagTable(b, c.NonInheritedFlags())
 	}

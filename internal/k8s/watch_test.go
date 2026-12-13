@@ -202,7 +202,7 @@ func deployJSON(watch string) []byte {
 
 func watchCluster(watch string, cfgWatch string) (*Cluster, *recRunner, *bytes.Buffer) {
 	cfg := &config.Config{}
-	cfg.K8s.Command = config.Command{"kubectl"}
+	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	cfg.K8s.Name = "dev-broker"
 	cfg.K8s.Operator.WatchNamespaces = cfgWatch
@@ -290,7 +290,7 @@ func TestFindOperatorDeploymentIsScopedByNamespace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.K8s.Command = config.Command{"kubectl"}
+			cfg.K8s.CLI = "kubectl"
 			cfg.K8s.Namespace = "solace"
 			rr := &recRunner{out: []byte(`{"items":[` + strings.Join(tc.items, ",") + `]}`)}
 			buf := &bytes.Buffer{}
@@ -388,7 +388,7 @@ func deniedRunner(named []byte) *recRunner {
 // opNS is kubernetes.operator.namespace; "" leaves it to the default.
 func deniedCluster(opNS string, named []byte) (*Cluster, *recRunner, *bytes.Buffer) {
 	cfg := &config.Config{}
-	cfg.K8s.Command = config.Command{"kubectl"}
+	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	cfg.K8s.Name = "dev-broker"
 	cfg.K8s.Operator.Namespace = opNS
@@ -559,7 +559,7 @@ func TestOperatorReleaseUnderADeniedList(t *testing.T) {
 // operator the whole cluster, so the plan has to say so rather than just applying it.
 func TestReconcileWatchFlagsAWideningAsAQuestion(t *testing.T) {
 	cfg := &config.Config{}
-	cfg.K8s.Command = config.Command{"kubectl"}
+	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	no := false
 	cfg.K8s.Operator.WatchBrokerNS = &no // with no watchNamespaces: "watch everything"

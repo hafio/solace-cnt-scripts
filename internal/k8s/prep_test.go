@@ -19,7 +19,7 @@ import (
 )
 
 // TestKubeHelpersGuardTheCommand: every helper that builds a kubectl command takes its
-// argv from the execution guard, so a refused kubernetes.command is refused before
+// argv from the execution guard, so a refused kubernetes.cli is refused before
 // anything runs, whichever helper a step goes through -- including the refusal hint a
 // missing namespace gets, which names the command to run.
 func TestKubeHelpersGuardTheCommand(t *testing.T) {
@@ -45,7 +45,7 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &recRunner{}
 			c := newCluster(rr)
-			c.Cfg.K8s.Command = config.Command{"curl"}
+			c.Cfg.K8s.CLI = "curl"
 			err := tc.call(c)
 			var refused *rbac.RefusedError
 			if err == nil || errors.As(err, &refused) {
@@ -83,12 +83,12 @@ func TestGenBrokerRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	}
 }
 
-// adminCfg is haCfg with the minimum admin fields AdminSecret requires, so
+// adminCfg is haCfg with the minimum admin field AdminSecret requires (the password,
+// which builds dev-broker-admin under the derived name), so
 // CreateSecrets/DeleteSecrets tests are hermetic (no dependency on env/sample.yaml).
 func adminCfg() *config.Config {
 	c := haCfg()
 	c.SEMP.AdminPass = "pw"
-	c.K8s.AdminSecret = "solace-admin-secret"
 	return c
 }
 
@@ -163,7 +163,7 @@ func TestCreateSecretsAdminOnly(t *testing.T) {
 	if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(got.stdin, "name: solace-admin-secret") || !strings.Contains(got.stdin, "type: Opaque") {
+	if !strings.Contains(got.stdin, "name: dev-broker-admin") || !strings.Contains(got.stdin, "type: Opaque") {
 		t.Errorf("admin secret missing from stdin:\n%s", got.stdin)
 	}
 	if strings.Contains(got.stdin, "kubernetes.io/tls") || strings.Contains(got.stdin, ".dockerconfigjson") {
@@ -184,10 +184,8 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	writeFile(t, key, "KEY\n")
 
 	cfg := adminCfg()
-	cfg.K8s.TLSServerSecret = "solace-tls-secret"
 	cfg.TLS.Cert = crt
 	cfg.TLS.CertKey = key
-	cfg.K8s.ImagePullSecret = "solace-image-pull"
 	cfg.Image.User = "u"
 	cfg.Image.Pass = "SECRET-REG-PASS"
 	cfg.Image.Registry = "registry.example.com"
@@ -207,7 +205,7 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	if strings.Count(got.stdin, "---") != 2 {
 		t.Errorf("expected 3 joined docs (2 separators):\n%s", got.stdin)
 	}
-	for _, want := range []string{"name: solace-admin-secret", "name: solace-tls-secret", "name: solace-image-pull"} {
+	for _, want := range []string{"name: dev-broker-admin", "name: dev-broker-tls", "name: dev-broker-image-pull"} {
 		if !strings.Contains(got.stdin, want) {
 			t.Errorf("stdin missing %q", want)
 		}
@@ -241,7 +239,6 @@ func TestCreateSecretsPreflight(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := adminCfg()
-			cfg.K8s.TLSServerSecret = "solace-tls-secret"
 			tc.mutate(cfg)
 			rr := &recRunner{}
 			c := NewCluster(rr, cfg, nil, nil)
@@ -254,11 +251,11 @@ func TestCreateSecretsPreflight(t *testing.T) {
 		})
 	}
 
-	// Naming a Secret with no files behind it is a deployment, not a gap: the operator
-	// created it and the CR references it. This used to be the first case above.
+	// Naming a Secret with no files behind it (kubernetes.secrets.tls.existing) is a
+	// deployment, not a gap: the operator created it and the CR references it.
 	t.Run("a named secret with no files is not preflighted", func(t *testing.T) {
 		cfg := adminCfg()
-		cfg.K8s.TLSServerSecret = "byo-tls-secret"
+		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret"
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.CreateSecrets(context.Background()); err != nil {
@@ -278,13 +275,13 @@ func TestCreateSecretsPreflight(t *testing.T) {
 func TestCreateSecretsWithNothingToBuildDoesNothing(t *testing.T) {
 	for _, adminSecret := range []string{"", "byo-admin"} {
 		cfg := haCfg() // no semp.adminPass
-		cfg.K8s.AdminSecret = adminSecret
+		cfg.K8s.Secrets.Credentials.Existing = adminSecret
 		rr := &recRunner{}
 		if err := NewCluster(rr, cfg, nil, nil).CreateSecrets(context.Background()); err != nil {
-			t.Errorf("adminSecret=%q: nothing to build must not be an error: %v", adminSecret, err)
+			t.Errorf("credentials.existing=%q: nothing to build must not be an error: %v", adminSecret, err)
 		}
 		if len(rr.calls) != 0 {
-			t.Errorf("adminSecret=%q: no call may run with nothing to create; got %+v", adminSecret, rr.calls)
+			t.Errorf("credentials.existing=%q: no call may run with nothing to create; got %+v", adminSecret, rr.calls)
 		}
 	}
 }
@@ -309,13 +306,12 @@ func TestCreateSecretsStopsOnPreflightFailure(t *testing.T) {
 
 // TestGenSecretsTLSError covers GenSecrets' own guard on the render-only path
 // (`broker generate`), which calls GenSecrets directly and bypasses
-// Cluster.secretPreflight entirely: a configured kubernetes.tlsServerSecret with unreadable
-// cert files must fail the render rather than emit a broken manifest. Every other
+// Cluster.secretPreflight entirely: a configured tls.cert/tls.certKey pair with unreadable
+// files must fail the render rather than emit a broken manifest. Every other
 // exercise of GenSecrets goes through CreateSecrets, which pre-empts this via
 // preflight, so GenSecrets itself had zero direct tests.
 func TestGenSecretsTLSError(t *testing.T) {
 	cfg := adminCfg()
-	cfg.K8s.TLSServerSecret = "solace-tls-secret"
 	cfg.TLS.Cert = filepath.Join(t.TempDir(), "nope.crt")
 	cfg.TLS.CertKey = filepath.Join(t.TempDir(), "nope.key")
 	if _, err := GenSecrets(cfg); err == nil {
@@ -326,22 +322,21 @@ func TestGenSecretsTLSError(t *testing.T) {
 func TestDeleteSecrets(t *testing.T) {
 	t.Run("all three", func(t *testing.T) {
 		cfg := adminCfg()
-		cfg.K8s.TLSServerSecret = "solace-tls-secret"
 		// The cert/key pair is what makes the TLS Secret ours, and so what puts it in
-		// the delete set -- see the bring-your-own subtest below.
+		// the delete set under <kubernetes.name>-tls -- see the bring-your-own subtest
+		// below.
 		cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
-		cfg.K8s.ImagePullSecret = "solace-image-pull"
-		// Same rule for the pull secret as the comment above states for TLS: a NAME
-		// alone no longer makes it ours to delete (ManagesImagePullSecret). The
-		// credentials are what put it in the delete set -- see the bring-your-own
-		// subtest below.
+		// Same rule for the pull secret as the comment above states for TLS: an existing
+		// NAME never makes it ours to delete (ManagesImagePullSecret). The credentials are
+		// what put it in the delete set, under <kubernetes.name>-image-pull -- see the
+		// bring-your-own subtest below.
 		cfg.Image.User, cfg.Image.Pass = "u", "SECRET-REG-PASS"
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		wantNames := []string{"solace-admin-secret", "solace-tls-secret", "solace-image-pull"}
+		wantNames := []string{"dev-broker-admin", "dev-broker-tls", "dev-broker-image-pull"}
 		calls := rr.afterPreflight(t, "delete", "secrets")
 		if len(calls) != len(wantNames) {
 			t.Fatalf("DeleteSecrets made %d calls after the probe, want %d", len(calls), len(wantNames))
@@ -368,7 +363,7 @@ func TestDeleteSecrets(t *testing.T) {
 	// deleting it would take TLS down for whoever does own it.
 	t.Run("a TLS secret we did not create survives", func(t *testing.T) {
 		cfg := adminCfg()
-		cfg.K8s.TLSServerSecret = "byo-tls-secret"
+		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret"
 		cfg.TLS.Cert, cfg.TLS.CertKey = "", ""
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
@@ -388,7 +383,7 @@ func TestDeleteSecrets(t *testing.T) {
 	// nothing here built it, so nothing here removes it.
 	t.Run("an image-pull secret we did not create survives", func(t *testing.T) {
 		cfg := adminCfg()
-		cfg.K8s.ImagePullSecret = "byo-image-pull"
+		cfg.K8s.Secrets.ImagePull.Existing = "byo-image-pull"
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
@@ -402,10 +397,10 @@ func TestDeleteSecrets(t *testing.T) {
 			}
 		}
 	})
-	// The TLS analogue of the derived pull-secret case below: files supplied, no name
-	// configured, so the Secret GenSecrets built is <kubernetes.name>-tls and that is the
-	// name the teardown must delete.
-	t.Run("derived TLS name when files are supplied and no name is configured", func(t *testing.T) {
+	// The TLS analogue of the derived pull-secret case below: files supplied, so the
+	// Secret GenSecrets built is <kubernetes.name>-tls and that is the name the teardown
+	// must delete.
+	t.Run("derived TLS name when files are supplied", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
 		rr := &recRunner{}
@@ -424,10 +419,9 @@ func TestDeleteSecrets(t *testing.T) {
 			t.Errorf("DeleteSecrets calls = %+v, want one deleting the derived TLS name %v", rr.calls, want)
 		}
 	})
-	// With credentials present and no name configured, DeleteSecrets must name the
-	// same DERIVED default GenSecrets built the Secret under -- not skip it, and not
-	// invent a different name.
-	t.Run("derived name when credentials are present and no name is configured", func(t *testing.T) {
+	// With credentials present, DeleteSecrets must name the same DERIVED name
+	// GenSecrets built the Secret under -- not skip it, and not invent a different name.
+	t.Run("derived name when credentials are present", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.Image.User, cfg.Image.Pass = "u", "SECRET-REG-PASS"
 		rr := &recRunner{}
@@ -471,7 +465,7 @@ func TestDeleteSecretsStopsOnPreflightFailure(t *testing.T) {
 // nothing to delete and no permission to probe. The operator's generated admin Secret is
 // owned by the broker CR and goes with it.
 func TestDeleteSecretsSkipsUnconfiguredAdminSecret(t *testing.T) {
-	cfg := haCfg() // no semp.adminPass, no kubernetes.adminSecret, no TLS/pull secret
+	cfg := haCfg() // no semp.adminPass, no existing credentials Secret, no TLS/pull secret
 	rr := &recRunner{}
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteSecrets(context.Background()); err != nil {
@@ -488,8 +482,8 @@ func TestDeleteSecretsSkipsUnconfiguredAdminSecret(t *testing.T) {
 func TestDeleteSecretsLeavesAReferencedAdminSecret(t *testing.T) {
 	cfg := haCfg()
 	// Referenced only: no semp.adminPass behind the name.
-	cfg.K8s.AdminSecret = "byo-admin"
-	// Built by this env file: TLS files with no name derive dev-broker-tls.
+	cfg.K8s.Secrets.Credentials.Existing = "byo-admin"
+	// Built by this env file: TLS files derive dev-broker-tls.
 	cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
 	rr := &recRunner{}
 	if err := NewCluster(rr, cfg, nil, nil).DeleteSecrets(context.Background()); err != nil {
@@ -509,12 +503,33 @@ func TestDeleteSecretsLeavesAReferencedAdminSecret(t *testing.T) {
 	}
 }
 
+// TestDeleteSecretsNeverTouchesSecretsTheFileOnlyNames: all four kubernetes.secrets.<kind>.existing
+// names set and no material behind any of them is a delete set of nothing -- no `can-i delete
+// secrets` probe is asked and no delete runs, since every one of those Secrets is someone
+// else's. The derived names are the only ones this tool ever deletes.
+func TestDeleteSecretsNeverTouchesSecretsTheFileOnlyNames(t *testing.T) {
+	cfg := haCfg()
+	cfg.K8s.Secrets.Credentials.Existing = "byo-admin"
+	cfg.K8s.Secrets.TLS.Existing = "byo-tls"
+	cfg.K8s.Secrets.ImagePull.Existing = "byo-pull"
+	cfg.K8s.Secrets.AdditionalUsers.Existing = "byo-users"
+	if names := ownedSecretNames(cfg); len(names) != 0 {
+		t.Fatalf("ownedSecretNames = %v, want none: the file builds no Secret", names)
+	}
+	rr := &recRunner{}
+	if err := NewCluster(rr, cfg, nil, nil).DeleteSecrets(context.Background()); err != nil {
+		t.Fatalf("DeleteSecrets: %v", err)
+	}
+	if len(rr.calls) != 0 {
+		t.Errorf("no probe and no delete may run for Secrets the file only names; got %+v", rr.calls)
+	}
+}
+
 // TestDeleteSecretsStopsOnError proves a genuine delete failure (RBAC denial, beyond
 // --ignore-not-found's usual no-op) stops the teardown loop and surfaces, instead of
 // silently continuing to the remaining secrets. DeleteSecrets had no failure test.
 func TestDeleteSecretsStopsOnError(t *testing.T) {
 	cfg := adminCfg()
-	cfg.K8s.TLSServerSecret = "x"
 	// Supplied, so the TLS secret really is in the delete set and "stopped before it"
 	// means something -- without the pair it would not be queued at all.
 	cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
@@ -536,7 +551,6 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		writeFile(t, crt, "CERT\n")
 		writeFile(t, key, "KEY\n")
 		cfg := haCfg()
-		cfg.K8s.TLSServerSecret = "solace-tls-secret"
 		cfg.TLS.Cert = crt
 		cfg.TLS.CertKey = key
 		rr := &recRunner{}
@@ -548,13 +562,13 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
 			t.Fatalf("UpdateServerCertSecret argv = %+v", got)
 		}
-		if !strings.Contains(got.stdin, "kubernetes.io/tls") || !strings.Contains(got.stdin, "name: solace-tls-secret") {
+		if !strings.Contains(got.stdin, "kubernetes.io/tls") || !strings.Contains(got.stdin, "name: dev-broker-tls") {
 			t.Errorf("stdin is not the TLS secret:\n%s", got.stdin)
 		}
 	})
 	t.Run("errors with no TLS Secret at all", func(t *testing.T) {
 		rr := &recRunner{}
-		c := NewCluster(rr, haCfg(), nil, nil) // no name and no files: nothing to update
+		c := NewCluster(rr, haCfg(), nil, nil) // no existing name and no files: nothing to update
 		if err := c.UpdateServerCertSecret(context.Background()); err == nil {
 			t.Error("UpdateServerCertSecret should fail when there is neither a TLS Secret name nor files")
 		}
@@ -562,7 +576,7 @@ func TestUpdateServerCertSecret(t *testing.T) {
 			t.Errorf("no call may run with nothing to update; got %+v", rr.calls)
 		}
 	})
-	t.Run("rotates the derived name when only the files are supplied", func(t *testing.T) {
+	t.Run("rotates the derived name", func(t *testing.T) {
 		dir := t.TempDir()
 		crt := filepath.Join(dir, "tls.crt")
 		key := filepath.Join(dir, "tls.key")
@@ -585,14 +599,14 @@ func TestUpdateServerCertSecret(t *testing.T) {
 	// send them where the Secret actually is managed.
 	t.Run("a secret we did not build cannot be rotated here", func(t *testing.T) {
 		cfg := haCfg()
-		cfg.K8s.TLSServerSecret = "byo-tls-secret" // Cert/CertKey left unset
+		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret" // Cert/CertKey left unset
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
 		err := c.UpdateServerCertSecret(context.Background())
 		if err == nil {
 			t.Fatal("rotating a Secret this env file supplies no files for must fail loud")
 		}
-		for _, want := range []string{"byo-tls-secret", "tls.cert", "cert-manager"} {
+		for _, want := range []string{"byo-tls-secret", "kubernetes.secrets.tls.existing", "tls.cert", "cert-manager"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q should mention %q", err, want)
 			}
@@ -607,7 +621,6 @@ func TestUpdateServerCertSecret(t *testing.T) {
 	// genuine misconfiguration rather than a different deployment shape.
 	t.Run("a half-supplied pair fails before any apply", func(t *testing.T) {
 		cfg := haCfg()
-		cfg.K8s.TLSServerSecret = "solace-tls-secret"
 		cfg.TLS.Cert = filepath.Join(t.TempDir(), "tls.crt") // no certKey
 		rr := &recRunner{}
 		c := NewCluster(rr, cfg, nil, nil)
@@ -716,7 +729,7 @@ func TestGenBrokerMatchesWhatDeployApplies(t *testing.T) {
 // real manifest. The recRunner-based sibling above could not tell a blank apply from a
 // real one, which is how an empty `kubectl apply -f -` would have slipped through.
 func TestGenBrokerWithNoSecretsIsNamespaceAndCR(t *testing.T) {
-	cfg := haCfg() // no semp.adminPass, no kubernetes.adminSecret, no TLS, pull or users
+	cfg := haCfg() // no semp.adminPass, no existing credentials Secret, no TLS, pull or users
 	stream, err := GenBroker(cfg)
 	if err != nil {
 		t.Fatalf("GenBroker: %v", err)
@@ -777,18 +790,19 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 		crAdmin  string   // the CR's adminCredentialsSecret; "" means the field is absent
 		neverRef string   // a Secret no emitted artifact may build or delete
 	}{
-		{"password and a configured name", func(_ *testing.T, c *config.Config) {
-			c.SEMP.AdminPass, c.K8s.AdminSecret = "pw", "solace-admin-secret"
-		}, []string{"solace-admin-secret"}, "solace-admin-secret", ""},
+		{"password beside the old adminSecret key, which is read and ignored",
+			func(_ *testing.T, c *config.Config) {
+				c.SEMP.AdminPass, c.K8s.AdminSecret = "pw", "stale-admin"
+			}, []string{"dev-broker-admin"}, "dev-broker-admin", "stale-admin"},
 		{"password and a derived name", func(_ *testing.T, c *config.Config) {
 			c.SEMP.AdminPass = "pw"
 		}, []string{"dev-broker-admin"}, "dev-broker-admin", ""},
 		{"name only, beside a TLS Secret this tool builds", func(t *testing.T, c *config.Config) {
-			c.K8s.AdminSecret = "byo-admin"
+			c.K8s.Secrets.Credentials.Existing = "byo-admin"
 			withTLS(t, c)
 		}, []string{"dev-broker-tls"}, "byo-admin", "byo-admin"},
 		{"name only, nothing else", func(_ *testing.T, c *config.Config) {
-			c.K8s.AdminSecret = "byo-admin"
+			c.K8s.Secrets.Credentials.Existing = "byo-admin"
 		}, nil, "byo-admin", "byo-admin"},
 		{"neither, beside a TLS Secret this tool builds", func(t *testing.T, c *config.Config) {
 			withTLS(t, c)
@@ -976,7 +990,7 @@ func TestServerCertChanged(t *testing.T) {
 	}
 	t.Run("a Secret this env file does not build", func(t *testing.T) {
 		cfg := haCfg()
-		cfg.K8s.TLSServerSecret = "byo-tls-secret" // no files
+		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret" // no files
 		rr := &recRunner{}
 		got, err := NewCluster(rr, cfg, nil, nil).ServerCertChanged(context.Background())
 		if err != nil || got || len(rr.calls) != 0 {
@@ -1152,7 +1166,7 @@ func TestGenSecretsStopsAtASecretItCannotBuild(t *testing.T) {
 	}{
 		{"an admin Secret with no name to build it under", func(c *config.Config) {
 			c.SEMP.AdminPass = "pw"
-			c.K8s.Name, c.K8s.AdminSecret = "", ""
+			c.K8s.Name = ""
 		}, "the admin secret has no name"},
 		{"an additional user with no password", func(c *config.Config) {
 			c.SEMP.AdditionalUsers = []config.AdditionalUser{{Username: "ops", AccessLevel: "read-only"}}

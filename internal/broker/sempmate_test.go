@@ -325,7 +325,7 @@ func TestSEMPMateRejectsANonSEMPSite(t *testing.T) {
 	o, _ := newTestOps(t, localCfg("true"), &fakeTransport{})
 	s := sempSite()
 	s.Via = config.ReplVia{Kubernetes: &config.ReplViaKube{
-		Command: config.Command{"kubectl"}, Namespace: "n", Name: "b"}}
+		CLI: "kubectl", Namespace: "n", Name: "b"}}
 	if _, err := o.NewSEMPMate(s, "p"); err == nil {
 		t.Error("a site declaring via.kubernetes must not be built as a SEMP channel")
 	}

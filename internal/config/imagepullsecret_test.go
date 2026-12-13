@@ -8,18 +8,20 @@ import (
 // The image-pull Secret can come from either side, exactly like the TLS Secret
 // (tlssecret_test.go): this tool builds it from image.user/image.pass, or the
 // operator -- or a cluster admin, or external-secrets -- created it themselves
-// and kubernetes.imagePullSecret only names which one the broker CR should
-// reference. These pin the three states config.go's own doc comment spells
-// out, and the middle one -- a name with no credentials behind it -- is the
-// one a future reader would otherwise "fix" into a validation error: it
+// and kubernetes.secrets.imagePull.existing only names which one the broker CR
+// should reference. These pin the three states config.go's own doc comment
+// spells out, and the middle one -- a name with no credentials behind it -- is
+// the one a future reader would otherwise "fix" into a validation error: it
 // deliberately stays legal, mirroring the rule ManagesTLSSecret already states
-// for kubernetes.tlsServerSecret.
+// for kubernetes.secrets.tls.existing. A name BESIDE a registry account is the
+// fourth, refused state: the shared module's check refuses it, and every fixture
+// here that sets both fails with that refusal rather than with a Secret-name one.
 
 // pullSecretCfg is a valid Kubernetes config with the pull-secret fields under
-// the caller's control.
+// the caller's control: name is kubernetes.secrets.imagePull.existing.
 func pullSecretCfg(name, user, pass string) *Config {
 	c := validK8sConfig()
-	c.K8s.ImagePullSecret = name
+	c.K8s.Secrets.ImagePull.Existing = name
 	c.Image.User = user
 	c.Image.Pass = pass
 	return c
@@ -52,18 +54,74 @@ func TestManagesImagePullSecretNeedsBothCredentials(t *testing.T) {
 	}
 }
 
-// TestImagePullSecretNameConfiguredNameWins: an operator-chosen name is never
-// overridden by the derived default, whether or not this tool goes on to
-// build the Secret behind it.
-func TestImagePullSecretNameConfiguredNameWins(t *testing.T) {
+// TestImagePullSecretNameDerivedEvenWhenANameIsGiven: registry credentials always
+// derive the name, whatever kubernetes.secrets.imagePull.existing says -- the
+// resolver never lets a stated name rename a Secret this tool builds. (The file that
+// states both never loads: TestImagePullSecretNameAndRegistryAccountAreRefused.)
+func TestImagePullSecretNameDerivedEvenWhenANameIsGiven(t *testing.T) {
 	c := pullSecretCfg("custom-pull-secret", "reguser", "regpass")
-	if got := c.ImagePullSecretName(); got != "custom-pull-secret" {
-		t.Errorf("ImagePullSecretName() = %q, want the configured name", got)
+	if got := c.ImagePullSecretName(); got != "mybroker-image-pull" {
+		t.Errorf("ImagePullSecretName() = %q, want the derived name %q", got, "mybroker-image-pull")
+	}
+}
+
+// TestImagePullSecretNameAndRegistryAccountAreRefused: a name says the Secret already
+// exists, a registry account says build one. The shared module refuses the pair, in
+// any of the account's forms, naming both keys and never showing the credentials. The
+// message is the module's, so it arrives as one numbered problem of the shared list.
+func TestImagePullSecretNameAndRegistryAccountAreRefused(t *testing.T) {
+	for _, tc := range []struct{ name, user, pass string }{
+		{"user and pass", "reguser", "regpass-not-for-the-log"},
+		{"user only", "reguser", ""},
+		{"pass only", "", "regpass-not-for-the-log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := pullSecretCfg("byo-pull", tc.user, tc.pass).Validate(K8s)
+			if err == nil {
+				t.Fatal("a Secret name beside a registry account must be refused")
+			}
+			for _, want := range []string{"kubernetes.secrets.imagePull.existing", "image.user", "image.pass"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q should mention %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "regpass-not-for-the-log") || strings.Contains(err.Error(), "reguser") {
+				t.Errorf("the error must not echo the account: %v", err)
+			}
+		})
+	}
+}
+
+// TestImagePullSecretNameFollowsTheSecretNameRule: a stated name is held to the module's
+// Secret-name rule, and the refusal names the key without showing the name.
+func TestImagePullSecretNameFollowsTheSecretNameRule(t *testing.T) {
+	err := pullSecretCfg("Bad_Name", "", "").Validate(K8s)
+	if err == nil || !strings.Contains(err.Error(), "kubernetes.secrets.imagePull.existing") {
+		t.Fatalf("a malformed name must be refused naming the key, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "Bad_Name") {
+		t.Errorf("the error must not echo the name: %v", err)
+	}
+}
+
+// TestImagePullSecretNameMustNotCollide: the derived image-pull name is one of the names
+// the CR resolves, so another Secret stated under it is refused naming both.
+func TestImagePullSecretNameMustNotCollide(t *testing.T) {
+	c := pullSecretCfg("", "reguser", "regpass")
+	c.K8s.Secrets.TLS.Existing = "mybroker-image-pull"
+	err := c.Validate(K8s)
+	if err == nil {
+		t.Fatal("two Secrets resolving to one name must be refused")
+	}
+	for _, want := range []string{"the TLS Secret", "the image-pull Secret", "mybroker-image-pull"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
 	}
 }
 
 // TestImagePullSecretNameDerivedWhenCredentialsButNoName is the common case:
-// image.user/image.pass with no kubernetes.imagePullSecret builds a Secret
+// image.user/image.pass with no kubernetes.secrets.imagePull.existing builds a Secret
 // under a name derived from kubernetes.name, the same "<name>-<suffix>" shape
 // AdditionalUsersSecretName already uses for the extra-users Secret.
 func TestImagePullSecretNameDerivedWhenCredentialsButNoName(t *testing.T) {
@@ -78,7 +136,7 @@ func TestImagePullSecretNameDerivedWhenCredentialsButNoName(t *testing.T) {
 // TestImagePullSecretNameBringYourOwn is the subtle middle state: a name with
 // NO credentials behind it. That is not an invalid config to reject -- it is
 // exactly the case ManagesTLSSecret's own doc comment describes for
-// kubernetes.tlsServerSecret, a Secret created by hand or by a cluster admin
+// kubernetes.secrets.tls.existing, a Secret created by hand or by a cluster admin
 // (or external-secrets) that the CR should merely reference by name. The name
 // must still come back, so render.go's pullSecrets block still points the CR
 // at it; ManagesImagePullSecret must come back false, so nothing here tries to
@@ -121,10 +179,12 @@ func TestImagePullSecretNameEmptyWithNeither(t *testing.T) {
 // long as that method has existed. "-image-pull" only has to be no longer
 // than that suffix for every kubernetes.name that already fits one to fit the
 // other too -- which is what makes a dedicated bound for the new suffix
-// unnecessary rather than merely untested.
+// unnecessary rather than merely untested. Both names are derived only from their
+// material, so the config lists one additional user beside the registry account.
 func TestImagePullSecretDerivedSuffixFitsWhereAdditionalUsersAlreadyFits(t *testing.T) {
 	c := pullSecretCfg("", "reguser", "regpass")
 	c.K8s.Name = "n" // any name; only the SUFFIX length is under test
+	c.SEMP.AdditionalUsers = []AdditionalUser{{Username: "app", AccessLevel: "read-only", Password: "p"}}
 	pullSuffix := strings.TrimPrefix(c.ImagePullSecretName(), c.K8s.Name)
 	usersSuffix := strings.TrimPrefix(c.AdditionalUsersSecretName(), c.K8s.Name)
 	if len(pullSuffix) >= len(usersSuffix) {
@@ -139,8 +199,8 @@ func TestImagePullSecretDerivedSuffixFitsWhereAdditionalUsersAlreadyFits(t *test
 // image.passEnv is resolved into Image.Pass by resolveSecretRefs
 // (secretref.go) during Load, so an env file supplying the registry password
 // only as an env-var reference must still make ManagesImagePullSecret true and
-// derive the same default name a literal image.pass would -- proving
-// ManagesImagePullSecret needs no separate image.passEnv check of its own.
+// derive the same default name a literal image.pass would. (The light load, which
+// may leave the variable unresolved, is TestLoadLightLeavesAnUnsetVariableEmpty.)
 func TestImagePullSecretCredentialsResolveFromPassEnv(t *testing.T) {
 	t.Setenv("SOLACE_TEST_REGISTRY_PASS", "from-env")
 	// minimalK8s cannot be reused here: it already writes its own image:
@@ -150,7 +210,7 @@ func TestImagePullSecretCredentialsResolveFromPassEnv(t *testing.T) {
 	yaml := `redundancy:
   enabled: "false"
 image:
-  repo: solace/broker
+  name: solace/broker
   tag: latest
   user: reguser
   passEnv: SOLACE_TEST_REGISTRY_PASS

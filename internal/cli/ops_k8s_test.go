@@ -805,17 +805,17 @@ func TestOpsK8sStatusBrokerStopsAtTheFirstFailedRead(t *testing.T) {
 // TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects reaches the executor's own
 // copy of the execution guard from the CLI handler. The cluster command is re-checked
 // immediately before argv is built, because an executor is handed a Config directly and may
-// never have seen config.Load; a privilege-escalation wrapper in kubernetes.command must
+// never have seen config.Load; a privilege-escalation wrapper in kubernetes.cli must
 // therefore fail the command with the guard's message and issue nothing at all, even over a
 // runner that would only have echoed it.
 func TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects(t *testing.T) {
 	cfg := writeK8sDeployAllEnv(t, "false")
-	cfg.K8s.Command = config.Command{"sudo", "kubectl"}
+	cfg.K8s.CLI = "sudo"
 	var echoed strings.Builder
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: runner.Echo{W: &echoed}}
 	_, _, err := opsK8sRun(t, func() error { return opK8sStatusOperator(a) })
-	if err == nil || !strings.Contains(err.Error(), "kubernetes.command") || !strings.Contains(err.Error(), "privilege-escalation wrapper (sudo)") {
-		t.Fatalf("opK8sStatusOperator err = %v, want the guard's refusal naming kubernetes.command and the sudo wrapper", err)
+	if err == nil || !strings.Contains(err.Error(), "kubernetes.cli") || !strings.Contains(err.Error(), "privilege-escalation wrapper (sudo)") {
+		t.Fatalf("opK8sStatusOperator err = %v, want the guard's refusal naming kubernetes.cli and the sudo wrapper", err)
 	}
 	if echoed.Len() != 0 {
 		t.Errorf("a command the guard refused was issued anyway: %q", echoed.String())
@@ -1129,7 +1129,7 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 	newApp := func(t *testing.T) (*App, *opRunner) {
 		t.Helper()
 		cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
-			"image:\n  repo: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
+			"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 			"kubernetes:\n  name: dev-broker\n  namespace: solace\n  updateStrategy: automatedRolling\n"+
 			"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n", config.K8s)
 		rr := &opRunner{

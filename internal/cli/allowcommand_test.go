@@ -9,16 +9,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// writeRuntimeEnv writes a standalone env whose kubernetes.command is the given command,
-// so a test can drive the whole CLI -- flag parsing, config.Load, Validate, and the
-// executors -- against one hostile or wrapped value.
-func writeRuntimeEnv(t *testing.T, runtime string) string {
+// writeRuntimeEnv writes a standalone env whose kubernetes.cli is the given value, so a
+// test can drive the whole CLI -- flag parsing, config.Load or LoadLight, the checks, and
+// the executors -- against one hostile value.
+func writeRuntimeEnv(t *testing.T, cli string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "runtime.yaml")
 	doc := "redundancy:\n  enabled: false\n" +
-		"image:\n  repo: solace/solace-pubsub-standard\n  tag: \"10.10.1.35\"\n" +
+		"image:\n  name: solace/solace-pubsub-standard\n  tag: \"10.10.1.35\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n" +
-		"kubernetes:\n  name: broker\n  namespace: solace\n  command: " + runtime + "\n" +
+		"kubernetes:\n  name: broker\n  namespace: solace\n  cli: " + cli + "\n" +
 		"  storage:\n    msgNodeSize: 30Gi\n"
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("writing env: %v", err)
@@ -83,24 +83,29 @@ func TestAllowCommandIsRepeatable(t *testing.T) {
 	}
 }
 
-// TestAllowCommandApprovesAWrappedRuntime is the end-to-end accept case: a chained
-// runner the env file could never authorize on its own runs when the operator names
-// it, and the same file without the flag does not.
-func TestAllowCommandApprovesAWrappedRuntime(t *testing.T) {
-	env := writeRuntimeEnv(t, "microk8s kubectl")
+// cliRule is the module's refusal of a kubernetes.cli that is not kubectl or oc. It is
+// the first check every hostile value below meets, on the full check and the light one
+// alike, so it is what each end-to-end test here asserts.
+const cliRule = "kubernetes.cli: must be empty, kubectl or oc"
 
-	if _, err := runRootWith(t, []string{"validate", "--platform", "kubernetes", "--env", env}, echoRunner); err == nil {
-		t.Fatal("an unapproved `microk8s kubectl` must be refused")
-	} else if !strings.Contains(err.Error(), "--allow-command microk8s") {
-		t.Errorf("error = %v, want it to name the escape hatch", err)
-	}
-
-	out, err := runRootWith(t, []string{"validate", "--allow-command", "microk8s", "--platform", "kubernetes", "--env", env}, echoRunner)
-	if err != nil {
-		t.Fatalf("an approved `microk8s kubectl` must run: %v", err)
-	}
-	if !strings.Contains(out, "microk8s") {
-		t.Errorf("the approved wrapper should reach the echoed command:\n%s", out)
+// TestAllowCommandCannotWidenTheClusterCLI: kubernetes.cli is one word held to kubectl or
+// oc by the module's check, which runs before the execution guard, so an approval cannot
+// make the env file's cluster CLI anything else. The file is refused naming the key with
+// the flag and without it, on a full command and on a light one.
+func TestAllowCommandCannotWidenTheClusterCLI(t *testing.T) {
+	env := writeRuntimeEnv(t, "microk8s")
+	for _, args := range [][]string{
+		{"validate"},
+		{"validate", "--allow-command", "microk8s"},
+		{"broker", "status"},
+		{"broker", "status", "--allow-command", "microk8s"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			_, err := runRootWith(t, append(append([]string{}, args...), "--platform", "kubernetes", "--env", env), echoRunner)
+			if err == nil || !strings.Contains(err.Error(), cliRule) {
+				t.Errorf("error = %v, want the module's refusal naming kubernetes.cli", err)
+			}
+		})
 	}
 }
 
@@ -165,18 +170,18 @@ func TestAllowCommandRejectedWhereNothingExecutes(t *testing.T) {
 }
 
 // TestEscalationIsRefusedEndToEnd: an env file naming a privilege-escalation
-// wrapper cannot be rescued by the escape hatch, and the refusal names the supported
-// alternative -- elevate the tool itself, at the moment you run it.
+// wrapper cannot be rescued by the escape hatch, and the hatch's refusal names the
+// supported alternative -- elevate the tool itself, at the moment you run it.
 func TestEscalationIsRefusedEndToEnd(t *testing.T) {
-	env := writeRuntimeEnv(t, "sudo kubectl")
+	env := writeRuntimeEnv(t, "sudo")
 
-	// Without the hatch: refused as a privilege-escalation wrapper, not merely unlisted.
+	// Without the hatch: kubernetes.cli is held to kubectl or oc, so sudo is refused by name.
 	_, err := runRootWith(t, []string{"broker", "status", "--platform", "kubernetes", "--env", env}, echoRunner)
 	if err == nil {
-		t.Fatal("`sudo kubectl` was accepted")
+		t.Fatal("kubernetes.cli: sudo was accepted")
 	}
-	if !strings.Contains(err.Error(), "is a privilege-escalation wrapper (sudo), which is never permitted") {
-		t.Errorf("error = %v, want the escalation refusal", err)
+	if !strings.Contains(err.Error(), cliRule) {
+		t.Errorf("error = %v, want the module's refusal naming kubernetes.cli", err)
 	}
 	// With the hatch: refused at the flag, before the config is even read.
 	_, err = runRootWith(t, []string{"broker", "status", "--allow-command", "sudo", "--platform", "kubernetes", "--env", env}, echoRunner)
@@ -208,10 +213,10 @@ func TestHostileRuntimeIsRefusedByEveryVerb(t *testing.T) {
 		t.Run(strings.Join(verb, " "), func(t *testing.T) {
 			_, err := runRootWith(t, append(append([]string{}, verb...), "--platform", "kubernetes", "--env", env), echoRunner)
 			if err == nil {
-				t.Fatalf("`solace %s` ran with an unlisted binary as kubernetes.command", strings.Join(verb, " "))
+				t.Fatalf("`solace %s` ran with an unlisted binary as kubernetes.cli", strings.Join(verb, " "))
 			}
-			if !strings.Contains(err.Error(), "is not a binary this tool runs") {
-				t.Errorf("error = %v, want the allowlist refusal", err)
+			if !strings.Contains(err.Error(), cliRule) {
+				t.Errorf("error = %v, want the module's refusal naming kubernetes.cli", err)
 			}
 		})
 	}
@@ -219,35 +224,36 @@ func TestHostileRuntimeIsRefusedByEveryVerb(t *testing.T) {
 
 // TestSmuggledSubcommandIsRefused: the attack the flag-shape rule exists for. This
 // tool appends its own subcommand, so `kubectl delete` in the config would put a
-// destructive verb ahead of it.
+// destructive verb ahead of it. kubernetes.cli is one word, kubectl or oc, so the
+// module's check refuses the whole value before the guard sees it.
 func TestSmuggledSubcommandIsRefused(t *testing.T) {
-	for _, runtime := range []string{"kubectl delete", "kubectl delete ns prod", "kubectl --"} {
-		t.Run(runtime, func(t *testing.T) {
-			env := writeRuntimeEnv(t, runtime)
+	for _, cli := range []string{"kubectl delete", "kubectl delete ns prod", "kubectl --"} {
+		t.Run(cli, func(t *testing.T) {
+			env := writeRuntimeEnv(t, cli)
 			_, err := runRootWith(t, []string{"broker", "status", "--platform", "kubernetes", "--env", env}, echoRunner)
 			if err == nil {
-				t.Fatalf("kubernetes.command %q was accepted", runtime)
+				t.Fatalf("kubernetes.cli %q was accepted", cli)
 			}
-			msg := err.Error()
-			if !strings.Contains(msg, "subcommand position") && !strings.Contains(msg, `"--" is not allowed`) {
-				t.Errorf("error = %v, want the flag-shape refusal", msg)
+			if !strings.Contains(err.Error(), cliRule) {
+				t.Errorf("error = %v, want the module's refusal naming kubernetes.cli", err)
 			}
 		})
 	}
 }
 
 // TestPathRuntimeIsRefused: the bare-name rule, end to end. An env file that ships
-// with a kubectl beside it must not be able to point at that copy.
+// with a kubectl beside it must not be able to point at that copy: kubernetes.cli is the
+// word kubectl or oc, never a path to either.
 func TestPathRuntimeIsRefused(t *testing.T) {
-	for _, runtime := range []string{"./kubectl", "/usr/local/bin/kubectl", "../kubectl"} {
-		t.Run(runtime, func(t *testing.T) {
-			env := writeRuntimeEnv(t, runtime)
+	for _, cli := range []string{"./kubectl", "/usr/local/bin/kubectl", "../kubectl"} {
+		t.Run(cli, func(t *testing.T) {
+			env := writeRuntimeEnv(t, cli)
 			_, err := runRootWith(t, []string{"broker", "status", "--platform", "kubernetes", "--env", env}, echoRunner)
 			if err == nil {
-				t.Fatalf("kubernetes.command %q was accepted", runtime)
+				t.Fatalf("kubernetes.cli %q was accepted", cli)
 			}
-			if !strings.Contains(err.Error(), "must be a bare binary name, not a path") {
-				t.Errorf("error = %v, want the bare-name refusal", err)
+			if !strings.Contains(err.Error(), cliRule) {
+				t.Errorf("error = %v, want the module's refusal naming kubernetes.cli", err)
 			}
 		})
 	}

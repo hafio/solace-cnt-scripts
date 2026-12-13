@@ -108,7 +108,7 @@ func (c *Cluster) logf(format string, a ...any) { c.progress().Step(format, a...
 // ns is the broker namespace.
 func (c *Cluster) ns() string { return c.Cfg.K8s.Namespace }
 
-// cmd is the configured cluster CLI (kubernetes.command, default `kubectl`): argv[0]
+// cmd is the configured cluster CLI (kubernetes.cli, default `kubectl`): argv[0]
 // plus any leading arguments that precede every call's own. Ported from the bash
 // KUBE variable, which the scripts expanded unquoted so it could carry a whole
 // profile (`kubectl --kubeconfig <file>`), not just a binary name.
@@ -136,8 +136,8 @@ func (c *Cluster) kubectl(ctx context.Context, args ...string) error {
 type build func(base []string) runner.Cmd
 
 // base is the guarded cluster CLI as the argv every kube builder starts from (kubectl, or
-// oc, plus any --context or --kubeconfig kubernetes.command carries). It re-runs the
-// execution guard through cmd, for the reason cmd gives.
+// oc, plus the --kubeconfig and --context of kubernetes.contextFile and context). It
+// re-runs the execution guard through cmd, for the reason cmd gives.
 func (c *Cluster) base() ([]string, error) {
 	k, err := c.cmd()
 	if err != nil {

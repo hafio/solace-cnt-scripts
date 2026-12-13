@@ -339,6 +339,9 @@ func opCtrVerifyDiagnostics(a *App) error {
 // broker. Login reports ok=false (not an error) on a failed login, so the handler
 // turns a failed login into a non-zero exit.
 func ctrLogin(a *App, o *broker.Ops) error {
+	if err := a.Cfg.UnsetSecret(&a.Cfg.SEMP.AdminPass); err != nil {
+		return err
+	}
 	ok, err := o.Login(bg(), config.Primary, config.AdminUser, a.Cfg.SEMP.AdminPass)
 	if err != nil {
 		return err
@@ -425,8 +428,7 @@ func opCtrGenArtifact(a *App) error {
 // and `broker deploy` creates them itself.
 
 // opCtrRemoveBroker is the prompted teardown of this host's broker: the container, its
-// artifact, its engine secrets (the server certificate among them) and, on podman, any
-// legacy certificate file an earlier build left under podman.baseDir, then -- only if
+// artifact, its engine secrets (the server certificate among them), then -- only if
 // asked for -- the data directory.
 //
 // There is no namespace analog here. The host's data directory is the layer that survives,

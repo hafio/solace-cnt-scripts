@@ -45,9 +45,10 @@ needs and is safe to re-run.
 | This file | Install, quick start, the commands you type most |
 | [docs/commands.md](docs/commands.md) | Every command and every flag, generated from the command tree |
 | [docs/abbreviation.md](docs/abbreviation.md) | Every short form -- commands, roles, `--platform`, flag shorthands -- and how each is resolved |
-| [docs/configuration.md](docs/configuration.md) | The env file: keys, platform detection, scaling, secrets, replication, the command allowlist, `convert` |
+| [docs/configuration.md](docs/configuration.md) | The env file: keys, platform detection, scaling, secrets, replication, the client-key allowlist, `convert` |
 | [docs/operations.md](docs/operations.md) | Day-2: preflight, config order, HA mechanics, re-deploying, removal, data replication, upgrades, troubleshooting |
 | [docs/developer.md](docs/developer.md) | Build, dev-script tasks, gates, goldens, releases, repo layout |
+| [docs/migration.md](docs/migration.md) | Moving an env file from an earlier release: old and new key paths, keys that went, new defaults, the Secret change |
 | [docs/container-security.md](docs/container-security.md) | The container security rules every platform must satisfy, and how each is expressed -- written to be reused in other projects |
 | [docs/parity.md](docs/parity.md) | Where this tool and its sibling solmq-conn-util agree and differ on Docker, Podman and Kubernetes |
 | [env/sample.yaml](env/sample.yaml) | The annotated schema -- what a bare `solace-util examples` prints, committed for reference |
@@ -56,17 +57,17 @@ needs and is safe to re-run.
 ## Requirements
 
 - **Kubernetes:** `kubectl` on your `PATH` and a reachable cluster/context. The binary
-  shells out to `kubectl`; it does not embed a Kubernetes client. Set `kubernetes.command`
-  to use `oc` instead, or to carry a whole profile such as
-  `kubectl --kubeconfig /path/.kubeconfig-dev`.
+  shells out to `kubectl`; it does not embed a Kubernetes client. Set `kubernetes.cli: oc`
+  to use `oc` instead, and `kubernetes.contextFile` and `kubernetes.context` to pick the
+  kubeconfig file and context.
 - **Docker / Podman:** the `docker` or `podman` binary on your `PATH`, on the host that runs
   the broker. Podman deploys a systemd **quadlet** unit and needs systemd; Docker deploys
   through **compose**, so that host needs the compose plugin (`docker compose`) or the
-  standalone `docker-compose` binary -- set `docker.compose` when it is the latter. The
+  standalone `docker-compose` binary -- set `docker.compose: standalone` when it is the latter. The
   compose file is handed to compose on stdin and is not written to disk.
 
 Version-specific caveats (podman secret flags, the compose version the generated file
-needs, wrapper runtimes such as `microk8s kubectl`) are in
+needs) are in
 [Troubleshooting](docs/operations.md#troubleshooting).
 
 ## Get the binary
@@ -152,10 +153,14 @@ finds `env/dev.yaml` here.
 
 ### Kubernetes
 
-At minimum set `image.repo`, `image.tag`, `kubernetes.name`, `kubernetes.namespace`, and
-`kubernetes.storage.msgNodeSize`. Set `semp.adminPass` too, unless `kubernetes.adminSecret`
-names an admin Secret that already exists, or you want the operator to generate one -- see
-[The admin Secret](docs/configuration.md#the-admin-secret).
+At minimum set `image.name`, `image.tag`, `kubernetes.name`, `kubernetes.namespace`, and
+`kubernetes.storage.msgNodeSize`. Set `semp.adminPass` too, unless
+`kubernetes.secrets.credentials.existing` names an admin Secret that already exists, or you
+want the operator to generate one -- see
+[The admin Secret](docs/configuration.md#the-admin-secret). Only `validate`, `deploy` and
+`generate` need the whole file; every other command needs only the keys it uses
+([How the file is loaded](docs/configuration.md#how-the-file-is-loaded)). An env file from an
+earlier release needs its keys moved first: [docs/migration.md](docs/migration.md).
 
 1. Render the broker manifest to see exactly what would be applied. This needs no cluster
    at all -- `generate` never contacts one and runs nothing:
@@ -217,7 +222,7 @@ names an admin Secret that already exists, or you want the operator to generate 
 
 ### Docker / Podman
 
-One container per host, no operator. At minimum set `image.repo`, `image.tag`, `semp.adminPass`,
+One container per host, no operator. At minimum set `image.name`, `image.tag`, `semp.adminPass`,
 and a `docker: {}` or `podman: {}` section (write the empty section even when every setting
 under it defaults -- it is what marks the file's platform). The broker runs on bridge
 networking and publishes only what `network.ports` lists, which is nothing until you list it;
@@ -351,8 +356,8 @@ command that cannot use it is refused by name rather than quietly ignored.
 
 Every command that executes something also takes `--allow-command <name>`, which approves
 one extra binary for this env file's platform command for that run only. It is rejected on
-the `generate` tree, where nothing executes. See
-[The command fields are executable content](docs/configuration.md#the-command-fields-are-executable-content).
+the `generate` tree, where nothing executes. See [The client keys are
+executable content](docs/configuration.md#the-client-keys-are-executable-content).
 
 There is no global `--yes` and no `--dry-run`. Confirmation is per-command: only the
 commands that destroy or overwrite something ask, and `--no-prompt` silences that one command's

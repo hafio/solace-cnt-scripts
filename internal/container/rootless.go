@@ -183,7 +183,7 @@ func (m *Manager) ensureUserSession(ctx context.Context) error {
 	return nil
 }
 
-// checkIDMapping asserts that the container's runUser falls inside the subuid and
+// checkIDMapping asserts that the container's podman.runAs falls inside the subuid and
 // subgid ranges this user actually has. Podman is asked rather than /etc/subuid
 // read, because podman's own view is the authoritative one across the allocation
 // backends (files, or an external source) and it is already reachable here.
@@ -192,12 +192,12 @@ func (m *Manager) ensureUserSession(ctx context.Context) error {
 // "invalid argument" during prep, which names neither the id nor the range.
 func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 	r := m.report()
-	runUser := m.Cfg.ContainerBlock(m.P).RunUser
+	runUser := m.Cfg.ContainerBlock(m.P).RunAs
 	uid, gid, numeric := runUserIDs(runUser)
 	if !numeric {
 		// config accepts account NAMES here (validateContainer), and resolving one
 		// means reading the CONTAINER's passwd file, which does not exist yet.
-		m.progress().Info("id mapping: runUser %q names accounts rather than numeric ids, so its subuid/subgid range is not checked", runUser)
+		m.progress().Info("id mapping: podman.runAs %q names accounts rather than numeric ids, so its subuid/subgid range is not checked", runUser)
 		return nil
 	}
 	rt, err := m.runtime()
@@ -224,9 +224,9 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 		// and this branch is rootless-only, so empty means the account genuinely has
 		// no allocation -- the shape a `useradd --system` or a directory (LDAP/AD)
 		// account arrives in. Reported, not skipped: podman then maps only uid 0, so
-		// every non-zero runUser is unusable and the reason is invisible. Id 0
+		// every non-zero podman.runAs is unusable and the reason is invisible. Id 0
 		// always passes (rootless.CheckIDMap): it is the invoking user itself.
-		if err := rootless.CheckIDMap(string(out), k.file, k.id, "container.runUser", runUser); err != nil {
+		if err := rootless.CheckIDMap(string(out), k.file, k.id, "podman.runAs", runUser); err != nil {
 			ranges := strings.TrimSpace(string(out))
 			if ranges == "" {
 				r.Fail("id mapping: this user has no %s allocation at all", k.file)
@@ -236,7 +236,7 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 			return m.idMappingErr(ctx, user, k.id, err)
 		}
 	}
-	r.OK("id mapping: runUser %s is inside this user's subuid/subgid ranges", runUser)
+	r.OK("id mapping: podman.runAs %s is inside this user's subuid/subgid ranges", runUser)
 	return nil
 }
 
@@ -253,7 +253,7 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 func (m *Manager) idMappingErr(ctx context.Context, user string, id int, diagnosis error) error {
 	start, end, computed := m.suggestSubIDRange(ctx, id+1)
 	// The reasoning behind the range, the accounts that arrive without one, and the
-	// runUser: "0:0" alternative are all in docs/operations.md. An error says what to
+	// podman.runAs: "0:0" alternative are all in docs/operations.md. An error says what to
 	// run, not why.
 	return fmt.Errorf("%w.\n%s", diagnosis, rootless.SubIDFix(user, start, end, computed))
 }
@@ -395,9 +395,9 @@ func (m *Manager) checkUserSystemd(ctx context.Context) error {
 }
 
 // checkDataDir proves the data directory can be created before PrepHost tries.
-// container.dataDir defaults to /opt/solace/data on every platform, and that parent
+// <platform>.dataDir defaults to /opt/solace/data on every platform, and that parent
 // is root-owned, so the common first run as a non-root user fails at `mkdir -p` with
-// nothing but "permission denied". runUser is not the issue here -- rootless picks a
+// nothing but "permission denied". podman.runAs is not the issue here -- rootless picks a
 // low id of its own -- the DIRECTORY is.
 func (m *Manager) checkDataDir(ctx context.Context, user string) error {
 	r := m.report()
@@ -417,15 +417,15 @@ func (m *Manager) checkDataDir(ctx context.Context, user string) error {
 		return nil
 	}
 	r.Fail("data dir: %s is not creatable (%s is not writable by this user)", dir, existing)
-	// The chown handed over here is to THIS user, not to container.runUser: prep's
+	// The chown handed over here is to THIS user, not to podman.runAs: prep's
 	// own `podman unshare chown` sets the in-namespace ownership afterwards, and a
 	// host-side chown to the container's uid would name an id this user cannot use.
-	return fmt.Errorf("container.dataDir %q cannot be created: %q is not writable by this user.\n"+
-		"  Either set %s.container.dataDir to a directory you own:\n"+
+	return fmt.Errorf("%s.dataDir %q cannot be created: %q is not writable by this user.\n"+
+		"  Either set %s.dataDir to a directory you own:\n"+
 		"    dataDir: ~/solace/data\n"+
 		"  or ask an administrator to run:\n"+
 		"    sudo mkdir -p %s && sudo chown %s %s",
-		dir, existing, m.P, dir, user, dir)
+		m.P, dir, existing, m.P, dir, user, dir)
 }
 
 // namespaceWritable reports whether dir is writable from inside rootless podman's
@@ -452,6 +452,6 @@ func (m *Manager) dataDirHint(dir string) string {
 	if !m.rootlessPodman() {
 		return ""
 	}
-	return fmt.Sprintf("\n  Set podman.container.dataDir to a directory you own (~/solace/data, say), "+
+	return fmt.Sprintf("\n  Set podman.dataDir to a directory you own (~/solace/data, say), "+
 		"or ask an administrator to create %s and chown it to you", dir)
 }

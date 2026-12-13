@@ -46,8 +46,8 @@ func NewTransport(r runner.Runner, cfg *config.Config, p config.Platform) broker
 	}
 }
 
-// runtime is the guarded container runtime command (docker.command /
-// podman.command). It re-runs execguard.Check on every call rather than
+// runtime is the guarded container runtime command (docker.cli and
+// docker.context, or podman). It re-runs execguard.Check on every call rather than
 // caching the value at construction: the transport can be built from a Config that
 // never went through config.Load, so this is the executor half of the guard's two
 // enforcement points and must not trust what it was handed.

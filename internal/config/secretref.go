@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -22,6 +23,7 @@ func (c *Config) secretRefs() []secretRef {
 	refs := []secretRef{
 		newSecretRef("semp.adminPass", "semp.adminPassEnv", &c.SEMP.AdminPass, c.SEMP.AdminPassEnv),
 		newSecretRef("semp.monitorPass", "semp.monitorPassEnv", &c.SEMP.MonitorPass, c.SEMP.MonitorPassEnv),
+		newSecretRef("image.user", "image.userEnv", &c.Image.User, c.Image.UserEnv),
 		newSecretRef("image.pass", "image.passEnv", &c.Image.Pass, c.Image.PassEnv),
 		newSecretRef("tls.certPassphrase", "tls.certPassphraseEnv", &c.TLS.CertPassphrase, c.TLS.CertPassphraseEnv),
 		newSecretRef("redundancy.psk", "redundancy.pskEnv", &c.Redundancy.PSK, c.Redundancy.PSKEnv),
@@ -65,12 +67,26 @@ func newSecretRef(field, envKey string, value *string, name string) secretRef {
 // No message carries a value, and a name that fails the name rules is not printed
 // either, in case it is the secret itself. A field with no *Env key is left as
 // written.
-func (c *Config) resolveSecretRefs() error {
+//
+// light is the light load's reading: a command other than validate, deploy and generate
+// needs only the keys it uses, so a variable this shell has not set (or set empty) leaves
+// its field empty without an error, and UnsetSecret tells a command that does use the
+// value why it is empty. Both keys set, and a malformed name, stay errors: they are the
+// file's own mistakes, whatever the shell holds.
+func (c *Config) resolveSecretRefs(light bool) error {
 	for _, r := range c.secretRefs() {
 		if r.ref.Name == "" {
 			continue
 		}
 		v, err := r.ref.Resolve(os.LookupEnv)
+		var unset *envref.UnsetError
+		if light && errors.As(err, &unset) {
+			if c.unset == nil {
+				c.unset = map[*string]error{}
+			}
+			c.unset[r.value] = err
+			continue
+		}
 		if err != nil {
 			return err
 		}

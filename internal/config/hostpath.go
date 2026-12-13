@@ -3,12 +3,15 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/podman"
+	"github.com/hafio/go-deploy-utility/tilde"
 )
 
 // A host path is not a command token, and the difference is the whole reason this
@@ -110,7 +113,7 @@ func CheckHostPath(field, p string) error {
 	// `broker remove --delete-data`, each of which would silently act on a
 	// directory named `~` instead. The message therefore names the field.
 	//
-	// An EMBEDDED tilde is untouched, here and in expandTilde: `C:/Users/RUNNER~1/`
+	// An EMBEDDED tilde is untouched, here and in tilde.Expand: `C:/Users/RUNNER~1/`
 	// is an 8.3 short name and a perfectly ordinary path, and it is what expansion
 	// itself produces on such a machine.
 	if strings.HasPrefix(p, "~") {
@@ -151,6 +154,34 @@ func IsAbsHostPath(p string) bool {
 		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 	}
 	return false
+}
+
+// SafeDataDir reports whether dir may be a container's data directory: the host side of
+// a bind mount, and what `remove --delete-data` empties with find on this machine. It is
+// an absolute path, so it cannot start with '-'; it is not a file system root, however it
+// is spelled (/, //, /a/.., C:\); and it takes a Windows form -- a drive letter or a
+// leading '\' -- only on Windows. Elsewhere a:x and \x are relative names, which
+// IsAbsHostPath, built for an env file read on either OS, still calls absolute.
+func SafeDataDir(dir string) bool { return safeDataDir(dir, runtime.GOOS == "windows") }
+
+// safeDataDir is SafeDataDir with the OS as an argument, so both answers are testable on
+// either.
+func safeDataDir(dir string, windows bool) bool {
+	if !IsAbsHostPath(dir) || strings.HasPrefix(dir, "-") {
+		return false
+	}
+	rest := dir
+	if len(dir) >= 2 && dir[1] == ':' {
+		// IsAbsHostPath checked the letter. C: alone, or C:x, is relative to the drive's
+		// current directory.
+		if !windows || len(dir) == 2 || !isPathSep(dir[2]) {
+			return false
+		}
+		rest = dir[2:]
+	} else if dir[0] != '/' && !windows {
+		return false
+	}
+	return path.Clean(strings.ReplaceAll(rest, `\`, "/")) != "/"
 }
 
 // BaseName returns the last element of a path, splitting on BOTH separators
@@ -224,20 +255,13 @@ func (c *Config) rebaseHostPaths() {
 	// Every field here is a host path on the machine running this tool. What is
 	// deliberately ABSENT matters as much as what is present:
 	//
-	//   podman.quadletDir       -- both defaults are already absolute, and the unit
-	//                              must live where systemd scans. Accepting a
-	//                              relative value by rebasing it would invent a
-	//                              location systemd would never read.
-	//   podman.baseDir          -- mandatory and required absolute instead. It is a
-	//                              `Volume=` source (the named-volume trap again) and
-	//                              it receives a file containing a PRIVATE KEY, so
-	//                              resolving a relative value would invent a location
-	//                              for that key which the operator never named.
-	//   <platform>.container.dataDir
-	//                           -- required absolute instead (validateContainer).
+	//   <platform>.dataDir      -- required absolute instead (validateContainer).
 	//                              It is the target of a recursive delete on
 	//                              `remove broker --delete-data`, and quietly
 	//                              moving what gets deleted is not a fix.
+	//   kubernetes.contextFile  -- read by the cluster CLI, which resolves a relative
+	//                              one against the working directory as it always
+	//                              has; it is the same value the command line used.
 	//   broker.productKeys      -- Solace licence strings, not paths.
 	//
 	// broker.domainCerts.files and every broker.domainCerts.dirs[i].path ARE rebased,
@@ -274,233 +298,112 @@ func (c *Config) hostPath(p string) string {
 	return filepath.Join(c.baseDir, p)
 }
 
-// expandHomePaths expands a leading `~` in every host path THIS TOOL ITSELF
-// READS off the machine it runs on. It is its own pass (Load calls it between
-// Validate and rebaseHostPaths) rather than living inside rebaseHostPaths,
-// deliberately: rebaseHostPaths is a no-op with no baseDir, which is exactly
-// how internal/convert and every hand-built Config behave, and gating
-// expansion behind that same guard would silently skip it for both -- leaving
-// a literal `~` to reach a quadlet `Volume=` line, which is the failure this
-// feature exists to end. Nothing here depends on baseDir.
+// expandHomePaths expands a leading `~` in every path key with tilde.Expand, the shared
+// module's one expansion: the TLS files, the broker folders, the domain certificates, the
+// container data directories and the kubeconfig files of kubernetes.contextFile and each
+// replication site's via.kubernetes.contextFile. A `~user` form, and a home directory
+// that cannot be resolved or holds whitespace, are refused, and no message shows the
+// path.
 //
 // Order matters twice over, both directions:
 //
-//   - It runs BEFORE Validate/CheckHostPath. That is the opposite of where this
-//     pass started, and the reason it moved is that a directory key must be
-//     allowed to be relative to a home directory and still satisfy the checks
-//     that require it to be ABSOLUTE: `dataDir: ~/solace/data` is not absolute by
-//     IsAbsHostPath, so validated first it was refused before anything could
-//     expand it. Running first means every host-path check -- the charset, the
-//     absoluteness requirements on podman.baseDir and container.dataDir, and
-//     CheckHostPath's own leading-`~` refusal -- sees the value that will
-//     actually be used.
-//     The cost, stated plainly: the charset gate now also polices a home
-//     directory the env file did not name, so a home containing `'` or a space
-//     fails the load. That is deliberate rather than accepted -- such a value
-//     lands unquoted in a `Volume=` line -- and expandTilde reports the
-//     whitespace case itself, with the resolved value in the message. (The
-//     env file's own directory is still gated nowhere, because rebaseHostPaths
-//     runs after Validate: an operator opts into expansion by writing `~`,
-//     where the rebase happens to every relative path whether they think about
-//     it or not.)
+//   - It runs BEFORE the checks. A directory key must be allowed to be relative to a
+//     home directory and still satisfy the checks that require it to be ABSOLUTE:
+//     `dataDir: ~/solace/data` is not absolute by IsAbsHostPath, so validated first it
+//     would be refused before anything could expand it. Running first means every
+//     host-path check -- the charset, the absoluteness of dataDir, and CheckHostPath's
+//     own leading-`~` refusal -- sees the value that will actually be used.
 //   - It runs BEFORE rebaseHostPaths. An expanded value is already absolute, so
-//     IsAbsHostPath leaves it alone in hostPath -- the join can no longer
-//     happen. Expanding AFTER the join would look for a leading tilde in
-//     "<baseDir>/~/certs", find none, and silently do nothing: the exact bug
-//     this feature replaces, reintroduced one step later.
+//     IsAbsHostPath leaves it alone in hostPath -- the join can no longer happen.
+//     Expanding AFTER the join would look for a leading tilde in "<baseDir>/~/certs",
+//     find none, and silently do nothing.
 //
-// EVERY host-path key in this schema is covered, which is what makes the rule
-// something an operator can hold in their head -- `~` works in a path key, full
-// stop -- and what lets CheckHostPath refuse a surviving one instead of having to
-// decide per field whether it means anything.
-//
-// The three container-host keys (podman.quadletDir, podman.baseDir,
-// <platform>.container.dataDir) were excluded at first, on the argument that they
-// name a path on the machine running the CONTAINER while os.UserHomeDir answers for
-// the machine running this TOOL. For docker and podman those are the same machine,
-// and the code says so rather than assuming it: this process writes the quadlet unit
-// to quadletDir with os.WriteFile and deletes it with os.Remove
-// (container.Manager.writeArtifact / deletePodman), writes the server-certificate
-// bundle under baseDir the same way, and creates, chowns and `rm -rf`s dataDir
-// through local subprocesses of its own (Manager.PrepHost, purgeData) before the
-// locally-invoked engine ever reads it as a bind-mount source. The rootless
-// quadletDir DEFAULT is itself built from os.UserHomeDir (resolveQuadletDir), so the
-// field was already answering for this machine's home before any of this. The
-// exclusion cost the operator the one platform where a home-relative directory is
-// most natural, and bought nothing.
+// EVERY path key in this schema is covered, which is what makes the rule something an
+// operator can hold in their head -- `~` works in a path key, full stop -- and what lets
+// CheckHostPath refuse a surviving one. The data directories are this machine's: this
+// process creates, chowns and `rm -rf`s them through local subprocesses of its own
+// before the locally-invoked engine reads them as a bind-mount source.
 func (c *Config) expandHomePaths() error {
 	home := c.home()
-	expand := func(field string, p *string) error {
-		v, err := expandTilde(*p, home)
-		if err != nil {
-			return fmt.Errorf("%s starts with '~': %w", field, err)
-		}
-		*p = v
-		return nil
-	}
-	if err := expand("tls.cert", &c.TLS.Cert); err != nil {
-		return err
-	}
-	if err := expand("tls.certKey", &c.TLS.CertKey); err != nil {
-		return err
+	fields := []struct {
+		field string
+		p     *string
+	}{
+		{"tls.cert", &c.TLS.Cert},
+		{"tls.certKey", &c.TLS.CertKey},
 	}
 	for i := range c.TLS.CAs {
-		if err := expand(fmt.Sprintf("tls.cas[%d]", i), &c.TLS.CAs[i]); err != nil {
-			return err
+		fields = append(fields, struct {
+			field string
+			p     *string
+		}{fmt.Sprintf("tls.cas[%d]", i), &c.TLS.CAs[i]})
+	}
+	fields = append(fields, []struct {
+		field string
+		p     *string
+	}{
+		{"broker.cliScriptsDir", &c.Broker.CLIScriptsDir},
+		{"broker.hostDiagnosticDir", &c.Broker.HostDiagnosticDir},
+		{"docker.dataDir", &c.Docker.DataDir},
+		{"podman.dataDir", &c.Podman.DataDir},
+		{"kubernetes.contextFile", &c.K8s.ContextFile},
+	}...)
+	for i := range c.Replication.Sites {
+		if v := c.Replication.Sites[i].Via.Kubernetes; v != nil {
+			fields = append(fields, struct {
+				field string
+				p     *string
+			}{fmt.Sprintf("replication.sites[%d].via.kubernetes.contextFile", i), &v.ContextFile})
 		}
-	}
-	if err := expand("broker.cliScriptsDir", &c.Broker.CLIScriptsDir); err != nil {
-		return err
-	}
-	if err := expand("broker.hostDiagnosticDir", &c.Broker.HostDiagnosticDir); err != nil {
-		return err
-	}
-	// The four container-host directories, expanded for the machine that actually
-	// writes and deletes them (the paragraph above has the evidence). They are listed
-	// unconditionally rather than per platform, the way every field above is: an
-	// unset field is left alone by expandTilde, and a platform-shaped list here would
-	// be a second enumeration of the schema to keep in step with validateHostPaths'.
-	if err := expand("docker.container.dataDir", &c.Docker.Container.DataDir); err != nil {
-		return err
-	}
-	if err := expand("podman.quadletDir", &c.Podman.QuadletDir); err != nil {
-		return err
-	}
-	if err := expand("podman.baseDir", &c.Podman.BaseDir); err != nil {
-		return err
-	}
-	if err := expand("podman.container.dataDir", &c.Podman.Container.DataDir); err != nil {
-		return err
 	}
 	for i := range c.Broker.DomainCerts.Dirs {
-		field := fmt.Sprintf("broker.domainCerts.dirs[%d]", i)
-		if err := expand(field, &c.Broker.DomainCerts.Dirs[i].Path); err != nil {
+		fields = append(fields, struct {
+			field string
+			p     *string
+		}{fmt.Sprintf("broker.domainCerts.dirs[%d]", i), &c.Broker.DomainCerts.Dirs[i].Path})
+	}
+	for _, f := range fields {
+		v, err := tilde.Expand(f.field, *f.p, home)
+		if err != nil {
 			return err
 		}
+		*f.p = v
 	}
 	for ca, p := range c.Broker.DomainCerts.Files {
-		v, err := expandTilde(p, home)
+		v, err := tilde.Expand("broker.domainCerts.files["+ca+"]", p, home)
 		if err != nil {
-			return fmt.Errorf("broker.domainCerts.files[%s] starts with '~': %w", ca, err)
+			return err
 		}
 		c.Broker.DomainCerts.Files[ca] = v
 	}
 	return nil
 }
 
-// resolveQuadletDir fills an unset rootless podman.quadletDir with podman.QuadletDir:
+// resolveQuadletDir fills the rootless podman quadlet directory with podman.QuadletDir:
 // $XDG_CONFIG_HOME/containers/systemd, or $HOME/.config/containers/systemd. It is not
 // part of ApplyDefaults because it can fail: a relative XDG_CONFIG_HOME, which podman's
 // generator cannot use either, and a home directory that cannot be resolved are both
-// load errors (podman.QuadletDir words them), and defaulting to a guess would write
-// the unit where systemd never looks. It runs after ApplyDefaults and before
-// expandHomePaths, and only for podman: another platform has no quadlet unit, so its
-// load must not depend on this account's home. A set quadletDir is the operator's and
-// is left alone, as is a rootful one, which ApplyDefaults has already filled.
+// load errors (podman.QuadletDir words them), and a guess would write the unit where
+// systemd never looks. It runs after ApplyDefaults, and only for rootless podman: another
+// platform has no quadlet unit, so its load must not depend on this account's home, and
+// the rootful directory is fixed (ApplyDefaults).
 func (c *Config) resolveQuadletDir(p Platform) error {
-	if p != Podman || c.Podman.Rootful || c.Podman.QuadletDir != "" {
+	if p != Podman || c.Podman.Rootful {
 		return nil
 	}
 	dir, err := podman.QuadletDir(true, os.Getenv, c.home())
 	if err != nil {
-		return fmt.Errorf("podman.quadletDir is unset, so it defaults to the rootless quadlet directory, "+
-			"which cannot be resolved: %w -- or set podman.quadletDir", err)
+		return fmt.Errorf("the rootless quadlet directory cannot be resolved: %w", err)
 	}
 	c.Podman.QuadletDir = dir
 	return nil
 }
 
 // home is the home-directory resolver this Config's expansion passes use: the test
-// seam when one was installed, os.UserHomeDir otherwise. One accessor rather than
-// the same two-line fallback in expandHomePaths and expandCommandHomes, so a Config
-// built by hand cannot have one pass see the seam and the other the real machine.
+// seam when one was installed, os.UserHomeDir otherwise.
 func (c *Config) home() func() (string, error) {
 	if c.homeDir != nil {
 		return c.homeDir
 	}
 	return os.UserHomeDir
-}
-
-// expandTilde expands a leading tilde in a HOST PATH. The expansion itself is
-// tildeHome's; what this wrapper adds is the whitespace re-check, whose message is
-// about a mount line -- see expandTildeToken for the command-token twin, which is the
-// same expansion under a different explanation.
-//
-// Re-checked here, and not only as written: CheckHostPath ran on the literal
-// "~/...", which never carries whitespace -- but a real Windows home routinely does
-// (`C:\Users\John Smith`), and that space would otherwise reach a compose/quadlet
-// mount line this tool cannot delimit, silently.
-func expandTilde(p string, homeDir func() (string, error)) (string, error) {
-	expanded, err := tildeHome(p, homeDir)
-	if err != nil {
-		return "", err
-	}
-	if strings.IndexFunc(expanded, isSpace) >= 0 {
-		return "", fmt.Errorf("expands to %q, which contains whitespace; a mount line is written as "+
-			"source:target:options on a single line and cannot delimit a path with a space in it -- write "+
-			"the path out in full instead of relying on '~' expansion", expanded)
-	}
-	return expanded, nil
-}
-
-// expandTildeToken expands a leading tilde in a COMMAND TOKEN (execguard.go's
-// expandCommandHomes). It is expandTilde's twin and differs only in what it says
-// about whitespace: an expanded home carrying a space would reach execguard's own
-// whitespace refusal, which explains itself by telling the operator to write each
-// argument as its own list entry -- true of a token they typed, and misleading advice
-// for a space that came out of their home directory rather than their env file.
-func expandTildeToken(tok string, homeDir func() (string, error)) (string, error) {
-	expanded, err := tildeHome(tok, homeDir)
-	if err != nil {
-		return "", err
-	}
-	if strings.IndexFunc(expanded, isSpace) >= 0 {
-		return "", fmt.Errorf("expands to %q, which contains whitespace; a command is split into arguments on "+
-			"whitespace, so this token cannot be delimited -- pass the path in full instead of relying on '~' "+
-			"expansion", expanded)
-	}
-	return expanded, nil
-}
-
-// tildeHome expands a LEADING tilde only: exactly "~", or "~" immediately
-// followed by '/' or '\\'. A tilde anywhere else in the value -- including one
-// followed by any other character -- is left untouched, which is what keeps an
-// 8.3 short name (`C:\Users\RUNNER~1\...`) working: CheckHostPath and the shared token check
-// both draw this same line between "leading" and "everywhere else", and this is
-// the resolving half of that one rule. Anything starting `~` and
-// followed by something other than a separator is the `~user/...` form (another
-// user's home directory) and is refused by name rather than guessed at -- this
-// tool has no notion of another account's home.
-func tildeHome(p string, homeDir func() (string, error)) (string, error) {
-	if p == "" || p[0] != '~' {
-		return p, nil
-	}
-	rest := p[1:]
-	if rest != "" && !isPathSep(rest[0]) {
-		return "", fmt.Errorf("%q names another user's home directory (a `~user/...` form), which this "+
-			"tool does not support -- write the path out in full", p)
-	}
-	home, err := homeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", fmt.Errorf("the home directory of the user running this tool could not be resolved: %v", err)
-	}
-	// String concatenation, not filepath.Join: the result may be read by this
-	// tool (fine on either OS) or written into a compose/quadlet artifact as a
-	// path on the Linux host that runs the container, and filepath.Join would
-	// apply this OS's own cleaning rules to a value built from two otherwise-
-	// unrelated strings.
-	//
-	// The slash normalisation is a ReplaceAll and deliberately NOT
-	// filepath.ToSlash, for the reason BaseName gives at the top of this file:
-	// ToSlash rewrites only THIS OS's separator, so on Linux it is the identity
-	// function -- and the backslashes here did not come from this OS. They came
-	// out of the env file, which is routinely authored on Windows and run on
-	// Linux. ToSlash therefore answered `~\certs\tls.crt` two different ways for
-	// the same file, normalising it on Windows and leaving `<home>\certs\tls.crt`
-	// on Linux, where that whole value is one filename. (podman.QuadletDir
-	// keeps ToSlash correctly: its separators come from a filepath.Join on the
-	// machine running, so there is only ever one to rewrite.)
-	// Whitespace in the resolved home is left to the two callers above: it is
-	// refused by both, in the words that fit where the value is going.
-	return strings.ReplaceAll(home+rest, `\`, "/"), nil
 }

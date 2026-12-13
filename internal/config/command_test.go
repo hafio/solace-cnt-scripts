@@ -1,150 +1,186 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
-// decodeCommand runs a document through the same strict decoder Load uses, so
-// these cases exercise the real schema path rather than a bare Command.
-func decodeCommand(t *testing.T, doc string) Command {
+// argvIs fails the test unless got holds exactly want, one entry each: the builders put each
+// env value in one argv entry, so a value that was split on whitespace shows as extra entries.
+func argvIs(t *testing.T, got Command, want ...string) {
 	t.Helper()
-	var c Config
-	dec := yaml.NewDecoder(strings.NewReader(doc))
-	dec.KnownFields(true)
-	if err := dec.Decode(&c); err != nil {
-		t.Fatalf("decode %q: %v", doc, err)
+	if !reflect.DeepEqual([]string(got), want) {
+		t.Errorf("argv = %#v, want %#v", []string(got), want)
 	}
-	return c.K8s.Command
 }
 
-// TestCommandUnmarshal pins both accepted forms. The scalar form reproduces the
-// bash bootstraps' unquoted word splitting; the sequence form is the only way to
-// express a token that itself contains a space.
-func TestCommandUnmarshal(t *testing.T) {
+// keysAre fails the test unless the key each token came from is exactly want, in order.
+func keysAre(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("keys = %#v, want %#v", got, want)
+	}
+}
+
+// TestKubeCommandBuildsFromTheClientKeys pins kubeCommand, which replaced decoding a command
+// line from the env file: the program (kubectl when cli is empty), then --kubeconfig and the
+// context file, then --context and the context, each only when set, each value ONE argv entry,
+// and the key each token came from.
+func TestKubeCommandBuildsFromTheClientKeys(t *testing.T) {
+	t.Run("nothing set is kubectl", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "", "", "")
+		argvIs(t, k.argv, "kubectl")
+		keysAre(t, k.keys, "kubernetes.cli")
+	})
+	t.Run("oc is the program as written", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "oc", "", "")
+		argvIs(t, k.argv, "oc")
+	})
+	t.Run("the context file is --kubeconfig", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "kubectl", "/home/op/.kube/config", "")
+		argvIs(t, k.argv, "kubectl", "--kubeconfig", "/home/op/.kube/config")
+		keysAre(t, k.keys, "kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile")
+	})
+	t.Run("backslashes of the context file become slashes", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "", `C:\Users\op\.kube\config`, "")
+		argvIs(t, k.argv, "kubectl", "--kubeconfig", "C:/Users/op/.kube/config")
+	})
+	t.Run("the context is --context", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "", "", "dev")
+		argvIs(t, k.argv, "kubectl", "--context", "dev")
+		keysAre(t, k.keys, "kubernetes.cli", "kubernetes.context", "kubernetes.context")
+	})
+	t.Run("all three keep their order", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "oc", "/k/c", "dev")
+		argvIs(t, k.argv, "oc", "--kubeconfig", "/k/c", "--context", "dev")
+		keysAre(t, k.keys, "kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile",
+			"kubernetes.context", "kubernetes.context")
+	})
+	t.Run("a value with whitespace stays one entry", func(t *testing.T) {
+		k := kubeCommand("kubernetes", "", "/tmp/my kube config", "my context")
+		argvIs(t, k.argv, "kubectl", "--kubeconfig", "/tmp/my kube config", "--context", "my context")
+	})
+	t.Run("a replication site names its own keys", func(t *testing.T) {
+		at := "replication.sites[2].via.kubernetes"
+		k := kubeCommand(at, "", "/k/dr", "")
+		argvIs(t, k.argv, "kubectl", "--kubeconfig", "/k/dr")
+		keysAre(t, k.keys, at+".cli", at+".contextFile", at+".contextFile")
+	})
+}
+
+// TestDockerCommandBuildsFromTheClientKeys pins dockerCommand: docker.cli (docker when empty),
+// then --context and docker.context when set.
+func TestDockerCommandBuildsFromTheClientKeys(t *testing.T) {
+	c := &Config{}
+	k := c.dockerCommand()
+	argvIs(t, k.argv, "docker")
+	keysAre(t, k.keys, "docker.cli")
+
+	c.Docker.CLI = "docker"
+	c.Docker.Context = "lima"
+	k = c.dockerCommand()
+	argvIs(t, k.argv, "docker", "--context", "lima")
+	keysAre(t, k.keys, "docker.cli", "docker.context", "docker.context")
+
+	c.Docker.Context = "my context"
+	argvIs(t, c.dockerCommand().argv, "docker", "--context", "my context")
+}
+
+// TestComposeCommandBuildsFromTheClientKeys pins composeCommand: the plugin (docker.compose
+// empty or plugin) is the docker command line plus `compose`, standalone is docker-compose
+// alone. The context is a docker flag, so it is not part of the standalone line (the module
+// refuses the pair).
+func TestComposeCommandBuildsFromTheClientKeys(t *testing.T) {
+	for _, mode := range []string{"", "plugin"} {
+		c := &Config{}
+		c.Docker.Compose = mode
+		k := c.composeCommand()
+		argvIs(t, k.argv, "docker", "compose")
+		keysAre(t, k.keys, "docker.cli", "docker.compose")
+
+		c.Docker.Context = "prod"
+		k = c.composeCommand()
+		argvIs(t, k.argv, "docker", "--context", "prod", "compose")
+		keysAre(t, k.keys, "docker.cli", "docker.context", "docker.context", "docker.compose")
+	}
+
+	c := &Config{}
+	c.Docker.Compose = "standalone"
+	c.Docker.Context = "prod"
+	k := c.composeCommand()
+	argvIs(t, k.argv, "docker-compose")
+	keysAre(t, k.keys, "docker.compose")
+}
+
+// TestCommandIsNoLongerAKey: kubernetes.command, docker.command, podman.command and a list
+// under docker.compose are not in the schema any more. Each is refused when the file is read,
+// by its full key path, and never reaches a command line.
+func TestCommandIsNoLongerAKey(t *testing.T) {
 	cases := []struct {
 		name string
 		doc  string
-		want []string
+		want string
 	}{
-		{"scalar binary", "kubernetes:\n  command: kubectl\n", []string{"kubectl"}},
-		{"scalar drop-in", "kubernetes:\n  command: oc\n", []string{"oc"}},
-		{"scalar wrapper", "kubernetes:\n  command: microk8s kubectl\n", []string{"microk8s", "kubectl"}},
-		{"scalar profile", "kubernetes:\n  command: kubectl --kubeconfig /tmp/kc\n",
-			[]string{"kubectl", "--kubeconfig", "/tmp/kc"}},
-		// Quoting the scalar groups it for YAML, not for the split: bash did not
-		// honour embedded quotes when word splitting either.
-		{"quoted scalar still splits", "kubernetes:\n  command: \"kubectl --context=dev\"\n",
-			[]string{"kubectl", "--context=dev"}},
-		{"whitespace runs collapse", "kubernetes:\n  command: \"  oc   version  \"\n", []string{"oc", "version"}},
-		{"empty scalar", "kubernetes:\n  command: \"\"\n", nil},
-		{"omitted", "kubernetes:\n  name: dev-broker\n", nil},
-		{"flow sequence", "kubernetes:\n  command: [microk8s, kubectl]\n", []string{"microk8s", "kubectl"}},
-		{"block sequence", "kubernetes:\n  command:\n    - kubectl\n    - --context=dev\n",
-			[]string{"kubectl", "--context=dev"}},
-		// The escape hatch the scalar form cannot express.
-		{"sequence keeps embedded spaces",
-			"kubernetes:\n  command:\n    - 'C:\\Program Files\\bin\\kubectl.exe'\n    - --context=dev\n",
-			[]string{`C:\Program Files\bin\kubectl.exe`, "--context=dev"}},
-		{"empty sequence", "kubernetes:\n  command: []\n", nil},
+		{"kubernetes.command", "kubernetes:\n  command: kubectl\n",
+			"the key kubernetes.command is not one this tool reads"},
+		{"kubernetes.command as a list", "kubernetes:\n  command:\n  - microk8s\n  - kubectl\n",
+			"the key kubernetes.command is not one this tool reads"},
+		{"docker.command", "docker:\n  command: docker\n", "the key docker.command is not one this tool reads"},
+		{"podman.command", "podman:\n  command: podman\n", "the key podman.command is not one this tool reads"},
+		{"docker.compose as a command line", "docker:\n  compose:\n  - docker\n  - compose\n",
+			"docker.compose takes text"},
+		{"replication via command", "replication:\n  sites:\n  - virtualRouterName: v:dr\n    via:\n      kubernetes:\n" +
+			"        command: kubectl\n",
+			"the key replication.sites[0].via.kubernetes.command is not one this tool reads"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := decodeCommand(t, tc.doc)
-			if len(got) != len(tc.want) {
-				t.Fatalf("command = %#v, want %#v", []string(got), tc.want)
-			}
-			for i := range tc.want {
-				if got[i] != tc.want[i] {
-					t.Errorf("command[%d] = %q, want %q", i, got[i], tc.want[i])
-				}
-			}
-		})
-	}
-}
-
-// TestCommandUnmarshalRejectsOtherKinds: a mapping is neither a command line nor
-// an argv, so it fails loud at decode rather than exec'ing an empty binary.
-func TestCommandUnmarshalRejectsOtherKinds(t *testing.T) {
-	var c Config
-	err := yaml.Unmarshal([]byte("kubernetes:\n  command:\n    bin: kubectl\n"), &c)
-	if err == nil {
-		t.Fatal("a mapping should not decode as a command")
-	}
-	if !strings.Contains(err.Error(), "must be a string") {
-		t.Errorf("error = %v, want it to name the accepted forms", err)
-	}
-}
-
-// TestCommandUnmarshalPropagatesDecodeErrors: a node of an accepted kind whose
-// contents still will not decode must surface yaml's error rather than fall
-// through to an empty command that later exec's nothing.
-func TestCommandUnmarshalPropagatesDecodeErrors(t *testing.T) {
-	cases := []struct {
-		name, doc, want string
-	}{
-		// Any plain scalar decodes into a string, so the one failing case is a
-		// tag that carries its own decoding: !!binary with invalid base64.
-		{"scalar", "kubernetes:\n  command: !!binary \"*not base64*\"\n", "base64"},
-		// A sequence element that is not a scalar cannot become an argument.
-		{"sequence element", "kubernetes:\n  command:\n    - [nested]\n", "cannot unmarshal"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var c Config
-			err := yaml.Unmarshal([]byte(tc.doc), &c)
+			_, err := DecodeStrict([]byte(tc.doc))
 			if err == nil {
-				t.Fatalf("%s should not decode", tc.name)
+				t.Fatalf("%s decoded; it is not a key of this schema", tc.name)
 			}
 			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to mention %q", err, tc.want)
+				t.Errorf("error = %v, want it to contain %q", err, tc.want)
 			}
 		})
 	}
 }
 
-// TestValidateRejectsBadCommand: a malformed command fails the load rather than
-// reaching os/exec. The execution guard runs ahead of the platform checks, so the
-// message names the command field, not the mandatory fields also missing here.
-func TestValidateRejectsBadCommand(t *testing.T) {
+// TestValidateRejectsBadClientKeys: a client key the module refuses fails the load before
+// anything reaches os/exec, and the message names the key. The module's check runs ahead of
+// this tool's own rules and of the guard, so each case here is the module's verdict; the
+// guard's own wording is pinned through the accessors (TestClientKeysAreGuardedByKey).
+func TestValidateRejectsBadClientKeys(t *testing.T) {
 	cases := []struct {
 		name  string
 		p     Platform
 		setup func(*Config)
 		want  string
 	}{
-		{
-			name:  "k8s command with a newline",
-			p:     K8s,
-			setup: func(c *Config) { c.K8s.Command = Command{"kubectl\n--all-namespaces"} },
-			want:  "kubernetes.command[0] contains a control character",
-		},
-		{
-			name:  "docker command with an empty argument",
-			p:     Docker,
-			setup: func(c *Config) { c.Docker.Command = Command{"docker", ""} },
-			want:  "docker.command[1] is an empty argument",
-		},
-		{
-			name:  "podman command with a NUL",
-			p:     Podman,
-			setup: func(c *Config) { c.Podman.Command = Command{"pod\x00man"} },
-			want:  "podman.command[0] contains a control character",
-		},
+		{"k8s program that is neither kubectl nor oc", K8s, func(c *Config) { c.K8s.CLI = "curl" },
+			"kubernetes.cli"},
+		{"k8s context file read as a flag", K8s, func(c *Config) { c.K8s.ContextFile = "-x" },
+			"kubernetes.contextFile"},
+		{"k8s context with a newline", K8s, func(c *Config) { c.K8s.Context = "dev\n--all" },
+			"kubernetes.context"},
+		{"docker program that is not docker", Docker, func(c *Config) { c.Docker.CLI = "podman" },
+			"docker.cli"},
+		{"docker context with a newline", Docker, func(c *Config) { c.Docker.Context = "lima\n--all" },
+			"docker.context"},
+		{"docker compose that is neither plugin nor standalone", Docker,
+			func(c *Config) { c.Docker.Compose = "docker compose" }, "docker.compose"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Config{Redundancy: Redundancy{Enabled: "true"}}
-			c.ApplyDefaults(tc.p) // defaults first, so the override is what is tested
+			c := guardConfig(tc.p)
 			tc.setup(c)
 			err := c.Validate(tc.p)
 			if err == nil {
-				t.Fatal("a malformed command must fail validation")
+				t.Fatal("a malformed client key must fail validation")
 			}
 			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+				t.Errorf("error = %v, want it to name %q", err, tc.want)
 			}
 		})
 	}
@@ -244,81 +280,35 @@ func TestCommandString(t *testing.T) {
 	}
 }
 
-// TestValidateProbeCommandAccepts pins the deliberately loose rules for the ONE
-// command field this tool does not execute: the container health-check probe. It
-// is rendered into the compose/quadlet artifact and run by the container engine
-// inside the broker, so the execution guard's allowlist and subcommand rules would
-// be meaningless -- a probe is legitimately a shell pipeline, and the engine, not
-// this process, decides what it means. Contrast the shared execguard reject tests, which are
-// the field-by-field opposite for everything that does become argv here.
-func TestValidateProbeCommandAccepts(t *testing.T) {
-	cases := []struct {
-		name string
-		cmd  Command
-	}{
-		{"binary", Command{"curl", "-f", "http://localhost:5550/health-check/readiness"}},
-		{"path", Command{"/opt/probe.sh"}},
-		// Metacharacters are inert here: this never becomes argv on the operator's
-		// machine, and a probe that pipes or falls back is a normal probe.
-		{"shell pipeline", Command{"sh", "-c", "curl -sf localhost:5550/health-check/readiness || exit 1"}},
-		// Unset is not an error -- ApplyDefaults fills it before Validate runs.
-		{"unset", nil},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := validateProbeCommand("docker.container.healthCheck.cmd", tc.cmd); err != nil {
-				t.Errorf("validateProbeCommand(%q) = %v, want accepted", tc.cmd, err)
-			}
-		})
-	}
-}
-
-func TestValidateProbeCommandRejects(t *testing.T) {
-	cases := []struct {
-		name string
-		cmd  Command
-		want string
-	}{
-		{"empty argument", Command{"curl", ""}, "docker.container.healthCheck.cmd[1] is an empty argument"},
-		{"newline", Command{"curl\n-f"}, "docker.container.healthCheck.cmd[0] contains a control character"},
-		{"NUL", Command{"cu\x00rl"}, "docker.container.healthCheck.cmd[0] contains a control character"},
-		{"zero-width space", Command{"curl", "-f", "http://localhost\u200b/"}, "docker.container.healthCheck.cmd[2] contains an invisible formatting character"},
-		{"invalid UTF-8", Command{"curl", "\xff"}, "docker.container.healthCheck.cmd[1] is not valid UTF-8"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateProbeCommand("docker.container.healthCheck.cmd", tc.cmd)
-			if err == nil {
-				t.Fatalf("validateProbeCommand(%q) accepted a value it must reject", tc.cmd)
-			}
-			// The message names the field and the offending index, so the user
-			// can find it in the env file.
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to contain %q", err, tc.want)
-			}
-		})
-	}
-}
-
-// TestRuntimeDefaults: the defaults must reproduce today's argv exactly -- one
-// token, no leading arguments -- so every existing `+ kubectl ...` / `+ docker`
+// TestRuntimeDefaults: the client keys are not defaulted, and empty reproduces today's argv
+// exactly -- one token, no leading arguments -- so every existing `+ kubectl ...` / `+ docker`
 // dry-run assertion keeps passing unchanged.
 func TestRuntimeDefaults(t *testing.T) {
 	cases := []struct {
 		p    Platform
-		get  func(*Config) Command
+		get  func(*Config) (Command, error)
 		want string
 	}{
-		{K8s, func(c *Config) Command { return c.K8s.Command }, "kubectl"},
-		{Docker, func(c *Config) Command { return c.Docker.Command }, "docker"},
-		{Podman, func(c *Config) Command { return c.Podman.Command }, "podman"},
-		// kubernetes.command is defaulted on every platform, not just k8s.
-		{Docker, func(c *Config) Command { return c.K8s.Command }, "kubectl"},
+		{K8s, func(c *Config) (Command, error) { return c.ClusterCommand() }, "kubectl"},
+		{Docker, func(c *Config) (Command, error) { return c.RuntimeCommand(Docker) }, "docker"},
+		{Podman, func(c *Config) (Command, error) { return c.RuntimeCommand(Podman) }, "podman"},
+		// The cluster command is built on every platform, not just k8s.
+		{Docker, func(c *Config) (Command, error) { return c.ClusterCommand() }, "kubectl"},
+		{Docker, func(c *Config) (Command, error) { return c.ComposeCommand() }, "docker compose"},
 	}
 	for _, tc := range cases {
 		c := &Config{}
 		c.ApplyDefaults(tc.p)
-		if got := tc.get(c); got.String() != tc.want {
+		if c.K8s.CLI != "" || c.Docker.CLI != "" || c.Docker.Context != "" || c.K8s.ContextFile != "" ||
+			c.K8s.Context != "" {
+			t.Errorf("platform %q: ApplyDefaults filled a client key; an empty one already means the default", tc.p)
+		}
+		got, err := tc.get(c)
+		if err != nil {
+			t.Errorf("platform %q: %v", tc.p, err)
+			continue
+		}
+		if got.String() != tc.want {
 			t.Errorf("on platform %q: got %q, want %q", tc.p, got, tc.want)
 		}
 	}
@@ -327,48 +317,56 @@ func TestRuntimeDefaults(t *testing.T) {
 // TestRuntimeExplicitValueSurvivesDefaults: an override must not be overwritten.
 func TestRuntimeExplicitValueSurvivesDefaults(t *testing.T) {
 	c := &Config{}
-	c.K8s.Command = Command{"microk8s", "kubectl"}
-	c.Docker.Command = Command{"lima", "nerdctl"}
+	c.K8s.CLI = "oc"
+	c.K8s.ContextFile = "/k/c"
+	c.K8s.Context = "dev"
+	c.Docker.CLI = "docker"
+	c.Docker.Context = "lima"
 	c.ApplyDefaults(Docker)
 
-	if got := c.K8s.Command.String(); got != "microk8s kubectl" {
-		t.Errorf("kubernetes.command = %q, want the configured value", got)
+	k, err := c.ClusterCommand()
+	if err != nil {
+		t.Fatalf("ClusterCommand = %v", err)
 	}
-	if got := c.Docker.Command.String(); got != "lima nerdctl" {
-		t.Errorf("docker.command = %q, want the configured value", got)
+	if got := k.String(); got != "oc --kubeconfig /k/c --context dev" {
+		t.Errorf("kubernetes client keys = %q, want the configured values", got)
+	}
+	d, err := c.RuntimeCommand(Docker)
+	if err != nil {
+		t.Fatalf("RuntimeCommand = %v", err)
+	}
+	if got := d.String(); got != "docker --context lima" {
+		t.Errorf("docker client keys = %q, want the configured values", got)
 	}
 }
 
-// TestRenamedRuntimeKeysFailLoud pins the six-key migration for the three .runtime
-// keys: the old spelling decodes (so the file gets an actionable error rather than
-// a bare unknown-field one), is never defaulted, and Validate names the rename.
-func TestRenamedRuntimeKeysFailLoud(t *testing.T) {
+// TestRetiredRuntimeKeysAreUnknown: the three .runtime keys of an earlier release are plain
+// unknown keys now, like the .command keys that replaced them. The refusal names the key and
+// points at the page that lists the renames, instead of naming a Go type.
+func TestRetiredRuntimeKeysAreUnknown(t *testing.T) {
 	cases := []struct {
 		name string
 		doc  string
-		p    Platform
 		want string
 	}{
 		{"kubernetes.runtime", "kubernetes:\n  runtime: kubectl\n  name: n\n  namespace: n\n",
-			K8s, "kubernetes.runtime was renamed to kubernetes.command"},
-		{"docker.runtime", "docker:\n  runtime: docker\n", Docker, "docker.runtime was renamed to docker.command"},
-		{"podman.runtime", "podman:\n  runtime: podman\n", Podman, "podman.runtime was renamed to podman.command"},
+			"the key kubernetes.runtime is not one this tool reads"},
+		{"docker.runtime", "docker:\n  runtime: docker\n", "the key docker.runtime is not one this tool reads"},
+		{"podman.runtime", "podman:\n  runtime: podman\n", "the key podman.runtime is not one this tool reads"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var c Config
-			dec := yaml.NewDecoder(strings.NewReader(tc.doc))
-			dec.KnownFields(true)
-			if err := dec.Decode(&c); err != nil {
-				t.Fatalf("the old key must still decode (that is the point): %v", err)
-			}
-			c.ApplyDefaults(tc.p)
-			err := c.Validate(tc.p)
+			_, err := DecodeStrict([]byte(tc.doc))
 			if err == nil {
-				t.Fatal("the old key must fail validation")
+				t.Fatal("the old key must be refused")
 			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+			for _, want := range []string{tc.want, "docs/migration.md"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %v, want it to contain %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "config.") {
+				t.Errorf("error = %v, must not name a Go type", err)
 			}
 		})
 	}

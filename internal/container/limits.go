@@ -70,7 +70,7 @@ func (m *Manager) rootlessPodman() bool {
 // checkLimits proves this host can give the broker container the limits both
 // artifacts ask for. The nofile and memlock asks are not configurable
 // (config.ContainerNoFile* and friends are constants the renderers emit
-// verbatim); core is the one configurable limit, <platform>.container.ulimits.core,
+// verbatim); core is the one configurable limit, <platform>.ulimits.core,
 // read in checkUserManagerLimits and never empty -- so there is still no "nothing
 // configured" state to skip on.
 //
@@ -355,7 +355,7 @@ func (m *Manager) checkSessionCore(ctx context.Context, user string) error {
 		"  Create %s as root:\n"+
 		"    %s hard core %s\n"+
 		"    %s soft core %s\n"+
-		"  Or, to keep core dumps limited, set podman.container.ulimits.core to %d or less and run broker deploy again",
+		"  Or, to keep core dumps limited, set podman.ulimits.core to %d or less and run broker deploy again",
 		refusal, pamLimitsDropIn, user, pamCoreValue(want), user, pamCoreValue(want), got)
 }
 

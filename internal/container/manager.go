@@ -135,7 +135,7 @@ func (m *Manager) out() io.Writer {
 // and DNS/euid probes are previewed rather than performed.
 func (m *Manager) isEcho() bool { return engine.IsEcho(m.R) }
 
-// runtime is the guarded runtime command (docker.command / podman.command): argv[0]
+// runtime is the guarded runtime command (docker.cli and docker.context, or podman): argv[0]
 // plus any leading arguments that precede every call's own. It re-runs
 // execguard.Check on every call -- the Manager is built straight from a
 // *config.Config, so it is the executor half of the guard's two enforcement points
@@ -247,7 +247,7 @@ func (m *Manager) CheckEnv() {
 	}
 
 	network := "host"
-	if nw.Mode != "host" {
+	if !cfg.HostNetwork(m.P) {
 		network = fmt.Sprintf("bridge ports=%d", len(nw.Ports))
 	}
 
@@ -255,9 +255,9 @@ func (m *Manager) CheckEnv() {
 	if cfg.TLS.Cert != "" || cfg.TLS.CertKey != "" {
 		tls = fmt.Sprintf("cert=%s key=%s cas=%d",
 			// Both are host file PATHS, not secret values, so both are shown. CertKey used
-		// to be masked as set/MISSING beside its sibling on the same line, which read as
-		// though one of the two carried something the other did not.
-		orNone(cfg.TLS.Cert), orNone(cfg.TLS.CertKey), len(cfg.TLS.CAs))
+			// to be masked as set/MISSING beside its sibling on the same line, which read as
+			// though one of the two carried something the other did not.
+			orNone(cfg.TLS.Cert), orNone(cfg.TLS.CertKey), len(cfg.TLS.CAs))
 	}
 
 	r.Section("Broker deployment (" + string(m.P) + ")")
@@ -273,27 +273,23 @@ func (m *Manager) CheckEnv() {
 	}
 	rows = append(rows,
 		output.KV{Key: "data dir", Value: cb.DataDir},
-		output.KV{Key: "run user", Value: cb.RunUser},
+		output.KV{Key: "run user", Value: cb.RunAs},
 		output.KV{Key: "network", Value: network},
 		output.KV{Key: "admin", Value: fmt.Sprintf("user=%s password=%s", config.AdminUser, setOrMissing(cfg.SEMP.AdminPass))},
 		output.KV{Key: "tls", Value: tls},
 	)
 	if m.P == config.Podman {
-		// baseDir is reported only when set, and labelled for what it still does: the
-		// server certificate now rides podman's secret store, and the directory is
-		// consulted only to delete the bundle file an earlier build wrote there
-		// (removeLegacyCertBundle).
-		podmanRow := fmt.Sprintf("rootful=%t quadletDir=%s", cfg.Podman.Rootful, cfg.Podman.QuadletDir)
-		if cfg.Podman.BaseDir != "" {
-			podmanRow += fmt.Sprintf(" baseDir=%s (legacy bundle clean-up only)", cfg.Podman.BaseDir)
-		}
-		rows = append(rows, output.KV{Key: "podman", Value: podmanRow})
+		rows = append(rows, output.KV{Key: "podman", Value: fmt.Sprintf("rootful=%t quadletDir=%s",
+			cfg.Podman.Rootful, cfg.Podman.QuadletDir)})
 	} else {
-		// The configured value, like the runtime line above -- CheckEnv reports what
-		// the env file says, and Reachable (next in Check) is what fails loud if the
-		// execution guard rejects it.
-		rows = append(rows, output.KV{Key: "docker", Value: fmt.Sprintf(
-			"compose=%s", cfg.Docker.Compose)})
+		// The command line docker.cli, docker.compose and docker.context make, like the
+		// runtime line above. config.Load has run the execution guard over it already;
+		// Reachable (next in Check) is what fails loud if the engine refuses it.
+		compose := "(refused)"
+		if cmd, err := cfg.ComposeCommand(); err == nil {
+			compose = cmd.String()
+		}
+		rows = append(rows, output.KV{Key: "docker", Value: "compose=" + compose})
 	}
 	rows = append(rows, output.KV{Key: "secrets", Value: secretSummary(m.P, render.ContainerSecrets(cfg, m.P))})
 	if cfg.RedundancyEnabled() {
@@ -435,11 +431,11 @@ func (m *Manager) PrepHost(ctx context.Context) error {
 		}
 		// Rootless podman: the container's uid:gid maps through subuid/subgid, so
 		// enter the user namespace to apply the ownership the container will see.
-		if err := m.run(ctx, "unshare", "chown", cb.RunUser, cb.DataDir); err != nil {
+		if err := m.run(ctx, "unshare", "chown", cb.RunAs, cb.DataDir); err != nil {
 			return fmt.Errorf("chown data dir %q (rootless): %w%s", cb.DataDir, err, m.dataDirHint(cb.DataDir))
 		}
-	} else if err := engine.Run(ctx, m.R, runner.Cmd{Argv: []string{"chown", cb.RunUser, cb.DataDir}}); err != nil {
-		return fmt.Errorf("chown data dir %q to %q: %w", cb.DataDir, cb.RunUser, err)
+	} else if err := engine.Run(ctx, m.R, runner.Cmd{Argv: []string{"chown", cb.RunAs, cb.DataDir}}); err != nil {
+		return fmt.Errorf("chown data dir %q to %q: %w", cb.DataDir, cb.RunAs, err)
 	}
 
 	if err := m.checkDNS(ctx); err != nil {
@@ -671,40 +667,6 @@ func (m *Manager) UpdateServerCertSecret(ctx context.Context) error {
 	return m.writePodmanSecrets(ctx, base, m.changedSecrets(ctx, base, cert, replace), replace)
 }
 
-// removeLegacyCertBundle deletes the server-certificate bundle an earlier build wrote
-// to <podman.baseDir>/<name>-tls-servercertificate.pem (render.ServerCertBundlePath),
-// so upgrading does not leave a private key on the host. It runs on every podman
-// deploy, after the new unit is written (so nothing references the file any more),
-// and on every podman remove. The path does not depend on TLS being configured: a
-// host may have dropped tls.cert since the file was written.
-//
-// A missing file, or an unset baseDir, is the normal case and says nothing. A failure
-// to remove an existing one is FATAL, for the same reason a leftover certificate
-// secret is: it holds the broker's private key. Only the FILE goes; the directory may
-// hold other brokers' files.
-func (m *Manager) removeLegacyCertBundle() error {
-	if m.P != config.Podman || m.Cfg.Podman.BaseDir == "" {
-		return nil
-	}
-	path := filepath.FromSlash(render.ServerCertBundlePath(m.Cfg))
-	if m.isEcho() {
-		if fileExists(path) {
-			m.progress().Info("would remove legacy server certificate bundle %s (skipped in preview).", path)
-		}
-		return nil
-	}
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("remove the legacy server certificate bundle %q: an earlier build wrote the broker's "+
-			"PRIVATE KEY there, and the certificate now rides podman's secret store, so the file must not be "+
-			"left on this host -- remove it by hand and re-run: %w", path, err)
-	}
-	m.progress().OK("removed legacy server certificate bundle %s (the certificate now rides podman's secret store)", path)
-	return nil
-}
-
 // unitChanged reports whether the quadlet unit at path is missing or differs from body,
 // without writing anything: the deploy compares first so it can ask before it writes.
 // Under the Echo runner nothing is read and the unit counts as changed, so the preview
@@ -828,11 +790,6 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 		if _, err := m.writeArtifact(unit, body, "quadlet unit", 0o755); err != nil {
 			return err
 		}
-	}
-	// Now that no unit on disk bind-mounts it. A running container started from the
-	// old unit keeps its own mount of the file until it is restarted.
-	if err := m.removeLegacyCertBundle(); err != nil {
-		return err
 	}
 	user := m.systemctlUser()
 	if changed {
@@ -1061,9 +1018,8 @@ func (m *Manager) deletePodman(ctx context.Context) error {
 	if err := m.systemctl(ctx, systemd.DaemonReload(user)); err != nil {
 		return err
 	}
-	// With the other things the container consumed, now that the unit is gone. Both
-	// run even when one fails, and both failures are reported.
-	return errors.Join(m.removeLegacyCertBundle(), m.removePodmanSecrets(ctx))
+	// With the other things the container consumed, now that the unit is gone.
+	return m.removePodmanSecrets(ctx)
 }
 
 // removePodmanSecrets removes every secret this deployment loaded into podman's
@@ -1135,7 +1091,7 @@ func (m *Manager) deleteDocker(ctx context.Context) error {
 	return engine.Run(ctx, m.R, containercli.ComposeDown(c.Argv(), file, m.projectDir(), env))
 }
 
-// purgeData empties container.dataDir and LEAVES THE DIRECTORY. Removing it would
+// purgeData empties <platform>.dataDir and LEAVES THE DIRECTORY. Removing it would
 // throw away the ownership and mode prep established -- on a rootless host that is
 // a subuid mapping only `podman unshare` can restore -- so the next deploy would
 // have to re-create it, and could not where the parent is not writable by this
@@ -1147,7 +1103,19 @@ func (m *Manager) deleteDocker(ctx context.Context) error {
 // -depth, so a non-empty subdirectory goes with its contents.
 func (m *Manager) purgeData(ctx context.Context) error {
 	dir := m.Cfg.ContainerBlock(m.P).DataDir
+	// Checked again here, not trusted from config load: a value of `-delete` would be
+	// read by find as an expression and empty the current directory, a relative one
+	// points somewhere the operator did not mean, and `/` would empty the whole file
+	// system. Nothing has run yet.
+	if !config.SafeDataDir(dir) {
+		return fmt.Errorf("%s.dataDir %q cannot be cleared: it must be an absolute path below the file system root "+
+			"that does not start with '-' (a drive letter only on Windows).\n"+
+			"  Set %s.dataDir to the full path of the data directory, e.g. /opt/solace/data",
+			m.P, dir, m.P)
+	}
 	m.logf("clearing data directory %s", dir)
+	// dir is absolute and not '-'-led, so it starts with a separator or a drive
+	// letter and find reads it as the start path, never as an option or expression.
 	args := []string{dir, "-mindepth", "1", "-delete"}
 	if m.rootlessPodman() {
 		return m.run(ctx, append([]string{"unshare", "find"}, args...)...)
@@ -1518,7 +1486,7 @@ func (m *Manager) checkPodmanEUID() error {
 	return GuardPodmanEUID(m.Cfg, m.P, m.R, m.Geteuid())
 }
 
-// fileExists reports whether p exists (used to name a legacy bundle in a preview).
+// fileExists reports whether p exists.
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil

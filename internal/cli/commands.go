@@ -111,8 +111,8 @@ const brokerValidateLong = "Read-only, and safe to run against a system you don'
 	"first."
 
 func newBrokerValidateCmd(app *App) *cobra.Command {
-	return withLong(dispatchLeaf(app, "validate", "Check the env file and what this broker needs",
-		platformOps(opK8sValidateBroker, opCtrCheck)), brokerValidateLong)
+	return fullEnv(withLong(dispatchLeaf(app, "validate", "Check the env file and what this broker needs",
+		platformOps(opK8sValidateBroker, opCtrCheck)), brokerValidateLong))
 }
 
 const brokerDeployLong = "Applies every prerequisite -- namespace, secrets, TLS -- then the broker, and is\n" +
@@ -122,7 +122,7 @@ const brokerDeployLong = "Applies every prerequisite -- namespace, secrets, TLS 
 	"Kubernetes readiness is not waited on; `broker status` watches it."
 
 func newBrokerDeployCmd(app *App) *cobra.Command {
-	c := wireExec(app, &cobra.Command{
+	c := wireExec(app, fullEnv(&cobra.Command{
 		Use:               "deploy",
 		Short:             "Deploy the broker and its prerequisites",
 		Long:              brokerDeployLong,
@@ -131,7 +131,7 @@ func newBrokerDeployCmd(app *App) *cobra.Command {
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return dispatch(platformOps(opK8sDeploy, opCtrDeployHost), app)
 		},
-	})
+	}))
 	// --pod here carries the CONTAINER meaning: which node this host is. On kubernetes a
 	// deploy applies one CR covering every role, so a single pod is not something it
 	// could act on -- hence docker/podman only, refused by name elsewhere.
@@ -163,7 +163,7 @@ const brokerGenerateLong = "Renders exactly what `broker deploy` would apply, wi
 	"-o/--out to `>` redirection, which PowerShell corrupts."
 
 func newBrokerGenerateCmd(app *App) *cobra.Command {
-	c := wireExec(app, renderOnly(&cobra.Command{
+	c := wireExec(app, fullEnv(renderOnly(&cobra.Command{
 		Use:               "generate",
 		Short:             "Render what deploy would apply, without applying it",
 		Long:              brokerGenerateLong,
@@ -172,7 +172,7 @@ func newBrokerGenerateCmd(app *App) *cobra.Command {
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return dispatch(platformOps(opK8sGenBroker, opCtrGenArtifact), app)
 		},
-	}))
+	})))
 	addPodFlag(c, app, config.Docker, config.Podman)
 	addOutFlags(c, app)
 	return c
@@ -698,8 +698,8 @@ const operatorValidateLong = "Says whether an operator install is required for t
 	"and may already watch namespaces this env file never named."
 
 func newOperatorValidateCmd(app *App) *cobra.Command {
-	return onlyOn(withLong(leaf(app, "validate", "Check the operator's install state and watch scope",
-		opK8sValidateOperator), operatorValidateLong), config.K8s)
+	return onlyOn(fullEnv(withLong(leaf(app, "validate", "Check the operator's install state and watch scope",
+		opK8sValidateOperator), operatorValidateLong)), config.K8s)
 }
 
 const operatorDeployLong = "Installs the operator, or unions this env file's namespaces into an\n" +
@@ -710,8 +710,8 @@ const operatorDeployLong = "Installs the operator, or unions this env file's nam
 	"instead."
 
 func newOperatorDeployCmd(app *App) *cobra.Command {
-	c := onlyOn(withLong(leaf(app, "deploy", "Install the operator, or add this env file's namespaces to it",
-		opK8sOperatorDeploy), operatorDeployLong), config.K8s)
+	c := onlyOn(fullEnv(withLong(leaf(app, "deploy", "Install the operator, or add this env file's namespaces to it",
+		opK8sOperatorDeploy), operatorDeployLong)), config.K8s)
 	// Not addRemoveFlags: that flag answers yes to every question, and this command has
 	// one question it must never answer.
 	c.Flags().BoolVar(&app.noPrompt, "no-prompt", false,
@@ -737,8 +737,8 @@ const operatorGenerateLong = "Renders everything `operator deploy` would apply, 
 	"with whatever the running operator already watches."
 
 func newOperatorGenerateCmd(app *App) *cobra.Command {
-	c := onlyOn(renderOnly(withLong(leaf(app, "generate", "Render the operator install bundle",
-		opK8sGenOperator), operatorGenerateLong)), config.K8s)
+	c := onlyOn(fullEnv(renderOnly(withLong(leaf(app, "generate", "Render the operator install bundle",
+		opK8sGenOperator), operatorGenerateLong))), config.K8s)
 	addOutFlags(c, app)
 	return c
 }
@@ -806,8 +806,8 @@ const validateLong = "Reports both the broker and operator halves of the env fil
 	"fail it, only a [FAIL] does."
 
 func newValidateCmd(app *App) *cobra.Command {
-	return withLong(dispatchLeaf(app, "validate", "Check the whole env file and what it needs",
-		platformOps(opK8sValidate, opCtrCheck)), validateLong)
+	return fullEnv(withLong(dispatchLeaf(app, "validate", "Check the whole env file and what it needs",
+		platformOps(opK8sValidate, opCtrCheck)), validateLong))
 }
 
 // --- shared flag wiring -----------------------------------------------------

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
@@ -20,6 +22,12 @@ import (
 )
 
 func boolPtr(b bool) *bool { return &b }
+
+// operatorImageRef is kubernetes.operator.image for the bundled operator at a given tag,
+// with no registry of its own: the form the reference-building tests start from.
+func operatorImageRef(tag string) envblock.ImageRef {
+	return envblock.ImageRef{Name: "solace/pubsubplus-eventbroker-operator", Tag: tag}
+}
 
 // TestWatchNamespace pins the WATCH_NAMESPACE join logic (000-env.sh:85-89): the
 // broker namespace is appended by default, comma-joined onto any configured list, and
@@ -58,13 +66,14 @@ func TestWatchNamespace(t *testing.T) {
 	}
 }
 
-// TestOperatorImage pins the registry-prefix rule now that RenderOperator and CheckEnv
-// share it: the report drifted from the apply for exactly as long as each had its own
-// idea of the reference, so the helper's two branches are worth their own test rather
-// than only being reached through the 119 KB bundle render.
+// TestOperatorImage pins the reference rule now that RenderOperator and CheckEnv share
+// it (operatorImage is config.Config.OperatorImage): the report drifted from the apply
+// for exactly as long as each had its own idea of the reference, so the branches are
+// worth their own test rather than only being reached through the 119 KB bundle render.
+// The operator's own registry wins over image.registry, and a sha256: tag is a digest.
 func TestOperatorImage(t *testing.T) {
 	cfg := haCfg()
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	cfg.Image.Registry = "registry.example.com"
 	if got, want := operatorImage(cfg), "registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.0"; got != want {
 		t.Errorf("operatorImage with a registry = %q, want %q", got, want)
@@ -72,6 +81,20 @@ func TestOperatorImage(t *testing.T) {
 	cfg.Image.Registry = ""
 	if got, want := operatorImage(cfg), "solace/pubsubplus-eventbroker-operator:1.4.0"; got != want {
 		t.Errorf("operatorImage without a registry = %q, want %q", got, want)
+	}
+	if got, want := operatorImage(cfg), cfg.OperatorImage(); got != want {
+		t.Errorf("operatorImage = %q, want config.OperatorImage() = %q", got, want)
+	}
+
+	cfg.Image.Registry = "registry.example.com"
+	cfg.K8s.Operator.Image.Registry = "ops.example.com:5000"
+	if got, want := operatorImage(cfg), "ops.example.com:5000/solace/pubsubplus-eventbroker-operator:1.4.0"; got != want {
+		t.Errorf("operatorImage with the operator's own registry = %q, want %q", got, want)
+	}
+
+	cfg.K8s.Operator.Image.Tag = "sha256:0123abcd"
+	if got, want := operatorImage(cfg), "ops.example.com:5000/solace/pubsubplus-eventbroker-operator@sha256:0123abcd"; got != want {
+		t.Errorf("operatorImage with a digest = %q, want %q", got, want)
 	}
 }
 
@@ -108,13 +131,11 @@ func TestRenderOperatorSubstitutions(t *testing.T) {
 	t.Run("no registry, no pull secret, watch list without broker ns", func(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.Image.Registry = ""
-		// The gate moved to the CREDENTIALS (config.Config.ManagesImagePullSecret):
-		// clearing the name alone no longer suppresses the block, since the sample
-		// fixture also supplies image.user/image.pass. Both are cleared here so this
-		// subtest still exercises the "nothing configured at all" case its name
-		// promises; TestRenderOperatorPullSecretGatesOnCredentials covers the state
-		// this used to test by itself -- a name with no credentials behind it.
-		cfg.K8s.ImagePullSecret = ""
+		// The gate is the CREDENTIALS (config.Config.ManagesImagePullSecret): the sample
+		// fixture supplies image.user/image.pass, so they are cleared here for this
+		// subtest to exercise the "nothing configured at all" case its name promises;
+		// TestRenderOperatorPullSecretGatesOnCredentials covers a name with no
+		// credentials behind it.
 		cfg.Image.User, cfg.Image.Pass = "", ""
 		cfg.K8s.Operator.WatchNamespaces = "team-a"
 		cfg.K8s.Operator.WatchBrokerNS = boolPtr(false)
@@ -135,14 +156,15 @@ func TestRenderOperatorSubstitutions(t *testing.T) {
 }
 
 // TestRenderOperatorPullSecretGatesOnCredentials pins the state that had no coverage
-// before ManagesImagePullSecret existed: kubernetes.imagePullSecret NAMES a Secret, but
-// with no image.user/image.pass behind it that is the operator's bring-your-own case
+// before ManagesImagePullSecret existed: kubernetes.secrets.imagePull.existing NAMES a
+// Secret, but with no image.user/image.pass behind it that is the operator's bring-your-own case
 // (config.Config.ManagesImagePullSecret's own doc comment) -- the broker CR can still
 // reference such a Secret (render.BrokerCR), but the operator bundle can only ever
 // reference its OWN fixed-name regcred, which there are no credentials here to build, so
 // the block must stay omitted exactly as if no name had been configured at all.
 func TestRenderOperatorPullSecretGatesOnCredentials(t *testing.T) {
-	cfg := loadK8s(t) // sample: kubernetes.imagePullSecret AND image.user/image.pass set
+	cfg := loadK8s(t) // sample: image.user/image.pass set
+	cfg.K8s.Secrets.ImagePull.Existing = "solace-image-pull"
 	cfg.Image.User, cfg.Image.Pass = "", ""
 	out, err := RenderOperator(cfg, "op-ns", watchNamespace(cfg))
 	if err != nil {
@@ -150,7 +172,7 @@ func TestRenderOperatorPullSecretGatesOnCredentials(t *testing.T) {
 	}
 	s := string(out)
 	if strings.Contains(s, "imagePullSecrets:") || strings.Contains(s, "- name: regcred") {
-		t.Errorf("kubernetes.imagePullSecret is set but no credentials are configured, so the operator "+
+		t.Errorf("kubernetes.secrets.imagePull.existing is set but no credentials are configured, so the operator "+
 			"bundle must carry no pull-secret reference:\n%s", s)
 	}
 }
@@ -211,13 +233,12 @@ func TestGenOperator(t *testing.T) {
 // TestGenOperatorSplicesRegcredOnCredentialsNotOnName pins the gate GenOperator shares
 // with RenderOperator and OperatorApply: whether the operator's own regcred Secret is
 // spliced into the stream depends on image.user/image.pass, never on whether
-// kubernetes.imagePullSecret happens to be set -- that name belongs to the BROKER's own
+// kubernetes.secrets.imagePull.existing happens to be set -- that name belongs to the BROKER's own
 // pull secret (DockerRegistrySecret) and has no bearing on the operator's fixed-name
 // "regcred" artifact.
 func TestGenOperatorSplicesRegcredOnCredentialsNotOnName(t *testing.T) {
 	t.Run("credentials present, no broker pull-secret name configured", func(t *testing.T) {
 		cfg := loadK8s(t)
-		cfg.K8s.ImagePullSecret = ""
 		out, err := GenOperator(cfg)
 		if err != nil {
 			t.Fatalf("GenOperator: %v", err)
@@ -231,7 +252,8 @@ func TestGenOperatorSplicesRegcredOnCredentialsNotOnName(t *testing.T) {
 		}
 	})
 	t.Run("named broker pull secret, no credentials", func(t *testing.T) {
-		cfg := loadK8s(t) // sample: kubernetes.imagePullSecret = solace-image-pull
+		cfg := loadK8s(t) // sample: image.user/image.pass set
+		cfg.K8s.Secrets.ImagePull.Existing = "solace-image-pull"
 		cfg.Image.User, cfg.Image.Pass = "", ""
 		out, err := GenOperator(cfg)
 		if err != nil {
@@ -239,7 +261,7 @@ func TestGenOperatorSplicesRegcredOnCredentialsNotOnName(t *testing.T) {
 		}
 		s := string(out)
 		if strings.Contains(s, "regcred") || strings.Contains(s, ".dockerconfigjson") {
-			t.Errorf("kubernetes.imagePullSecret names a Secret the operator did not build, so GenOperator "+
+			t.Errorf("kubernetes.secrets.imagePull.existing names a Secret the operator did not build, so GenOperator "+
 				"has no credentials to build ITS OWN regcred from:\n%s", s)
 		}
 	})
@@ -309,10 +331,8 @@ func TestOperatorApply(t *testing.T) {
 
 // TestOperatorApplyNoCredentialsSkipsRegcred covers the branch where no registry
 // credentials are configured: the regcred apply is skipped entirely, leaving namespace +
-// bundle. This used to clear kubernetes.imagePullSecret (the name) to reach that branch;
-// the gate moved to the CREDENTIALS (config.Config.ManagesImagePullSecret), so clearing
-// the name alone no longer suppresses anything -- see
-// TestOperatorApplyNamedPullSecretWithoutCredentials for the state that replaces it.
+// bundle. The gate is the CREDENTIALS (config.Config.ManagesImagePullSecret), never an
+// existing name -- see TestOperatorApplyNamedPullSecretWithoutCredentials for that state.
 func TestOperatorApplyNoCredentialsSkipsRegcred(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
@@ -351,14 +371,15 @@ func TestOperatorApplyNoCredentialsSkipsRegcred(t *testing.T) {
 }
 
 // TestOperatorApplyNamedPullSecretWithoutCredentials is the state that had no coverage
-// before the credentials gate existed: kubernetes.imagePullSecret names a Secret this env
-// file supplies no image.user/image.pass for. render.BrokerCR still references it by name
+// before the credentials gate existed: kubernetes.secrets.imagePull.existing names a Secret
+// this env file supplies no image.user/image.pass for. render.BrokerCR still references it by name
 // (the broker CR side of the bring-your-own case), but the operator bundle can only ever
 // reference its OWN fixed-name regcred -- and there are no credentials here to build one
 // from, so OperatorApply must build, probe for and apply nothing extra, identical to no
 // name being configured at all.
 func TestOperatorApplyNamedPullSecretWithoutCredentials(t *testing.T) {
-	cfg := loadK8s(t) // sample: kubernetes.imagePullSecret = solace-image-pull
+	cfg := loadK8s(t) // sample: image.user/image.pass set
+	cfg.K8s.Secrets.ImagePull.Existing = "solace-image-pull"
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.Image.User, cfg.Image.Pass = "", ""
 	rr := &recRunner{}
@@ -541,10 +562,10 @@ func TestOperatorDeleteOmitsRegcredWithoutCredentials(t *testing.T) {
 		mutate func(*config.Config)
 	}{
 		{"no name, no credentials", func(c *config.Config) {
-			c.K8s.ImagePullSecret = ""
 			c.Image.User, c.Image.Pass = "", ""
 		}},
 		{"name set, no credentials (bring-your-own)", func(c *config.Config) {
+			c.K8s.Secrets.ImagePull.Existing = "solace-image-pull"
 			c.Image.User, c.Image.Pass = "", ""
 		}},
 	} {
@@ -1192,11 +1213,12 @@ func TestOperatorRestartProbesTheOperatorNamespace(t *testing.T) {
 // is the part that is easy to get wrong: the Secret is namespaced and its namespace
 // only exists inside the bundle.
 
-// TestFullExampleListsTheOperatorsDefaultPorts keeps the commented kubernetes.ports list
-// in the annotated example equal to the bundled operator's own default. The CLI carries
-// no copy of that list any more -- an unset kubernetes.ports leaves spec.service.ports to
-// the CRD -- so the example is where an operator reads which ports the default exposes,
-// and a bundle bump must not leave it describing the previous operator's list.
+// TestFullExampleListsTheOperatorsDefaultPorts keeps the commented kubernetes.service.ports
+// list in the annotated example equal to the bundled operator's own default. The CLI
+// carries no copy of that list any more -- an unset kubernetes.service.ports leaves
+// spec.service.ports to the CRD -- so the example is where an operator reads which ports
+// the default exposes, and a bundle bump must not leave it describing the previous
+// operator's list.
 func TestFullExampleListsTheOperatorsDefaultPorts(t *testing.T) {
 	want := bundledDefaultPorts(t)
 	if len(want) == 0 {
@@ -1205,15 +1227,16 @@ func TestFullExampleListsTheOperatorsDefaultPorts(t *testing.T) {
 	}
 	got := commentedExamplePorts(t)
 	if !slices.Equal(got, want) {
-		t.Errorf("full.yaml's commented kubernetes.ports does not match the bundled operator's default\n"+
+		t.Errorf("full.yaml's commented kubernetes.service.ports does not match the bundled operator's default\n"+
 			" example: %v\n     CRD: %v", got, want)
 	}
 }
 
 // bundledDefaultPorts reads spec.service.ports' default out of the CRD document in
-// operatorBundle, rendered as kubernetes.ports entries. The CRD carries no template
-// action, so its document is parsed as written.
-func bundledDefaultPorts(t *testing.T) []string {
+// operatorBundle, rendered as kubernetes.service.ports entries: port is the Service's,
+// targetPort the container's and left 0 when they are the same, protocol left empty for
+// TCP. The CRD carries no template action, so its document is parsed as written.
+func bundledDefaultPorts(t *testing.T) []envblock.ServicePort {
 	t.Helper()
 	for _, doc := range strings.Split(operatorBundle, "\n---\n") {
 		if !strings.Contains(doc, "kind: CustomResourceDefinition") ||
@@ -1256,16 +1279,16 @@ func bundledDefaultPorts(t *testing.T) []string {
 			if !v.Storage {
 				continue
 			}
-			var out []string
+			var out []envblock.ServicePort
 			for _, p := range v.Schema.OpenAPIV3Schema.Properties.Spec.Properties.Service.Properties.Ports.Default {
-				e := fmt.Sprintf("%s=%d", p.Name, p.ContainerPort)
-				if p.ServicePort != p.ContainerPort {
-					e += fmt.Sprintf(":%d", p.ServicePort)
+				sp := envblock.ServicePort{Name: p.Name, Port: p.ServicePort}
+				if p.ContainerPort != p.ServicePort {
+					sp.TargetPort = p.ContainerPort
 				}
 				if p.Protocol != "" && p.Protocol != "TCP" {
-					e += "/" + p.Protocol
+					sp.Protocol = p.Protocol
 				}
-				out = append(out, e)
+				out = append(out, sp)
 			}
 			return out
 		}
@@ -1275,10 +1298,10 @@ func bundledDefaultPorts(t *testing.T) []string {
 	return nil
 }
 
-// commentedExamplePorts reads the `  #  - name=port` lines under the commented
-// kubernetes.ports key of the annotated example, skipping the key's own wrapped
-// comment lines.
-func commentedExamplePorts(t *testing.T) []string {
+// commentedExamplePorts reads the commented `- name:` entries (with their port, targetPort
+// and protocol keys) under the commented kubernetes.service.ports key of the annotated
+// example, skipping the key's own wrapped comment lines.
+func commentedExamplePorts(t *testing.T) []envblock.ServicePort {
 	t.Helper()
 	full, err := examples.Get(examples.FullName)
 	if err != nil {
@@ -1287,19 +1310,41 @@ func commentedExamplePorts(t *testing.T) []string {
 	lines := strings.Split(string(full.Body), "\n")
 	start := -1
 	for i, l := range lines {
-		if strings.HasPrefix(l, "  # ports:") {
+		if strings.HasPrefix(l, "    # ports:") {
 			start = i
 			break
 		}
 	}
 	if start < 0 {
-		t.Fatal("the annotated example has no commented kubernetes.ports key")
+		t.Fatal("the annotated example has no commented kubernetes.service.ports key")
 	}
-	var out []string
+	atoi := func(v string) int {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			t.Fatalf("the annotated example's port entry has a non-numeric value %q", v)
+		}
+		return n
+	}
+	var out []envblock.ServicePort
 	for _, l := range lines[start+1:] {
-		if item, ok := strings.CutPrefix(l, "  #  - "); ok {
-			out = append(out, item)
+		if name, ok := strings.CutPrefix(l, "    # - name: "); ok {
+			out = append(out, envblock.ServicePort{Name: strings.TrimSpace(name)})
 			continue
+		}
+		if len(out) > 0 {
+			last := &out[len(out)-1]
+			if v, ok := strings.CutPrefix(l, "    #   port: "); ok {
+				last.Port = atoi(v)
+				continue
+			}
+			if v, ok := strings.CutPrefix(l, "    #   targetPort: "); ok {
+				last.TargetPort = atoi(v)
+				continue
+			}
+			if v, ok := strings.CutPrefix(l, "    #   protocol: "); ok {
+				last.Protocol = strings.TrimSpace(v)
+				continue
+			}
 		}
 		if len(out) == 0 && strings.HasPrefix(strings.TrimSpace(l), "#") && strings.HasPrefix(l, "        ") {
 			continue // the key's own comment, wrapped onto the comment column
@@ -1490,7 +1535,10 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 			rr := &recRunner{out: []byte(`{"items":[` + installed + `]}`)}
 			c := NewCluster(rr, cfg, nil, nil)
 			c.ConfirmScope = tc.confirm
-			c.Confirm = func(string) (bool, error) { t.Error("the downgrade question was asked, but nothing here downgrades"); return true, nil }
+			c.Confirm = func(string) (bool, error) {
+				t.Error("the downgrade question was asked, but nothing here downgrades")
+				return true, nil
+			}
 			err := c.OperatorApply(context.Background())
 
 			var applied []rrCall

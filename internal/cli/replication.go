@@ -300,7 +300,8 @@ func mateChannel(a *App, o *broker.Ops, site config.ReplSite) (broker.MateChanne
 // mateSEMPPassword resolves the mate's own admin password.
 //
 // `pass` and `passEnv` are already resolved by the time a Config is loaded --
-// secretref.go's one list covers them, which is why passEnv is not read here. Only
+// secretref.go's one list covers them, which is why passEnv is not read here; a light
+// load leaves an unset variable unresolved, and that is refused here naming passEnv. Only
 // passSecret needs work, and it is read with the site's OWN cluster CLI when it has one
 // so a site reached over SEMP can still keep its password in a cluster this machine can
 // see.
@@ -312,6 +313,10 @@ func mateSEMPPassword(a *App, site config.ReplSite) (string, error) {
 	s := site.Via.SEMP
 	if s.Pass != "" {
 		return s.Pass, nil
+	}
+	// passEnv names a variable this shell has not set (a light load leaves it empty).
+	if err := a.Cfg.UnsetSecret(&s.Pass); err != nil {
+		return "", err
 	}
 	if s.PassSecret == nil {
 		return "", exitcode.Usagef("replication site %q declares via.semp but no password: set pass, point "+

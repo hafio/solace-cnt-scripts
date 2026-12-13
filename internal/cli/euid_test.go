@@ -31,7 +31,7 @@ func writeRootlessPodmanEnv(t *testing.T) string {
 		"  primary:\n" +
 		"    name: pri-host\n" +
 		"image:\n" +
-		"  repo: solace-pubsub-standard\n" +
+		"  name: solace-pubsub-standard\n" +
 		"  tag: \"10.10.1.128\"\n" +
 		"semp:\n" +
 		"  adminPass: " + smokeAdminPass + "\n" +

@@ -28,7 +28,7 @@ env-file reference, [docs/operations.md](docs/operations.md) the day-2 lifecycle
 govulncheck's JSON through, so a fixable vulnerability fails the gate and one with no released
 fix warns.
 
-Shared code (`exitcode`, `notice`, `paritydoc`, `abbrev`, `execguard`, `envref`, `containerart`, `podman`, `systemd`, `rootless`, `containercli`, `inspect`) comes from `github.com/hafio/go-deploy-utility`.
+Shared code (`exitcode`, `notice`, `paritydoc`, `abbrev`, `execguard`, `envref`, `envblock`, `containerart` (with `compose`, `quadlet` and `workload`), `podman`, `systemd`, `rootless`, `containercli`, `inspect`, `kube` (with `nsgate` and `rbac`), `confirm`, `runner`, `tilde`, `watch`) comes from `github.com/hafio/go-deploy-utility`.
 Tools build against that module's checkout through an untracked `go.work` (see the module's
 docs/consuming.md) until a tag is pinned.
 
@@ -37,7 +37,7 @@ The layering is enforced by convention, not by a compiler, so it is stated here:
 - **`output` and `examples` import nothing but the stdlib.** That is what lets any
   package use them, and it is why `output` can define the `==> ` prefix once for both `engine`
   and `cli`.
-- **`config` imports only the shared module's `abbrev`, `execguard`, `envref` and `podman`.** It must never import `convert` (which is why
+- **`config` imports only the shared module's `abbrev`, `containerart/workload`, `envblock`, `envref`, `execguard`, `kube`, `podman` and `tilde`.** It must never import `convert` (which is why
   `config.Load`'s invalid-YAML hint carries its own bash-file sniff) and never `render` (which
   is why `validate.go` keeps a small copy of the environment-variable folding `render` owns).
 - **`k8s` and `container` import `broker`; the reverse would be a cycle.** `broker.CLIRunner`
@@ -119,9 +119,11 @@ notice it coming back -- every test would still pass, just slower.
 ## Security invariants
 
 **Config text must not be able to choose what executes.** The shared `execguard.Check` is the whole
-rule for `kubernetes.command`, `docker.command`, `podman.command`, `docker.compose` and each
-`replication.sites[].via.kubernetes.command`, and it is enforced **twice from that one
-definition**: in `Validate`, and again in every executor immediately before argv is built.
+rule for the command lines built from the client keys -- `kubernetes.cli`, `context` and
+`contextFile`; `docker.cli`, `compose` and `context`; and each
+`replication.sites[].via.kubernetes` `cli`, `context` and `contextFile` -- and it is enforced
+**twice from that one definition**: in `Validate`, and again in every executor immediately
+before argv is built.
 Executors are handed a `*config.Config` directly and **must not assume `config.Load` ran** --
 if you add one, re-run the check there too.
 
@@ -129,7 +131,11 @@ if you add one, re-run the check there too.
 shared `execguard` package's escalator list (sudo, doas, pkexec, run0, nsenter, runuser, chroot and
 the rest) can be approved by nobody. `config.AllowCommands` only wraps `execguard.Approve`.
 There is deliberately no schema key, no env var and no binding layer: an env file that could
-approve its own binary would make the allowlist decorative.
+approve its own binary would make the allowlist decorative. Today the module's client checks,
+which both the full and the light check run before the guard, already hold `kubernetes.cli`
+and each site's `via.kubernetes.cli` to kubectl or oc, `docker.cli` to docker and
+`docker.compose` to `plugin` or `standalone`, so for a file that went through `Load` an
+approval widens nothing.
 
 **A value written into an artifact as-is is held to its sink's grammar at load.** A quadlet
 unit and every YAML sink (compose, the CR, the operator bundle) are line-structured, so an
@@ -138,14 +144,17 @@ unchecked value carrying a newline adds keys of its own -- a `[Service]` `ExecSt
 `internal/config/artifactvalues.go` (or beside the field's other rules), with the injection
 cases in the test. A new schema field that reaches an artifact does neither by default.
 
-**A retired key is retained and refused by name.** `.runtime` became `.command`; the old field
-still parses so a file carrying it fails loud naming its replacement instead of hitting a bare
-unknown-key error. Do the same for any future rename.
+**An old key is a plain unknown key.** No key is kept in the schema only to refuse it by
+name: a file carrying one fails strict decoding like any typo, and the decoder's hint for an
+unknown key names docs/migration.md, which lists the keys that went. Do the same for any
+future rename.
 
 **Home expansion is one rule: a LEADING `~` resolves everywhere, an EMBEDDED one is an ordinary
-character everywhere.** Both passes run inside `Load`, after `ApplyDefaults` and **before**
-`Validate`, because a guard polices the value that will actually be used. A surviving leading
-`~` reaching either guard means a field is missing from a pass' list.
+character everywhere.** It is one pass, `expandHomePaths`, which runs the shared
+`tilde.Expand` over every path key inside `Load`, after `ApplyDefaults` and **before** the
+check, because a guard polices the value that will actually be used. A `~user` form, and a
+home directory that cannot be resolved or holds whitespace, are refused. A surviving leading
+`~` reaching a guard means a field is missing from the pass' list.
 
 **A custom `UnmarshalYAML` takes over decoding for the whole struct it is declared on, and
 `dec.KnownFields(true)` never reaches inside it.** Any block that declares one must

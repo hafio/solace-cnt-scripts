@@ -153,7 +153,7 @@ func k8sRestartForCertificate(a *App, c *k8s.Cluster) error {
 // opK8sConfigServerCerts loads, updates or removes the TLS server certificate.
 //
 // Apply is a hot-swap in two halves, and never restarts a pod. With a TLS Secret (named
-// in kubernetes.tlsServerSecret, or derived from tls.cert/certKey --
+// in kubernetes.secrets.tls.existing, or built from tls.cert/certKey --
 // config.Config.TLSServerSecretName) the Secret is rewritten first: it is what a pod
 // mounts when it next starts, so a restart keeps the new certificate. Then the
 // certificate is loaded over the CLI into every node (--pod narrows), which is what the
@@ -184,7 +184,7 @@ func opK8sConfigServerCerts(a *App) error {
 			}
 			return fmt.Errorf("the TLS server certificate comes from the Secret %q, which the operator "+
 				"mounts -- removing it over the broker CLI would be undone at the next reconcile.\n"+
-				"  To stop presenting it, clear kubernetes.tlsServerSecret and tls.cert/tls.certKey (the CR's TLS "+
+				"  To stop presenting it, clear kubernetes.secrets.tls.existing and tls.cert/tls.certKey (the CR's TLS "+
 				"block goes with them) and redeploy; %s",
 				name, after)
 		}
@@ -443,10 +443,12 @@ func k8sLogin(a *App, o *broker.Ops, role config.Role) error {
 
 // k8sAdminPassword is the admin password a SEMP login sends: semp.adminPass when the env
 // file carries it, and otherwise the one in the Secret the broker actually uses -- the
-// referenced kubernetes.adminSecret, or the operator's generated Secret -- read back on
+// referenced kubernetes.secrets.credentials.existing, or the operator's generated Secret -- read back on
 // stdout, never argv. mateSEMPPassword (replication.go) is the same shape for a DR mate.
 // An empty password is never sent: a login that fails for a reason in the config reads
-// as a broker fault, and repeated failures count towards the broker's lockout.
+// as a broker fault, and repeated failures count towards the broker's lockout. A
+// semp.adminPassEnv whose variable this shell has not set (a light load leaves it empty)
+// is read back the same way: the Secret is the one deploy built from it.
 func k8sAdminPassword(a *App) (string, error) {
 	if a.Cfg.SEMP.AdminPass != "" {
 		return a.Cfg.SEMP.AdminPass, nil
@@ -744,7 +746,7 @@ func opK8sRemoveBroker(a *App) error {
 // Secret, which this removal leaves in place; otherwise the password is only in the
 // operator's generated Secret, which goes with the broker. A CR that cannot be read gets
 // the second, more cautious, warning. The command shown is this env file's own cluster CLI,
-// so a context or profile in kubernetes.command reaches the same cluster.
+// so the context or kubeconfig file of the kubernetes block reaches the same cluster.
 func warnWhereTheAdminPasswordIs(a *App) {
 	cli := "kubectl"
 	if cmd, err := a.Cfg.ClusterCommand(); err == nil {
@@ -754,7 +756,7 @@ func warnWhereTheAdminPasswordIs(a *App) {
 	if live, found, err := k8sCluster(a).LiveAdminSecret(bg()); err == nil && found && live != "" && live != gen {
 		warn("broker %s's CR keeps its admin password in the Secret %s, which this env file no longer names. "+
 			"broker remove leaves that Secret in place; to deploy onto the kept data later, set "+
-			"kubernetes.adminSecret: %s (or semp.adminPass to its password)", name, live, live)
+			"kubernetes.secrets.credentials.existing: %s (or semp.adminPass to its password)", name, live, live)
 		return
 	}
 	warn("broker %s's admin password is only in %s, which the Solace operator generated and deletes with the "+

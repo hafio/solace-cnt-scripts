@@ -1,65 +1,119 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
+	"github.com/hafio/go-deploy-utility/kube"
 )
 
-// Validate checks mandatory and enum fields for the given platform, mirroring
-// the mandatory-vars and enum checks in the two bash bootstraps. It fails loud
-// with an actionable message listing every offending field at once.
+// Validate is the full check, for the commands that need the whole env file: validate,
+// deploy and generate. A key that cannot be applied on p is refused first
+// (refuseUnappliable). Then the shared module checks the keys both tools share and every
+// problem it finds is returned at once, one per line (sharedProblems, problemsError);
+// only a file the module accepts reaches this tool's own rules (validateOwn), which stop
+// at the first problem.
 func (c *Config) Validate(p Platform) error {
-	// The section was renamed, so an env file carrying the old name gets told that rather
-	// than a bare "field admin not found in type config.Config". Two keys went with the
-	// rename and are named too, since a mechanical `admin:` -> `semp:` edit leaves them
-	// behind and the resulting error would otherwise be about the wrong thing.
-	if c.LegacyAdmin != nil {
-		return fmt.Errorf("the `admin:` section was renamed to `semp:` (it holds the broker's SEMP/CLI " +
-			"credentials). Rename it, and inside it: `pass:` -> `adminPass:`, `passEnv:` -> `adminPassEnv:`. " +
-			"`user:` was REMOVED -- the admin user is always 'admin' on every platform now, the way " +
-			"Kubernetes already required. monitorPass, monitorPassEnv and additionalUsers keep their names")
+	switch p {
+	case K8s, Docker, Podman:
+	default:
+		return fmt.Errorf("unknown platform %q", p)
 	}
-
-	// Six more renamed keys, checked the same way: each retained field
-	// (config.go) is never defaulted, so a non-empty value here means the
-	// operator's own file still uses the old spelling.
-	if err := c.validateRenamedKeys(); err != nil {
+	if err := c.refuseUnappliable(p); err != nil {
 		return err
 	}
+	if ps := c.sharedProblems(p); len(ps) > 0 {
+		return problemsError(ps)
+	}
+	return c.validateOwn(p)
+}
 
-	// Three more keys were REMOVED rather than renamed: their values are constants
-	// now. Checked on every platform, like the renames above, because a dead key is
-	// dead whichever section this run happens to read.
-	if err := c.validateRetiredContainerKeys(); err != nil {
+// ValidateLight is the check of every other command. A key the file leaves out is not a
+// problem here, but every value it holds is held to its grammar: a key that cannot be
+// applied on p (refuseUnappliable), the module's problems on the values present
+// (presentProblems), the execution guard over every command line, the characters of the
+// secrets that reach a curl config, the replication block when there is one, the host
+// paths and domain certificates the broker commands read, and this tool's own grammars
+// on the values present (validateLightValues, light.go). What it skips is "state it",
+// the rules across keys and this tool's product rules. A command that needs a key a file
+// may leave out says so itself (RequireBrokerTarget).
+func (c *Config) ValidateLight(p Platform) error {
+	switch p {
+	case K8s, Docker, Podman:
+	default:
+		return fmt.Errorf("unknown platform %q", p)
+	}
+	if err := c.refuseUnappliable(p); err != nil {
 		return err
 	}
-
-	// After the rename check, deliberately: a file still carrying the retired
-	// broker.domainCerts.folder must hear that its key was renamed AND reshaped,
-	// not a complaint about the new block it has not written yet.
+	if err := c.validateRedundancyEnabled(); err != nil {
+		return err
+	}
+	if ps := c.presentProblems(p); len(ps) > 0 {
+		return problemsError(ps)
+	}
+	if err := c.validateExecCommands(p); err != nil {
+		return err
+	}
+	if err := c.validateCredentialChars(); err != nil {
+		return err
+	}
+	if err := c.validateReplication(); err != nil {
+		return err
+	}
 	if err := c.validateDomainCerts(); err != nil {
 		return err
 	}
+	if err := c.validateHostPaths(p); err != nil {
+		return err
+	}
+	return c.validateLightValues(p)
+}
 
-	// redundancy.enabled is a shared enum on every platform.
-	switch c.Redundancy.Enabled {
-	case "true", "false":
-	default:
-		return fmt.Errorf("redundancy.enabled must be 'true' or 'false' (got: %q)", c.Redundancy.Enabled)
+// RequireBrokerTarget refuses, for a broker command other than validate, deploy and
+// generate, a Kubernetes env file that does not name the broker: kubernetes.name and
+// kubernetes.namespace, which every such command passes to the cluster CLI. The full
+// check requires them already; on docker and podman the container name is defaulted.
+func (c *Config) RequireBrokerTarget(p Platform) error {
+	if p != K8s {
+		return nil
+	}
+	var missing []string
+	if strings.TrimSpace(c.K8s.Name) == "" {
+		missing = append(missing, "kubernetes.name")
+	}
+	if strings.TrimSpace(c.K8s.Namespace) == "" {
+		missing = append(missing, "kubernetes.namespace")
+	}
+	if len(missing) > 0 {
+		return missingErr(missing)
+	}
+	return nil
+}
+
+// validateOwn is this tool's own rules, after the module's check: the keys only this
+// tool has, and the rules this tool keeps on a shared key beyond the module's. The first
+// problem fails.
+func (c *Config) validateOwn(p Platform) error {
+	if err := c.validateDomainCerts(); err != nil {
+		return err
+	}
+	if err := c.validateRedundancyEnabled(); err != nil {
+		return err
 	}
 
-	// The platform CLI is user-supplied and reaches os/exec, so it goes through the
-	// full execution guard (execguard.go) on every platform before anything can
-	// run. This is the first of the two enforcement points; every executor re-runs
-	// the same execguard.Check immediately before it builds argv, so a hostile env
-	// file is inert even on a path that never reached Validate.
+	// The command lines are user-supplied and reach os/exec, so they go through the
+	// full execution guard (execguard.go) on every platform before anything can run.
+	// This is the first of the two enforcement points; every executor re-runs the same
+	// check immediately before it builds argv, so a hostile env file is inert even on a
+	// path that never reached Validate.
 	if err := c.validateExecCommands(p); err != nil {
 		return err
 	}
@@ -69,60 +123,55 @@ func (c *Config) Validate(p Platform) error {
 	if err := c.validateScaling(); err != nil {
 		return err
 	}
+	// The tier's memory is the floor of a stated resources.memory on every platform.
+	if err := c.validateTierMemory(p); err != nil {
+		return err
+	}
 
 	// These secrets are shared top-level fields (not platform-scoped), and each
 	// reaches a consumer that cannot tolerate a control character in the value:
 	// semp.adminPass and semp.monitorPass reach broker.sempCurl's curl config on
 	// stdin, redundancy.psk and tls.certPassphrase travel the same way through the
-	// container config path. Checked once here rather than per platform, since
-	// the fields exist regardless of which platform ends up reading them.
+	// container config path.
 	if err := c.validateCredentialChars(); err != nil {
 		return err
 	}
 
 	// Replication is platform-neutral: the same DR pair is describable from a
-	// kubernetes, docker or podman env file, and which platform reads it changes
-	// nothing about whether the block is well formed. Checked once here, beside
-	// scaling, rather than inside each platform's validator.
+	// kubernetes, docker or podman env file.
 	if err := c.validateReplication(); err != nil {
 		return err
 	}
 
-	// Host paths are the OTHER charset (hostpath.go). A command token becomes argv;
-	// a host path becomes a value concatenated into a quadlet or compose line, so
-	// the two rules differ and the difference is derived rather than duplicated.
-	//
-	// This runs on the values AS WRITTEN. Load rebases relative paths onto the env
-	// file's directory only AFTER Validate returns, deliberately: the rule polices
-	// what the FILE says, which is the only thing this tool controls, and checking a
-	// rebased value would fail every load from a checkout whose own directory
-	// happens to contain a space.
+	// Host paths are the OTHER charset (hostpath.go), run on the values AS WRITTEN:
+	// Load rebases relative paths onto the env file's directory only after the checks.
 	if err := c.validateHostPaths(p); err != nil {
 		return err
 	}
 
-	// The image reference reaches every platform's artifact as-is -- the quadlet
-	// unit, the compose file and the broker CR -- so it is held to the reference
-	// grammar once here (artifactvalues.go).
-	if err := c.validateImage(); err != nil {
-		return err
+	// The module reads a tag that starts with sha256: as a digest. This tool keeps
+	// refusing one: the CR writes the repository and the tag apart, and the health-check
+	// gate reads the broker version from the tag.
+	if strings.HasPrefix(c.Image.Tag, "sha256:") {
+		return errors.New("image.tag holds a digest (the value is not shown): this tool writes the image " +
+			"repository and tag apart and reads the broker version from the tag, so write a release tag such " +
+			"as 10.26.0.8755")
 	}
 
-	// The timezone is the one free-text value every platform writes into its
-	// artifact (TZ in compose and quadlet, timezone in the CR), so it is held to an
-	// IANA-name charset here, before anything renders (artifactvalues.go).
-	if err := checkTimezone("timezone", c.Timezone); err != nil {
-		return err
-	}
-
-	switch p {
-	case K8s:
+	if p == K8s {
 		return c.validateK8s()
-	case Docker, Podman:
-		return c.validateContainer(p)
-	default:
-		return fmt.Errorf("unknown platform %q", p)
 	}
+	return c.validateContainer(p)
+}
+
+// validateRedundancyEnabled holds redundancy.enabled, a shared enum on every platform,
+// to its two words.
+func (c *Config) validateRedundancyEnabled() error {
+	switch c.Redundancy.Enabled {
+	case "true", "false":
+		return nil
+	}
+	return errors.New("redundancy.enabled must be true or false (the value is not shown)")
 }
 
 // validateDomainCerts checks the two things about broker.domainCerts that need no
@@ -171,104 +220,6 @@ func (c *Config) validateDomainCerts() error {
 	return nil
 }
 
-// validateRenamedKeys refuses the keys renamed away from this schema
-// (podman.rootless among them, whose meaning also flipped), naming the
-// replacement -- the same pattern scaling.go's retired maxPool uses, rather than
-// a silent alias: an env file setting both the old and the new spelling would
-// otherwise have no defined winner.
-//
-// Every field checked here is retained in config.go specifically so it decodes
-// (rather than failing strict-decoding with a bare unknown-field error) and is
-// NEVER written by ApplyDefaults, which is what makes "non-empty" mean "the
-// operator's own file set it" rather than "ApplyDefaults filled it just now".
-func (c *Config) validateRenamedKeys() error {
-	if len(c.K8s.Runtime) > 0 {
-		return fmt.Errorf("kubernetes.runtime was renamed to kubernetes.command (got: %q)", c.K8s.Runtime.String())
-	}
-	if len(c.Docker.Runtime) > 0 {
-		return fmt.Errorf("docker.runtime was renamed to docker.command (got: %q)", c.Docker.Runtime.String())
-	}
-	if len(c.Podman.Runtime) > 0 {
-		return fmt.Errorf("podman.runtime was renamed to podman.command (got: %q)", c.Podman.Runtime.String())
-	}
-	if c.Podman.Rootless != nil {
-		return fmt.Errorf("podman.rootless was replaced by podman.rootful (got: rootless: %t): rootless is now "+
-			"the default, so drop the key to deploy rootless as this user; set `rootful: true` only to deploy "+
-			"the rootful engine, which needs root", *c.Podman.Rootless)
-	}
-	if c.Docker.ComposeFile != "" {
-		return fmt.Errorf("docker.composeFile was retired (got: %q): the compose file is no longer written to "+
-			"disk, it is fed to compose on stdin with --project-directory set to the env file's directory, so "+
-			"there is no path to choose; drop the key. A compose file an earlier build left behind is no longer "+
-			"read, and can be deleted", c.Docker.ComposeFile)
-	}
-	if c.Broker.CLIScriptsFolder != "" {
-		return fmt.Errorf("broker.cliScriptsFolder was renamed to broker.cliScriptsDir (got: %q)",
-			c.Broker.CLIScriptsFolder)
-	}
-	if c.Broker.DiagDir != "" {
-		return fmt.Errorf("broker.diagDir was renamed to broker.hostDiagnosticDir (got: %q)", c.Broker.DiagDir)
-	}
-	if c.Broker.DomainCerts.Folder != "" {
-		return fmt.Errorf("broker.domainCerts.folder was renamed to broker.domainCerts.dirs, and its shape "+
-			"changed: dirs is a LIST of directories to walk (each entry a plain path, or a mapping with "+
-			"path and an optional fileExt), and broker.domainCerts.files now takes a FULL host path as its "+
-			"value rather than a bare filename under folder (got folder: %q)", c.Broker.DomainCerts.Folder)
-	}
-	return nil
-}
-
-// validateRetiredContainerKeys refuses the three <docker|podman>.container keys
-// whose value stopped being a choice: the shared-memory size and the nofile and
-// memlock ulimits are fixed constants the renderers emit on every target.
-// ulimits.core is not among them: it is live, and checked in
-// validateContainerArtifactValues.
-//
-// Refused rather than ignored, for the reason kubernetes.msgNode.cpu is: a stale
-// key is a decision the operator believes is in effect. Every field read here is
-// retained in config.go purely so it decodes, and none is written by
-// ApplyDefaults, which is what makes "non-empty" mean the operator set it.
-func (c *Config) validateRetiredContainerKeys() error {
-	for _, b := range []struct {
-		platform string
-		block    *Container
-	}{
-		{"docker", &c.Docker.Container},
-		{"podman", &c.Podman.Container},
-	} {
-		for _, f := range []struct{ key, value, fixed string }{
-			{"shmSize", b.block.ShmSize, ContainerShmSize},
-			{"ulimits.nofile", b.block.Ulimits.NoFile, ContainerNoFile()},
-			{"ulimits.memlock", b.block.Ulimits.MemLock, ContainerMemLock},
-		} {
-			if f.value == "" {
-				continue
-			}
-			return fmt.Errorf("%s.container.%s was removed (got: %q). It is fixed at %s on docker and "+
-				"podman alike -- drop the key. %s.container.mem and %s.container.cpuset still override "+
-				"the scaling tier", b.platform, f.key, f.value, f.fixed, b.platform, b.platform)
-		}
-	}
-	return nil
-}
-
-// invertedCPUSetRange finds the first backwards range in a cpuSetRE-shaped value.
-// Only reachable after the regex has matched, so every half parses.
-func invertedCPUSetRange(s string) (lo, hi int, inverted bool) {
-	for _, part := range strings.Split(s, ",") {
-		a, b, ok := strings.Cut(part, "-")
-		if !ok {
-			continue
-		}
-		l, _ := strconv.Atoi(a)
-		h, _ := strconv.Atoi(b)
-		if l > h {
-			return l, h, true
-		}
-	}
-	return 0, 0, false
-}
-
 // validateHostPaths runs CheckHostPath over every field whose value is a path on
 // the machine running this tool. The list is per platform because the fields are:
 // only a container platform has a compose file or a data dir, and only kubernetes
@@ -297,34 +248,12 @@ func (c *Config) validateHostPaths(p Platform) error {
 		fields = append(fields,
 			struct{ field, value string }{fmt.Sprintf("broker.domainCerts.files[%s]", ca), path})
 	}
-	// The container-platform fields, checked with the SAME function as everything above.
-	// They need no variant of their own: expandHomePaths covers them (hostpath.go says why
-	// the three container-host directories are this machine's), so CheckHostPath already
-	// carries the leading-'~' refusal for every field.
-	//
-	// They stay in a platform-shaped list because a value's ABSOLUTENESS is still
-	// required per platform (podman.baseDir and container.dataDir, above) and because
-	// only these two platforms have the fields at all.
-	switch p {
-	case Docker:
+	// The data directory, checked with the SAME function as everything above: its
+	// leading '~' was expanded first (expandHomePaths), and its absoluteness is required
+	// per platform (validateContainer). Only the platform being loaded has one.
+	if p.IsContainer() {
 		fields = append(fields,
-			struct{ field, value string }{"docker.container.dataDir", c.Docker.Container.DataDir},
-		)
-	case Podman:
-		fields = append(fields,
-			// The quadlet dir is never rebased: the unit has to live where systemd
-			// scans, so a relative value is an operator error rather than
-			// something to resolve helpfully. A '~' one is not relative by the time
-			// it arrives here -- expandHomePaths ran first, and a rootless default is
-			// filled in before that (resolveQuadletDir).
-			struct{ field, value string }{"podman.quadletDir", c.Podman.QuadletDir},
-			// Likewise never rebased, and held absolute above when set: deploy
-			// and remove delete a legacy key file under it, and resolving a
-			// relative one would aim that delete somewhere the operator did not
-			// name.
-			struct{ field, value string }{"podman.baseDir", c.Podman.BaseDir},
-			struct{ field, value string }{"podman.container.dataDir", c.Podman.Container.DataDir},
-		)
+			struct{ field, value string }{platformKey(p) + ".dataDir", c.ContainerBlock(p).DataDir})
 	}
 	for _, f := range fields {
 		if err := CheckHostPath(f.field, f.value); err != nil {
@@ -334,112 +263,49 @@ func (c *Config) validateHostPaths(p Platform) error {
 	return nil
 }
 
-// validateProbeCommand checks the tokens of a command this tool does NOT execute:
-// the container health-check probe, which is rendered into the compose/quadlet
-// artifact and run by the container engine INSIDE the broker container. It never
-// becomes argv on the operator's machine, so the execution guard's allowlist and
-// subcommand rules would be meaningless here -- a probe is legitimately
-// `sh -c 'curl ... || exit 1'`, and the engine, not this process, decides what it
-// means. What still applies is the exec-boundary check the field always had: an
-// empty argument, or a control character carried in from a converted bash file,
-// can only ever fail obscurely. Invalid UTF-8 and an invisible formatting character
-// are refused for the same reason: neither survives the artifact as written.
-//
-// An empty Command is not an error: ApplyDefaults runs before Validate on every
-// path and fills the platform default, so "empty" means "unset" exactly as it
-// does for every setDefault field in this schema.
-func validateProbeCommand(field string, cmd Command) error {
-	for i, tok := range cmd {
-		if tok == "" {
-			return fmt.Errorf("%s[%d] is an empty argument; remove it or quote the intended value", field, i)
-		}
-		// First: a raw byte that is not UTF-8 reaches the compose scalar as a
-		// different code point, and the rune checks below would see U+FFFD instead.
-		if !utf8.ValidString(tok) {
-			return fmt.Errorf("%s[%d] is not valid UTF-8: %q; re-save the env file as UTF-8", field, i, tok)
-		}
-		if j := strings.IndexFunc(tok, execguard.IsControl); j >= 0 {
-			return fmt.Errorf("%s[%d] contains a control character (0x%02x) at offset %d: %q",
-				field, i, tok[j], j, tok)
-		}
-		// Whitespace and shell syntax stay allowed (a probe may be sh -c '...'), but
-		// an invisible formatting character cannot be seen in a review or a log line.
-		if j := strings.IndexFunc(tok, execguard.IsInvisible); j >= 0 {
-			return fmt.Errorf("%s[%d] contains an invisible formatting character at offset %d: %q; it cannot "+
-				"be seen in a review or a log line, so it is not allowed in a probe", field, i, j, tok)
-		}
+// nodeNameRE is the rule for a node name (redundancy.primary.name, backup.name,
+// monitor.name): lower-case letters, digits, '-' and '.'. A node name is the broker's
+// routername and the <name> of its redundancy_group_node_<name>_* settings, which the
+// broker splits on '_'; Solace documents lower-case letters and digits, and a group named
+// with '-' and '.' was tested to form and fail over (the adoption round's answer 1B). An
+// upper-case letter is refused, never lower-cased on load, so the file says exactly what
+// is deployed.
+var nodeNameRE = regexp.MustCompile(`^[a-z0-9.-]+$`)
+
+// validNodeName holds one node name to nodeNameRE, ignoring an empty value: emptiness is
+// requireAll's job, and a standalone file may leave every name out.
+func validNodeName(field, value string) error {
+	if value == "" || nodeNameRE.MatchString(value) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%s may hold only lower-case letters, digits, '-' and '.' (the value is not shown): it "+
+		"is the broker's routername and the <name> of its redundancy_group_node_<name>_* settings, which the "+
+		"broker splits on '_'. An upper-case letter is refused rather than lower-cased: write the name as it "+
+		"is deployed", field)
 }
 
-// identRE constrains the identifiers that reach a rendered artifact in a
-// structural position: a compose service key, a `container_name`, a systemd
-// ContainerName=/HostName=, and the systemd Environment= keys built from node
-// names. A colon, '=' or newline there produces a broken artifact instead of an
-// error, so the check belongs here where it can name the field.
-//
-// It is a package-local copy of broker.nameRE / k8s.secretKeyUserRE, which are
-// already the same expression: config sits below both in the import graph, and
-// the house convention is one small copy per package over a shared micro-package.
-var identRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
-// brokerUsernameRE is the broker's OWN grammar for a CLI username: it must start with a
-// letter or '_', and the whole name is 1-32 characters. The tail keeps identRE's charset,
-// which is what the derived secret names and broker settings are built from.
+// brokerUsernameRE is the rule for a CLI username: it starts with a lower-case letter,
+// then lower-case letters, digits, '-' and '.', 1-32 characters in all -- the broker's own
+// 32-character limit, held to the node-name rule (nodeNameRE) since the name becomes the
+// <name> of its username_<name>_* settings, which the broker splits on '_'.
 //
 // Checked here rather than left to the broker, because the broker rejects it at CREATE
 // time -- on a running deployment, after everything else has already been applied.
-var brokerUsernameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,31}$`)
+var brokerUsernameRE = regexp.MustCompile(`^[a-z][a-z0-9.-]{0,31}$`)
 
 // envVarNameRE is the C-identifier shape Kubernetes requires of an environment variable
-// name. It is NARROWER than identRE, which admits '.', '_' and '-': those are legal in a
-// Secret KEY but not in the variable envFrom projects it into, and the kubelet drops the
+// name. It is NARROWER than brokerUsernameRE, which admits '.' and '-': those are legal in
+// a Secret KEY but not in the variable envFrom projects it into, and the kubelet drops the
 // ones that do not match rather than failing the pod.
 var envVarNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// engineContainerNameRE is docker's and podman's own grammar for a container name:
-// identRE's charset, plus the requirement that the FIRST character be alphanumeric.
-// The same expression internal/container applies to a name the engine hands back
-// (engineNameRE) -- one grammar, checked on the way in and on the way out.
-var engineContainerNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-
-// maxContainerNameLen bounds container.name. It is the stem of every derived name --
-// the podman unit and service, and the host-side secret names, which add up to about
-// twenty characters more -- so it is set well inside the engines' own limit rather
-// than at it.
-const maxContainerNameLen = 100
-
-// runUserRE allows the container runtime's `uid[:gid]` form, which identRE alone
-// would reject -- both defaults ("1000001:0" and "1000:0") carry a colon, and the
-// bare-uid form an operator may write instead has to stay acceptable too.
-var runUserRE = regexp.MustCompile(`^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?$`)
-
-// cpuSetRE is the cpu LIST-or-RANGE grammar docker's `cpuset:` and podman's
-// --cpuset-cpus take: cpu numbers and hyphenated ranges, comma-separated
-// ("0-3", "0,2,4", "0-3,8").
-//
-// Its narrowness is also the escaping story: the value is interpolated into a
-// systemd unit assignment and a compose mapping value, and no legal cpuset needs
-// a quote, a space, a newline, a '%' or a '$'. Refusing everything outside
-// [0-9,-] here leaves both renderers nothing to escape.
-var cpuSetRE = regexp.MustCompile(`^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$`)
-
 // dnsLabelBodyRE is the Kubernetes DNS-1123 label charset and start/end rule
 // (RFC 1123): lowercase alphanumerics and '-', starting and ending with an
-// alphanumeric. It carries no length bound of its own because the two callers
-// below cap it differently -- validDNSLabel at 63 (a Kubernetes object name),
-// validPortName at 15 (a Service port name) -- so the length is checked beside
-// each cap instead of baked into one regex neither could reuse.
-//
-// This is deliberately NOT identRE just above: identRE is the container-side
-// rule ("^[A-Za-z0-9._-]+$"), which permits uppercase, '.' and '_' -- none of
-// which Kubernetes accepts in a label -- and has no length bound at all. Reusing
-// it here would let a value through that kubectl then rejects, or worse, one
-// that splices into the hand-built Secret/namespace YAML these fields reach by
-// string concatenation (k8s/secrets.go, k8s/prep.go) or the CR (render/render.go):
-// a newline plus "---" adds an extra document to the applied stream, and a bare
-// colon breaks the mapping. identRE stays exactly as it is for the container
-// fields that already rely on its looser rule.
+// alphanumeric. Its length bound is validDNSLabel's (63, a Kubernetes object name).
+// A value outside it could splice into the hand-built Secret/namespace YAML these
+// fields reach by string concatenation (k8s/secrets.go, k8s/prep.go) or the CR
+// (render/render.go): a newline plus "---" adds an extra document to the applied
+// stream, and a bare colon breaks the mapping.
 var dnsLabelBodyRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
 // maxDNSLabelLen is the general Kubernetes object-name limit (a Secret,
@@ -488,11 +354,10 @@ func validDNSSubdomain(field, value string) error {
 	return nil
 }
 
-// validDNSLabel checks one Kubernetes DNS-1123 label, ignoring an empty value:
-// kubernetes.namespace and kubernetes.name are mandatory and already reported by
-// requireAll, and the remaining fields (the three secret names, operator.namespace)
-// are optional -- an absent value must stay legal, so only a
-// non-empty malformed one is rejected here.
+// validDNSLabel checks one Kubernetes DNS-1123 label, ignoring an empty value: the
+// fields that reach it (operator.namespace, a watch namespace, a Secret reference's
+// namespace) are optional or already required -- an absent value must stay legal, so
+// only a non-empty malformed one is rejected here.
 func validDNSLabel(field, value string) error {
 	if value == "" {
 		return nil
@@ -557,36 +422,6 @@ func CheckSecretKeyRef(prefix, namespace, name, key string) error {
 	return validSecretKey(prefix+"key", key)
 }
 
-// maxPortNameLen is the Kubernetes Service port name limit -- shorter than the
-// general 63-character object-name bound above, which is why it gets its own
-// cap rather than sharing validDNSLabel's.
-const maxPortNameLen = 15
-
-// validPortName checks a kubernetes.ports entry's name: the same DNS-1123
-// charset validDNSLabel checks, but capped at 15 characters instead of 63.
-func validPortName(field, value string) error {
-	if len(value) > maxPortNameLen || !dnsLabelBodyRE.MatchString(value) {
-		return fmt.Errorf("%s %q is invalid: a Kubernetes port name must be a DNS-1123 label (lowercase "+
-			"alphanumerics and '-', starting and ending with an alphanumeric) of at most %d characters",
-			field, value, maxPortNameLen)
-	}
-	return nil
-}
-
-// validIdent checks one identifier, ignoring an empty value: emptiness is
-// requireAll's job, and several of these fields are legitimately empty (the
-// backup/monitor rows in standalone).
-func validIdent(field, value string) error {
-	if value == "" {
-		return nil
-	}
-	if !identRE.MatchString(value) {
-		return fmt.Errorf("%s %q is invalid: only letters, digits, '.', '_' and '-' are allowed "+
-			"(it becomes a container name, host name and systemd/compose key)", field, value)
-	}
-	return nil
-}
-
 // keyValueEntries is a named list of user-supplied "key: value" fragments, kept as
 // a slice rather than a map so a failure message is deterministic.
 type keyValueEntries struct {
@@ -611,138 +446,73 @@ func requireKeyValue(groups []keyValueEntries) error {
 }
 
 func (c *Config) validateK8s() error {
-	required := map[string]string{
-		"kubernetes.name":      c.K8s.Name,
-		"kubernetes.namespace": c.K8s.Namespace,
-		"image.repo":           c.Image.Repo,
-		"image.tag":            c.Image.Tag,
-		// semp.adminPass is NOT required here, unlike docker and podman: without it the
-		// CR references kubernetes.adminSecret, or names no Secret and lets the Solace
-		// operator generate a random password. Neither is a hardcoded default, which is
-		// what the requirement guarded against (Config.AdminSecretName).
-	}
+	// kubernetes.name, kubernetes.namespace and the image are the module's: required,
+	// and held to its rules, before this runs. semp.adminPass is NOT required here,
+	// unlike docker and podman: without it the CR references
+	// kubernetes.secrets.credentials.existing, or names no Secret and lets the Solace
+	// operator generate a random password (Config.AdminSecretName).
+	//
 	// A size is what the operator asks a StorageClass to provision. With custom volume
 	// mounts the volumes already exist at whatever size they were created, so demanding
 	// one would be demanding a number that changes nothing.
 	if !c.K8s.Storage.UsesCustomMounts() {
-		required["kubernetes.storage.msgNodeSize"] = c.K8s.Storage.MsgNodeSize
+		if missing := requireAll(map[string]string{
+			"kubernetes.storage.msgNodeSize": c.K8s.Storage.MsgNodeSize,
+		}); len(missing) > 0 {
+			return missingErr(missing)
+		}
 	}
-	if missing := requireAll(required); len(missing) > 0 {
-		return missingErr(missing)
+	// Ahead of validateStorage, whose class-and-mount message shows the class.
+	if err := c.validateK8sCRValues(); err != nil {
+		return err
 	}
 	if err := c.validateStorage(); err != nil {
 		return err
 	}
-	// These reach a hand-built Secret/namespace manifest by string concatenation
-	// (k8s/secrets.go, k8s/prep.go) or the CR (render/render.go), so they are
-	// checked as Kubernetes DNS-1123 labels rather than merely non-empty. The
-	// three secret names and operator.namespace are optional and skip an empty
-	// value; namespace and name are already known non-empty at this point.
-	// Two rules, because Kubernetes has two. A namespace must be a single LABEL,
-	// and kubernetes.name must be one too -- it is suffixed into the StatefulSet,
-	// Service and pod names the operator derives (k8s/names.go), which are Service
-	// names and so cannot carry a dot.
-	for _, f := range []struct{ field, value string }{
-		{"kubernetes.namespace", c.K8s.Namespace},
-		{"kubernetes.name", c.K8s.Name},
-		{"kubernetes.operator.namespace", c.K8s.Operator.Namespace},
-	} {
-		if err := validDNSLabel(f.field, f.value); err != nil {
-			return err
-		}
+	if err := validDNSLabel("kubernetes.operator.namespace", c.K8s.Operator.Namespace); err != nil {
+		return err
 	}
 	// The DERIVED names, not just the typed one. kubernetes.name is suffixed into
 	// every object the operator creates, and the longest of those is the pod:
 	// <name>-pubsubplus-<role>-0. Kubernetes stamps a pod's own name into the
 	// statefulset.kubernetes.io/pod-name LABEL, and a label VALUE is capped at 63 --
-	// so a name that passes the check above on its own can still produce a pod the
-	// cluster refuses, with an error naming a label nobody wrote.
+	// so a name the module accepts on its own can still produce a pod the cluster
+	// refuses, with an error naming a label nobody wrote.
 	if n := len(c.K8s.Name) + len(brokerPodSuffixShape); n > maxDNSLabelLen {
-		return fmt.Errorf("kubernetes.name %q is %d characters, which is too long once the operator's suffixes "+
-			"are added: the derived pod name would be %d characters (%q), and Kubernetes copies a pod's name into "+
-			"a label whose values stop at %d.\n  Use at most %d characters",
-			c.K8s.Name, len(c.K8s.Name), n, c.K8s.Name+brokerPodSuffixShape, maxDNSLabelLen,
-			maxDNSLabelLen-len(brokerPodSuffixShape))
+		return fmt.Errorf("kubernetes.name is %d characters, which is too long once the operator's suffixes "+
+			"are added: the derived pod name <name>%s would be %d characters, and Kubernetes copies a pod's name "+
+			"into a label whose values stop at %d.\n  Use at most %d characters",
+			len(c.K8s.Name), brokerPodSuffixShape, n, maxDNSLabelLen, maxDNSLabelLen-len(brokerPodSuffixShape))
 	}
-	// Secret names are the looser DNS-1123 SUBDOMAIN, which is what the Kubernetes
-	// API actually enforces for them: dots are legal, up to 253 characters. Holding
-	// them to the label rule would reject "prod.solace-admin-secret" -- a real
-	// naming convention, accepted by kubectl today -- for no benefit, since a dot
-	// is harmless in the hand-built YAML these reach. The injection risks that
-	// motivated this check are a newline plus "---" and a bare colon, and the
-	// subdomain rule excludes both just as firmly.
-	for _, f := range []struct{ field, value string }{
-		{"kubernetes.adminSecret", c.K8s.AdminSecret},
-		{"kubernetes.tlsServerSecret", c.K8s.TLSServerSecret},
-		{"kubernetes.imagePullSecret", c.K8s.ImagePullSecret},
-	} {
-		if err := validDNSSubdomain(f.field, f.value); err != nil {
-			return err
-		}
+	if err := c.validateExistingSecretNames(); err != nil {
+		return err
 	}
-	// Both halves or neither. This was enforced only on docker and podman while
-	// applyK8sDefaults filled the pair together; now that naming the Secret no longer
-	// invents the paths, a lone cert here would build a Secret with no tls.key in it --
+	// Both halves or neither: a lone cert would build a Secret with no tls.key in it --
 	// which the operator mounts, and the broker then fails to start a listener over.
 	if (c.TLS.Cert == "") != (c.TLS.CertKey == "") {
-		return fmt.Errorf("tls.cert and tls.certKey must be set together (got cert=%q key=%q): "+
-			"the TLS Secret carries both, and one without the other builds a Secret the broker cannot use. "+
-			"To point at a Secret that already exists, set kubernetes.tlsServerSecret alone and leave both of these unset",
-			c.TLS.Cert, c.TLS.CertKey)
+		return errors.New("tls.cert and tls.certKey must be set together: the TLS Secret carries both, and one " +
+			"without the other builds a Secret the broker cannot use. To point at a Secret that already exists, " +
+			"set kubernetes.secrets.tls.existing alone and leave both of these unset")
 	}
 	if err := c.validateK8sSecretRefs(); err != nil {
 		return err
 	}
-	// Material with no name is NOT refused: Config.TLSServerSecretName derives
-	// <kubernetes.name>-tls for it, the way ImagePullSecretName derives a pull-secret name
-	// from credentials, so the certificate always has a Secret to land in and a tls block
-	// to reach the broker through.
-	if c.K8s.MsgNode.CPU != "" {
-		// Removed rather than ignored: a stale cpu: in an env file is a sizing
-		// decision the operator believes is in effect, so it has to be seen.
-		return fmt.Errorf("kubernetes.msgNode.cpu was removed; broker CPU is fixed by the scaling tier and "+
-			"derived from scaling.maxConnections (one of %s) -- drop the key. "+
-			"kubernetes.msgNode.mem is unaffected: it still overrides the tier's default memory", scalingTierList)
+	if err := validUpdateStrategy(c.K8s.UpdateStrategy); err != nil {
+		return err
 	}
-	if ro := c.K8s.ContainerSecurity.ReadOnlyRootFilesystem; ro != nil {
-		// Removed the same way, and refused whatever its value: false is a decision
-		// the operator believes is in effect just as much as true is.
-		return fmt.Errorf("kubernetes.containerSecurity.readOnlyRootFilesystem was removed (got: %t): this tool "+
-			"does not support a read-only root filesystem and never sets it in the CR, so the broker's root "+
-			"filesystem stays writable -- drop the key. kubernetes.containerSecurity.runAsUser and runAsGroup "+
-			"are unaffected", *ro)
-	}
-	switch c.K8s.UpdateStrategy {
-	case "automatedRolling", "manualPodRestart":
-	default:
-		return fmt.Errorf("kubernetes.updateStrategy must be 'automatedRolling' or 'manualPodRestart' (got: %q)", c.K8s.UpdateStrategy)
-	}
-	switch c.K8s.ImagePullPolicy {
-	case "", "Always", "IfNotPresent", "Never":
-	default:
-		return fmt.Errorf("kubernetes.imagePullPolicy must be 'Always', 'IfNotPresent' or 'Never' (got: %q)", c.K8s.ImagePullPolicy)
-	}
-	for _, f := range []struct{ field, value, operatorDefault string }{
-		{"kubernetes.securityContext.runAsUser", c.K8s.SecurityContext.RunAsUser, "1000001"},
-		{"kubernetes.securityContext.fsGroup", c.K8s.SecurityContext.FSGroup, "1000002"},
-		{"kubernetes.containerSecurity.runAsUser", c.K8s.ContainerSecurity.RunAsUser, "1000001"},
-		{"kubernetes.containerSecurity.runAsGroup", c.K8s.ContainerSecurity.RunAsGroup, "1000002"},
-	} {
-		if err := validK8sID(f.field, f.value, f.operatorDefault); err != nil {
-			return err
-		}
+	if err := c.validateK8sIDs(); err != nil {
+		return err
 	}
 	// The operator bundle's values and the CR's storage sizes are written into YAML
 	// as-is (artifactvalues.go).
 	if err := c.validateK8sArtifactValues(); err != nil {
 		return err
 	}
-	if err := c.validateK8sPorts(); err != nil {
+	if err := c.validateK8sService(); err != nil {
 		return err
 	}
 	pl := c.K8s.Placement
 	if err := requireKeyValue([]keyValueEntries{
-		{"kubernetes.loadBalancer.annotations", c.K8s.LoadBalancer.Annotations},
 		{"kubernetes.placement.labelsPrimary", pl.LabelsPrimary},
 		{"kubernetes.placement.labelsBackup", pl.LabelsBackup},
 		{"kubernetes.placement.labelsMonitor", pl.LabelsMonitor},
@@ -753,6 +523,181 @@ func (c *Config) validateK8s() error {
 		return err
 	}
 	return validatePlacementAffinity(pl)
+}
+
+// validateExistingSecretNames holds this tool's own two existing keys to the Secret-name
+// rule the module holds credentials.existing and imagePull.existing to. An empty name is
+// skipped: it names no Secret.
+func (c *Config) validateExistingSecretNames() error {
+	for _, f := range []struct{ field, value string }{
+		{"kubernetes.secrets.tls.existing", c.K8s.Secrets.TLS.Existing},
+		{"kubernetes.secrets.additionalUsers.existing", c.K8s.Secrets.AdditionalUsers.Existing},
+	} {
+		if f.value == "" {
+			continue
+		}
+		if fe := workload.CheckSecretName(workload.SinkKubernetes, f.value); fe != nil {
+			return fe.At(f.field)
+		}
+	}
+	return nil
+}
+
+// validUpdateStrategy holds kubernetes.updateStrategy to the CR's two words.
+func validUpdateStrategy(s string) error {
+	switch s {
+	case "automatedRolling", "manualPodRestart":
+		return nil
+	}
+	return errors.New("kubernetes.updateStrategy must be automatedRolling or manualPodRestart (the value " +
+		"is not shown)")
+}
+
+// validateK8sIDs refuses a security id of 0. The module holds each id to a plain number
+// and each pair to "both or neither"; operator 1.4.2 reads 0 as its own default (1000001
+// for a user, 1000002 for a group), or on OpenShift as "let the SCC assign one" -- never
+// as root -- so a 0 in the file would not mean what it says.
+func (c *Config) validateK8sIDs() error {
+	for _, f := range []struct{ field, value, operatorDefault string }{
+		{"kubernetes.securityContext.runAsUser", c.K8s.SecurityContext.RunAsUser, "1000001"},
+		{"kubernetes.securityContext.fsGroup", c.K8s.SecurityContext.FSGroup, "1000002"},
+		{"kubernetes.containerSecurity.runAsUser", c.K8s.ContainerSecurity.RunAsUser, "1000001"},
+		{"kubernetes.containerSecurity.runAsGroup", c.K8s.ContainerSecurity.RunAsGroup, "1000002"},
+	} {
+		if f.value == "0" {
+			return fmt.Errorf("%s is 0, which the operator reads as its default (%s, or an id the SCC assigns "+
+				"on OpenShift), not as root: state the id you mean, or leave both ids of the pair unset (or "+
+				"write default on both) for the operator's own", f.field, f.operatorDefault)
+		}
+	}
+	return nil
+}
+
+// validateK8sService holds kubernetes.service to the rules this tool keeps beyond the
+// module's: every port entry has a name, held to workload.ValidPortName (at most 15
+// characters), since the operator copies the name to a port of the broker container;
+// no two entries share a container port (targetPort, or port when it is 0), for the same
+// reason; the MetalLB keys only with the LoadBalancer type; and no annotation with an
+// empty key. The module's own rule on the port and protocol pair replaces the unique
+// service port this tool checked before.
+func (c *Config) validateK8sService() error {
+	svc := c.K8s.Service
+	containerPorts := make(map[int]int, len(svc.Ports))
+	for i, sp := range svc.Ports {
+		at := "kubernetes.service.ports[" + strconv.Itoa(i) + "]"
+		if sp.Name == "" {
+			return fmt.Errorf("%s.name is empty: the operator names a port of the broker container after it, so "+
+				"every entry needs one, such as tcp-smf", at)
+		}
+		if fe := workload.ValidPortName(sp.Name); fe != nil {
+			return fe.At(at + ".name")
+		}
+		target := sp.TargetPort
+		if target == 0 {
+			target = sp.Port
+		}
+		if prev, dup := containerPorts[target]; dup {
+			return fmt.Errorf("%s has the same container port as kubernetes.service.ports[%d] (targetPort, or port "+
+				"when targetPort is unset): the operator copies each entry to a port of the broker container, and "+
+				"two entries cannot share one -- give each its own targetPort", at, prev)
+		}
+		containerPorts[target] = i
+	}
+	if svc.Type != "LoadBalancer" {
+		for _, f := range []struct{ field, value string }{
+			{"kubernetes.service.loadBalancer.ip", svc.LoadBalancer.IP},
+			{"kubernetes.service.loadBalancer.ipPool", svc.LoadBalancer.IPPool},
+		} {
+			if f.value != "" {
+				return fmt.Errorf("%s is set but kubernetes.service.type is not LoadBalancer: the MetalLB keys ask a "+
+					"load balancer for an address, which no other Service type has. Remove the key, or set "+
+					"kubernetes.service.type to LoadBalancer", f.field)
+			}
+		}
+	}
+	if _, empty := svc.Annotations[""]; empty {
+		return errors.New("kubernetes.service.annotations has an entry with an empty key: write each annotation " +
+			"as key: value")
+	}
+	return nil
+}
+
+// validateK8sCRValues holds the values of this tool's own Kubernetes keys that the CR
+// writes bare (render.go): the service account, the storage class, the custom claims and
+// the MetalLB pool, which names an IPAddressPool object (DNS-1123 subdomains, the rule
+// Kubernetes gives those object names), the anti-affinity namespaces (DNS-1123 labels) and
+// the MetalLB address (validLoadBalancerIPs). Empty values pass. The full and the light
+// check both ask it, since the light remove pipes the CR into kubectl delete. No value is
+// shown.
+func (c *Config) validateK8sCRValues() error {
+	k := c.K8s
+	if err := crSubdomain("kubernetes.serviceAccount", k.ServiceAccount); err != nil {
+		return err
+	}
+	if err := crSubdomain("kubernetes.storage.class", k.Storage.Class); err != nil {
+		return err
+	}
+	for _, r := range []Role{Primary, Backup, Monitor} {
+		claim, _ := k.Storage.CustomMountFor(r)
+		if err := crSubdomain("kubernetes.storage.customVolumeMount."+r.Word(), claim); err != nil {
+			return err
+		}
+	}
+	for i, ns := range k.Placement.AntiAffinityNS {
+		if err := crLabel(fmt.Sprintf("kubernetes.placement.antiAffinityNamespaces[%d]", i), ns); err != nil {
+			return err
+		}
+	}
+	if ip := k.Service.LoadBalancer.IP; ip != "" && !validLoadBalancerIPs(ip) {
+		return errors.New("kubernetes.service.loadBalancer.ip is invalid (the value is not shown): it must be " +
+			"one IP address, such as 192.0.2.10, or for a dual-stack Service one IPv4 and one IPv6 address " +
+			"joined by a comma, as MetalLB's loadBalancerIPs annotation reads it")
+	}
+	return crSubdomain("kubernetes.service.loadBalancer.ipPool", k.Service.LoadBalancer.IPPool)
+}
+
+// crSubdomain holds one optional CR value to the DNS-1123 subdomain rule without showing
+// it, unlike validDNSSubdomain, whose callers' messages show the value.
+func crSubdomain(field, value string) error {
+	if value == "" || len(value) <= maxDNSSubdomainLen && dnsSubdomainRE.MatchString(value) {
+		return nil
+	}
+	return fmt.Errorf("%s is invalid (the value is not shown): it must be a Kubernetes DNS-1123 subdomain -- "+
+		"lowercase alphanumerics, '-' and '.', each dot-separated part starting and ending with an "+
+		"alphanumeric, at most %d characters", field, maxDNSSubdomainLen)
+}
+
+// crLabel holds one optional CR value to the DNS-1123 label rule without showing it,
+// unlike validDNSLabel.
+func crLabel(field, value string) error {
+	if value == "" || len(value) <= maxDNSLabelLen && dnsLabelBodyRE.MatchString(value) {
+		return nil
+	}
+	return fmt.Errorf("%s is invalid (the value is not shown): it must be a Kubernetes DNS-1123 label -- "+
+		"lowercase alphanumerics and '-', starting and ending with an alphanumeric, at most %d characters",
+		field, maxDNSLabelLen)
+}
+
+// validLoadBalancerIPs reports whether s is what MetalLB's loadBalancerIPs annotation
+// reads: one IP address, or for a dual-stack Service one IPv4 and one IPv6 address joined
+// by a comma. A zone (fe80::1%eth0) is refused: it is free text, and no Service address
+// carries one.
+func validLoadBalancerIPs(s string) bool {
+	parts := strings.Split(s, ",")
+	if len(parts) > 2 {
+		return false
+	}
+	v4 := 0
+	for _, p := range parts {
+		a, err := netip.ParseAddr(p)
+		if err != nil || a.Zone() != "" {
+			return false
+		}
+		if a.Is4() {
+			v4++
+		}
+	}
+	return len(parts) == 1 || v4 == 1
 }
 
 // validateStorage enforces the one-storage-story rule and checks the claims.
@@ -823,125 +768,6 @@ func (c *Config) redundancyRoles() []Role {
 	return []Role{Primary}
 }
 
-// validateK8sPorts checks kubernetes.ports ("name=port[/proto]"), which
-// render.parsePort turns into containerPort/servicePort/protocol/name fields
-// spliced UNQUOTED into the broker CR's service.ports list -- a "name:port"
-// typo (no '=') currently renders containerPort as YAML null and fails as an
-// opaque kubectl error against a manifest the operator never sees. This mirrors
-// parsePort's own parsing (render/render.go) rather than reimplementing it
-// independently, so every shape parsePort accepts is either accepted here too or
-// deliberately rejected below: the name must be a Kubernetes port name (a
-// DNS-1123 label, capped at 15 rather than 63 -- see validPortName); the
-// container port is mandatory, the service port defaults to it exactly as
-// parsePort's own container/service split does; the protocol defaults to TCP
-// and is otherwise accepted case-insensitively (parsePort never folds case
-// itself, so an operator's "tcp"/"udp" must still validate). A container or
-// service half that is present but non-numeric (parsePort would pass the raw
-// string straight through as an unquantified YAML value) is rejected here
-// rather than reaching the CR malformed. Port names and container ports must
-// each be unique, so two entries cannot silently overwrite the same service
-// port.
-func (c *Config) validateK8sPorts() error {
-	names := make(map[string]int, len(c.K8s.Ports))
-	containerPorts := make(map[int]int, len(c.K8s.Ports))
-	// servicePorts too. Without it the doc comment above was simply untrue: two entries
-	// naming the same SERVICE port passed validation and reached the CR, where the
-	// second silently overwrote the first.
-	servicePorts := make(map[int]int, len(c.K8s.Ports))
-	for i, entry := range c.K8s.Ports {
-		field := fmt.Sprintf("kubernetes.ports[%d]", i)
-		name, rest, ok := strings.Cut(entry, "=")
-		if !ok {
-			return fmt.Errorf("%s = %q must have the form name=port[/proto] (e.g. tcp-web=8008)", field, entry)
-		}
-		if err := validPortName(field+" name", name); err != nil {
-			return err
-		}
-		proto := "TCP"
-		if j := strings.LastIndex(rest, "/"); j >= 0 {
-			proto = rest[j+1:]
-			rest = rest[:j]
-		}
-		switch strings.ToUpper(proto) {
-		case "TCP", "UDP":
-		default:
-			return fmt.Errorf("%s protocol %q must be TCP or UDP", field, proto)
-		}
-		container := rest
-		service := rest
-		if j := strings.Index(rest, ":"); j >= 0 {
-			container = rest[:j]
-			service = rest[j+1:]
-		}
-		containerN, err := validPortNumber(field+" container port", container)
-		if err != nil {
-			return err
-		}
-		serviceN, err := validPortNumber(field+" service port", service)
-		if err != nil {
-			return err
-		}
-		if prev, dup := names[name]; dup {
-			return fmt.Errorf("%s: port name %q is also used by kubernetes.ports[%d]; names must be unique", field, name, prev)
-		}
-		names[name] = i
-		if prev, dup := containerPorts[containerN]; dup {
-			return fmt.Errorf("%s: container port %d is also used by kubernetes.ports[%d]; container ports must be unique", field, containerN, prev)
-		}
-		containerPorts[containerN] = i
-		if prev, dup := servicePorts[serviceN]; dup {
-			return fmt.Errorf("%s: service port %d is also used by kubernetes.ports[%d]; two entries publishing "+
-				"the same service port would silently collapse to one in the Service", field, serviceN, prev)
-		}
-		servicePorts[serviceN] = i
-	}
-	return nil
-}
-
-// k8sIDRE is a pod security id as plain decimal digits: no sign, no leading zero, no
-// point, exponent, underscore or space. Go's `$` matches only at the very end of the text,
-// so a trailing newline fails too.
-var k8sIDRE = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-
-// maxK8sID is the largest user or group id Kubernetes accepts on a pod. The CRD types the
-// fields int64, so a larger value would pass the CR and fail only when the operator builds
-// the StatefulSet -- long after `broker deploy` reported success.
-const maxK8sID = 1<<31 - 1
-
-// validK8sID checks one optional security id. These reach the CR unquoted
-// (render.writeSecurity), where kubectl re-reads them as YAML: `010` becomes 8, `1e6` a
-// float, and a value carrying a newline injects spec keys -- or, with `---`, a whole extra
-// manifest that `broker deploy` applies. So only a plain decimal integer is accepted. "0"
-// stays legal: operator 1.4.2 reads it as its default, never as root.
-func validK8sID(field, value, operatorDefault string) error {
-	if value == "" {
-		return nil
-	}
-	if k8sIDRE.MatchString(value) {
-		if _, err := strconv.ParseInt(value, 10, 32); err == nil {
-			return nil
-		}
-	}
-	return fmt.Errorf("%s %q is invalid: it must be a whole number from 0 to %d in plain decimal digits "+
-		"(no sign, decimal point, exponent, leading zero, underscore or space). It is written into the CR "+
-		"unquoted, where any other spelling is re-read as a different number or as YAML structure, and "+
-		"Kubernetes refuses a pod id outside that range. Use \"0\" or leave it unset for the operator's "+
-		"default (%s, or an id the SCC assigns on OpenShift)", field, value, maxK8sID, operatorDefault)
-}
-
-// validPortNumber parses one port half (container or service) and bounds it to
-// the range a Kubernetes Service port actually accepts.
-func validPortNumber(field, value string) (int, error) {
-	n, err := strconv.Atoi(value)
-	if err != nil {
-		return 0, fmt.Errorf("%s %q must be numeric", field, value)
-	}
-	if n < 1 || n > 65535 {
-		return 0, fmt.Errorf("%s %d must be between 1 and 65535", field, n)
-	}
-	return n, nil
-}
-
 // accessLevels are the broker's global access levels, in increasing order of
 // privilege. The value reaches the broker as a username_<user>_globalaccesslevel
 // setting (containers) or a `global-access-level` CLI attribute (k8s), so an invalid
@@ -959,8 +785,7 @@ const accessLevelList = "'none', 'read-only', 'mesh-manager', 'read-write' or 'a
 // ContainerSecret.EnvVar applies to the whole secret name when docker sources a
 // compose secret from the host environment. It exists here only to detect the
 // collision that mapping can create; the rendering itself stays in render, and
-// config must not import it (render depends on config). A small package-local copy
-// in the spirit of identRE, which likewise mirrors a regexp two other packages own.
+// config must not import it (render depends on config). A small package-local copy.
 func foldToEnvVar(name string) string {
 	var b strings.Builder
 	for _, r := range strings.ToUpper(name) {
@@ -1171,16 +996,26 @@ func validateReplVia(field string, v ReplVia) error {
 			"present is the mechanism", field)
 	case v.Kubernetes != nil:
 		k := v.Kubernetes
-		if len(k.Command) == 0 {
-			return fmt.Errorf("%s.via.kubernetes.command must be set: it is the cluster CLI this tool "+
-				"runs to reach that site (carry the cluster in it, e.g. `kubectl --context dr`)", field)
+		at := field + ".via.kubernetes"
+		// The same three client keys as the kubernetes section, held to the module's
+		// client rules: cli empty (kubectl), kubectl or oc; the context file a host path
+		// not starting with '-'; the context one word.
+		if err := (kube.Config{CLI: k.CLI, ContextFile: k.ContextFile, Context: k.Context}).Check(); err != nil {
+			return siteClientError(at, err)
 		}
 		if strings.TrimSpace(k.Namespace) == "" {
-			return fmt.Errorf("%s.via.kubernetes.namespace must be set", field)
+			return fmt.Errorf("%s.namespace must be set", at)
 		}
 		if strings.TrimSpace(k.Name) == "" {
-			return fmt.Errorf("%s.via.kubernetes.name must be set: the mate's PubSubPlusEventBroker "+
-				"name, which its pod is named after", field)
+			return fmt.Errorf("%s.name must be set: the mate's PubSubPlusEventBroker name, which its pod is "+
+				"named after", at)
+		}
+		// Both reach the cluster CLI's command line, as -n and in the pod name.
+		if err := validDNSLabel(at+".namespace", k.Namespace); err != nil {
+			return err
+		}
+		if err := validDNSLabel(at+".name", k.Name); err != nil {
+			return err
 		}
 	case v.SEMP != nil:
 		return validateReplViaSEMP(field, v.SEMP)
@@ -1189,6 +1024,22 @@ func validateReplVia(field string, v ReplVia) error {
 	// absent key -- so an empty block is accepted here and the switch command's own
 	// preflight is what reports a site it cannot reach.
 	return nil
+}
+
+// siteClientError names, in a refusal of kube.Config.Check, the site key a field of the
+// module's client config stands for: Config.CLI is <at>.cli, and so on.
+func siteClientError(at string, err error) error {
+	msg := err.Error()
+	for _, f := range []struct{ field, key string }{
+		{"Config.ContextFile", ".contextFile"},
+		{"Config.Context", ".context"},
+		{"Config.CLI", ".cli"},
+	} {
+		if rest, ok := strings.CutPrefix(msg, f.field); ok {
+			return errors.New(at + f.key + rest)
+		}
+	}
+	return fmt.Errorf("%s: %w", at, err)
 }
 
 // validateReplViaSEMP checks the SEMP leg, including the credential. There is no stdin
@@ -1261,12 +1112,8 @@ func (c *Config) validateAdditionalUsers(p Platform) error {
 		if strings.TrimSpace(u.Username) == "" {
 			return fmt.Errorf("%s.username must be set", field)
 		}
-		if !brokerUsernameRE.MatchString(u.Username) {
-			return fmt.Errorf("%s.username %q is invalid: it must start with a letter or '_', then letters, "+
-				"digits, '.', '_' or '-', and be 1-32 characters. That is the broker's own rule, checked "+
-				"here because the broker would otherwise reject it at CREATE time, on a running "+
-				"deployment. The name also becomes the setting username_%s_password",
-				field, u.Username, u.Username)
+		if err := checkBrokerUsername(field, u.Username); err != nil {
+			return err
 		}
 		if u.Username == AdminUser || u.Username == MonitorUser {
 			return fmt.Errorf("%s.username %q is a built-in user: admin has semp.adminPass and monitor has "+
@@ -1283,14 +1130,14 @@ func (c *Config) validateAdditionalUsers(p Platform) error {
 		// rather than silently at deploy time.
 		//
 		// CONTAINERS ONLY, as the message itself says. Kubernetes delivers these as
-		// Secret keys projected one-to-one into the environment, with no folding at all
-		// -- so `A_B` and `a_b` are two valid, distinct variables there, and refusing
-		// them rejected a configuration that would have worked.
+		// Secret keys projected one-to-one into the environment, with no folding at all,
+		// so a fold there would refuse a configuration that works (and the username rule
+		// on Kubernetes has refused a '.' or '-' before this point anyway).
 		key := foldToEnvVar(u.Username)
 		if other := folded[key]; p.IsContainer() && other != "" {
-			return fmt.Errorf("%s.username %q collides with %q: they differ only in case or in '.', '_' "+
-				"or '-', which become the same host environment variable (...%s...) for docker's compose "+
-				"secrets -- rename one", field, u.Username, other, key)
+			return fmt.Errorf("%s.username %q collides with %q: they differ only in '.' and '-', which "+
+				"become the same host environment variable (...%s...) for docker's compose secrets -- rename "+
+				"one", field, u.Username, other, key)
 		}
 		folded[key] = u.Username
 		if !accessLevels[u.AccessLevel] {
@@ -1312,8 +1159,8 @@ func (c *Config) validateAdditionalUsers(p Platform) error {
 		// projection that drops it.
 		//
 		// Containers are unaffected: they mount the password as a FILE and only the
-		// access level rides the environment, so the wider identRE above still holds
-		// there. This is the one rule that differs by platform, which is why it is here
+		// access level rides the environment, so the wider brokerUsernameRE above still
+		// holds there. This is the one rule that differs by platform, which is why it is here
 		// rather than in the shared loop above.
 		if p == K8s && !envVarNameRE.MatchString(u.Username) {
 			return fmt.Errorf("%s.username %q cannot be used on Kubernetes: it becomes the environment "+
@@ -1325,6 +1172,19 @@ func (c *Config) validateAdditionalUsers(p Platform) error {
 		}
 	}
 	return nil
+}
+
+// checkBrokerUsername holds one additional user's name, at field (semp.additionalUsers[i]),
+// to brokerUsernameRE.
+func checkBrokerUsername(field, name string) error {
+	if brokerUsernameRE.MatchString(name) {
+		return nil
+	}
+	return fmt.Errorf("%s.username is invalid (the value is not shown): it must start with a lower-case "+
+		"letter, then lower-case letters, digits, '-' or '.', and be 1-32 characters. The name becomes the "+
+		"<name> of the broker settings username_<name>_*, which the broker splits on '_', and the broker "+
+		"would otherwise reject it at CREATE time, on a running deployment. An upper-case letter is "+
+		"refused rather than lower-cased", field)
 }
 
 // nodeMatchOperators are the node-label match operators Kubernetes accepts. The
@@ -1367,9 +1227,8 @@ func validateMatchExprs(field string, exprs []NodeMatchExpr) error {
 		if strings.TrimSpace(e.Key) == "" {
 			return fmt.Errorf("%s[%d].key must be set", field, i)
 		}
-		if !nodeMatchOperators[e.Operator] {
-			return fmt.Errorf("%s[%d].operator %q is invalid: expected In, NotIn, Exists, DoesNotExist, Gt or Lt",
-				field, i, e.Operator)
+		if err := checkMatchOperator(fmt.Sprintf("%s[%d].operator", field, i), e.Operator); err != nil {
+			return err
 		}
 		needsValues := e.Operator == "In" || e.Operator == "NotIn" || e.Operator == "Gt" || e.Operator == "Lt"
 		if needsValues && len(e.Values) == 0 {
@@ -1379,72 +1238,97 @@ func validateMatchExprs(field string, exprs []NodeMatchExpr) error {
 	return nil
 }
 
+// checkMatchOperator holds one node-affinity match operator to the enum Kubernetes takes.
+// The CR writes it bare (render.writeMatchExprs), so the light check asks it too
+// (validateLightMatchOperators).
+func checkMatchOperator(field, op string) error {
+	if nodeMatchOperators[op] {
+		return nil
+	}
+	return fmt.Errorf("%s is invalid (the value is not shown): expected In, NotIn, Exists, DoesNotExist, Gt "+
+		"or Lt", field)
+}
+
 // validateK8sSecretRefs refuses the credential and Secret-name combinations Kubernetes
-// cannot deliver. Everything else about the credentials Secret has a working state --
-// built from semp.adminPass, referenced by kubernetes.adminSecret, or generated by the
-// operator (Config.AdminSecretName) -- so these are the only refusals:
+// cannot deliver. Everything else about the Secrets the CR names has a working state --
+// built from the material under the derived name, referenced by
+// kubernetes.secrets.<kind>.existing, or (the credentials) generated by the operator --
+// so these are the only refusals:
 //
+//   - material and an existing name for one kind. The module refuses it for the
+//     image-pull Secret; this tool refuses it for the credentials, the TLS and the
+//     additional users' Secrets. Which one the operator meant is not a guess to make.
 //   - a monitor password or a pre-shared key with no admin password. Both are entries of
 //     the Secret this tool builds from semp.adminPass; without it this tool builds no
 //     Secret, and one it only references, or one the operator generates, is not one it
 //     writes into. Refusing beats dropping them: a key the env file sets and the broker
 //     never receives is the silent kind of wrong.
-//   - a kubernetes.adminSecret in the operator's own names for this broker. The operator
-//     generates those Secrets, owns them and deletes them with the broker, so the next
-//     deploy after `broker remove` finds the Secret gone -- or pairs the kept data with a
-//     new random password the broker ignores.
+//   - a kubernetes.secrets.credentials.existing in the operator's own names for this
+//     broker. The operator generates those Secrets, owns them and deletes them with the
+//     broker, so the next deploy after `broker remove` finds the Secret gone.
 //   - two of the Secrets the CR names resolving to one name. One Secret cannot be two of
-//     these, and the derived defaults make the collision possible without either name
-//     being written twice.
+//     these.
 func (c *Config) validateK8sSecretRefs() error {
+	sec := c.K8s.Secrets
+	// The derived name is the one this tool would build: the real name once kubernetes.name
+	// is set, the placeholder only when it is empty (that gap is refused on its own).
+	base := c.K8s.Name
+	if base == "" {
+		base = "<kubernetes.name>"
+	}
+	for _, k := range []struct {
+		field, material, gives, derived string
+		both                            bool
+	}{
+		{"kubernetes.secrets.credentials.existing", "semp.adminPass (or semp.adminPassEnv)", "gives", "-admin",
+			c.ManagesAdminSecret() && sec.Credentials.Existing != ""},
+		{"kubernetes.secrets.tls.existing", "tls.cert and tls.certKey", "give", "-tls",
+			c.ManagesTLSSecret() && sec.TLS.Existing != ""},
+		{"kubernetes.secrets.additionalUsers.existing", "semp.additionalUsers", "gives", "-additional-users",
+			c.ManagesAdditionalUsersSecret() && sec.AdditionalUsers.Existing != ""},
+	} {
+		if k.both {
+			return fmt.Errorf("%s names a Secret while %s also %s the material to build one: keep one -- "+
+				"remove the material to use the named Secret, or remove the name to have this tool build %s "+
+				"from the material", k.field, k.material, k.gives, base+k.derived)
+		}
+	}
 	if !c.ManagesAdminSecret() {
 		if c.SEMP.MonitorPass != "" || c.SEMP.MonitorPassEnv != "" {
-			return fmt.Errorf("semp.monitorPass is set but semp.adminPass is not: on Kubernetes the monitor password " +
+			return errors.New("semp.monitorPass is set but semp.adminPass is not: on Kubernetes the monitor password " +
 				"is an entry of the credentials Secret this tool builds from semp.adminPass, and without it this tool " +
-				"builds none -- a kubernetes.adminSecret it only references is never written to.\n" +
+				"builds none -- a Secret named in kubernetes.secrets.credentials.existing is never written to.\n" +
 				"  Set semp.adminPass (or semp.adminPassEnv), or drop semp.monitorPass/semp.monitorPassEnv and the " +
 				"operator generates the monitor password itself")
 		}
 		if c.PSKConfigured() {
-			return fmt.Errorf("redundancy.psk is set but semp.adminPass is not: on Kubernetes the pre-shared key is " +
+			return errors.New("redundancy.psk is set but semp.adminPass is not: on Kubernetes the pre-shared key is " +
 				"an entry of the credentials Secret this tool builds from semp.adminPass, and without it this tool " +
-				"builds none -- a kubernetes.adminSecret it only references is never written to.\n" +
+				"builds none -- a Secret named in kubernetes.secrets.credentials.existing is never written to.\n" +
 				"  Set semp.adminPass (or semp.adminPassEnv), or drop redundancy.psk/redundancy.pskEnv and the " +
 				"operator generates and distributes a key itself")
 		}
 	}
-	if name, prefix := c.K8s.AdminSecret, c.K8s.Name+operatorObjectInfix; name != "" && c.K8s.Name != "" &&
+	if name, prefix := sec.Credentials.Existing, c.K8s.Name+operatorObjectInfix; name != "" && c.K8s.Name != "" &&
 		strings.HasPrefix(name, prefix) {
-		return fmt.Errorf("kubernetes.adminSecret %q is one of the names the Solace operator gives its own objects "+
-			"for this broker (%s...): it generates and owns those Secrets and deletes them with the broker, so the "+
-			"next deploy after `broker remove` would find this one gone.\n"+
-			"  Copy it under a name of your own and set kubernetes.adminSecret to the copy, or leave "+
-			"kubernetes.adminSecret unset and let the operator manage it", name, prefix)
+		return fmt.Errorf("kubernetes.secrets.credentials.existing is one of the names the Solace operator gives "+
+			"its own objects for this broker (%s...): it generates and owns those Secrets and deletes them with the "+
+			"broker, so the next deploy after `broker remove` would find this one gone.\n"+
+			"  Copy it under a name of your own and name the copy, or leave the key unset and let the operator "+
+			"manage it", prefix)
 	}
-	type secretRef struct {
-		field, name string
-		derived     bool
-	}
-	refs := []secretRef{
-		{"kubernetes.adminSecret", c.AdminSecretName(), c.K8s.AdminSecret == ""},
-		{"kubernetes.tlsServerSecret", c.TLSServerSecretName(), c.K8s.TLSServerSecret == ""},
-		{"kubernetes.imagePullSecret", c.ImagePullSecretName(), c.K8s.ImagePullSecret == ""},
-	}
-	if len(c.SEMP.AdditionalUsers) > 0 {
-		refs = append(refs, secretRef{"semp.additionalUsers", c.AdditionalUsersSecretName(), true})
-	}
-	label := func(r secretRef) string {
-		if r.derived {
-			return r.field + " (derived from kubernetes.name)"
-		}
-		return r.field
+	refs := []struct{ field, name string }{
+		{"the credentials Secret", c.AdminSecretName()},
+		{"the TLS Secret", c.TLSServerSecretName()},
+		{"the image-pull Secret", c.ImagePullSecretName()},
+		{"the additional users' Secret", c.AdditionalUsersSecretName()},
 	}
 	for i := range refs {
 		for j := i + 1; j < len(refs); j++ {
 			if refs[i].name != "" && refs[i].name == refs[j].name {
-				return fmt.Errorf("%s and %s both resolve to the Secret %q: the CR would reference one Secret for "+
-					"both, and one Secret cannot carry both sets of keys.\n  Give them different names",
-					label(refs[i]), label(refs[j]), refs[i].name)
+				return fmt.Errorf("%s and %s are the same Secret %q: the CR would reference one Secret for both, and "+
+					"one Secret cannot carry both sets of keys.\n  Name them apart in kubernetes.secrets",
+					refs[i].field, refs[j].field, refs[i].name)
 			}
 		}
 	}
@@ -1488,17 +1372,17 @@ func (c *Config) validateContainerPSK(p Platform) error {
 }
 
 func (c *Config) validateContainer(p Platform) error {
+	key := platformKey(p)
+	cb := c.ContainerBlock(p)
+	// The image, the name and the run user are the module's, checked before this runs.
 	req := map[string]string{
-		"image.repo":     c.Image.Repo,
-		"image.tag":      c.Image.Tag,
 		"semp.adminPass": c.SEMP.AdminPass,
+		key + ".dataDir": cb.DataDir,
 	}
 	// redundancy.primary.name is NOT here. In standalone it is optional: there is one
 	// node, it is always this host, and FillStandaloneNodeName supplies the host's own
-	// hostname as the routername when the env file leaves it out. In HA it is mandatory,
-	// below, with the other two.
-	//
-	// The backup/monitor rows + the addresses are required only for the HA group.
+	// hostname as the routername when the env file leaves it out (CheckFilledNodeName
+	// holds that one to the rule). In HA it is mandatory, below, with the other two.
 	if c.RedundancyEnabled() {
 		// The pre-shared key gets its own error rather than joining req below, because the
 		// generic "these fields must not be empty" tells an operator nothing about what to
@@ -1518,196 +1402,101 @@ func (c *Config) validateContainer(p Platform) error {
 		req["redundancy.monitor.name"] = c.Redundancy.Monitor.Name
 		req["redundancy.monitor.addr"] = c.Redundancy.Monitor.Addr
 	}
-	// Data dir lives in the platform's container block.
-	dataKey := "docker.container.dataDir"
-	if p == Podman {
-		dataKey = "podman.container.dataDir"
-	}
-	req[dataKey] = c.ContainerBlock(p).DataDir
-
 	if missing := requireAll(req); len(missing) > 0 {
 		return missingErr(missing)
 	}
 
-	// Optional now (config.PodmanConfig.BaseDir), but still held absolute when set:
-	// deploy and remove DELETE a file under it, and resolving a relative value
-	// against the working directory would aim that delete at a place the operator
-	// did not name.
-	if p == Podman && c.Podman.BaseDir != "" && !IsAbsHostPath(c.Podman.BaseDir) {
-		return fmt.Errorf("podman.baseDir %q must be an absolute path when set: it is where an earlier build wrote "+
-			"the server certificate bundle, which deploy and remove now delete, and a relative path would aim that "+
-			"delete at the working directory. Set it to the directory the old bundle is in (e.g. /opt/solace), or "+
-			"remove the key -- nothing else reads it", c.Podman.BaseDir)
+	// A certificate with no key cannot produce the bundle a container mounts, and the
+	// reverse produces no TLS at all: every container site keys on TLS.Cert alone -- the
+	// compose secret, the quadlet secret, the configsync/matelink pairs -- so a lone
+	// certKey would give no error, no warning and no TLS.
+	if (c.TLS.Cert == "") != (c.TLS.CertKey == "") {
+		return fmt.Errorf("tls.cert and tls.certKey must be set together: on %s the server certificate is "+
+			"delivered as ONE file containing the private key followed by the certificate, so both halves are "+
+			"needed (set the missing one, or unset both to deploy without broker TLS)", key)
 	}
 
 	// The data dir must be ABSOLUTE, and it is the one host path that is required to
 	// be rather than being resolved against the env file's directory like the rest
-	// (hostpath.go, rebaseHostPaths).
-	//
-	// Two reasons, and the second is why it is a refusal instead of a rebase. It is
-	// the host side of a bind mount, so a bare relative value is read by podman as
-	// the name of a NAMED VOLUME and would mount an empty volume over the broker's
-	// data with no error. And it is the target of `rm -rf` on
-	// `remove broker --delete-data` (container.Manager.purgeData), so silently
-	// changing which directory a recursive delete points at is not a fix -- the
-	// operator has to be the one who says where their data lives.
-	//
-	// The default is /opt/solace/data, so nothing that works today is refused.
-	// A certificate with no key cannot produce the bundle a container mounts, and
-	// this is a deliberate TIGHTENING: an env file setting tls.cert alone loads
-	// today. It should not, and the reason is worth stating -- until now the
-	// container renderers mounted tls.cert ALONE, never reading tls.certKey, so a
-	// broker-owned TLS listener could only have worked if that one file already
-	// carried the key. Failing at load names the missing field; the old behaviour
-	// produced a broker whose TLS silently did not work.
-	//
-	// Both directions, not just cert-without-key. Every container site keys on TLS.Cert
-	// alone -- the compose secret, the quadlet Volume=, the configsync/matelink pairs --
-	// so a lone certKey produces no error, no warning and no TLS: exactly the silent
-	// failure this check exists to end, arrived at from the other side.
-	if (c.TLS.Cert == "") != (c.TLS.CertKey == "") {
-		return fmt.Errorf("tls.cert and tls.certKey must be set together (got cert=%q key=%q): on %s the "+
-			"server certificate is delivered as ONE file containing the private key followed by the "+
-			"certificate, so both halves are needed (set the missing one, or unset both to deploy "+
-			"without broker TLS)", c.TLS.Cert, c.TLS.CertKey, platformKey(p))
+	// (hostpath.go, rebaseHostPaths). It is the host side of a bind mount, so a bare
+	// relative value is read by podman as the name of a NAMED VOLUME and would mount an
+	// empty volume over the broker's data with no error; and it is the target of
+	// `rm -rf` on `remove broker --delete-data` (container.Manager.purgeData), so
+	// silently changing which directory a recursive delete points at is not a fix.
+	if err := validDataDir(key, cb.DataDir); err != nil {
+		return err
 	}
 
-	if dir := c.ContainerBlock(p).DataDir; !IsAbsHostPath(dir) {
-		return fmt.Errorf("%s %q must be an absolute path: it is the host side of a bind mount, and it is what "+
-			"`remove broker --delete-data` empties -- a relative value would be read by podman as a named "+
-			"volume and would leave a recursive delete pointing at whatever directory the command was run "+
-			"from (e.g. /opt/solace/data)", dataKey, dir)
-	}
-
-	// These reach the compose/quadlet artifact in structural positions, so they are
-	// format-checked here rather than being allowed to produce a broken artifact.
-	//
-	// admin.user is in the list because on a container platform it may be any string
-	// (only kubernetes pins it to "admin"), and it is not merely a value there: it is
-	// interpolated into the derived broker setting `username_<user>_globalaccesslevel`
-	// and into the secret key `username_<user>_password`, which is simultaneously a
-	// compose secret target and a podman `target=`. semp.additionalUsers usernames
-	// have always been held to this grammar for exactly that reason; the built-in
-	// admin reaches the same positions and was not.
-	cb := c.ContainerBlock(p)
 	for _, f := range []struct{ field, value string }{
-		{platformKey(p) + ".container.name", cb.Name},
 		{"redundancy.primary.name", c.Redundancy.Primary.Name},
 		{"redundancy.backup.name", c.Redundancy.Backup.Name},
 		{"redundancy.monitor.name", c.Redundancy.Monitor.Name},
 	} {
-		if err := validIdent(f.field, f.value); err != nil {
+		if err := validNodeName(f.field, f.value); err != nil {
 			return err
 		}
 	}
-	// container.name additionally has to be a name the ENGINES accept, which is
-	// narrower than identIdent's charset in one way that matters: the first character
-	// must be alphanumeric. `-broker` passes the charset, and both docker and podman
-	// refuse it -- but not before this tool has written it into a compose file and a
-	// quadlet unit, and not before it has appeared in argument positions where a
-	// leading dash reads as a flag rather than a name.
-	//
-	// A bound too, because nothing else imposes one and the derived host-side secret
-	// names are longer still.
-	if n := cb.Name; n != "" {
-		if !engineContainerNameRE.MatchString(n) {
-			return fmt.Errorf("%s.container.name %q is invalid: it must start with a letter or digit, then "+
-				"letters, digits, '.', '_' or '-'. Both engines refuse a name starting with '-' or '.', and a "+
-				"leading dash also reads as a flag wherever the name reaches a command line",
-				platformKey(p), n)
-		}
-		if len(n) > maxContainerNameLen {
-			return fmt.Errorf("%s.container.name %q is %d characters, at most %d: it is the stem of every "+
-				"derived name, including the host-side secret names and the podman unit, which are longer still",
-				platformKey(p), n, len(n), maxContainerNameLen)
+	// Under sameHost each role's container is <name>-<role>, and the longest of those,
+	// <name>-monitor, has to stay a name the module's rule accepts.
+	if c.Redundancy.SameHost {
+		if n := len(cb.Name) + len("-monitor"); n > maxDNSLabelLen {
+			return fmt.Errorf("%s.name is %d characters, too long under redundancy.sameHost: the monitor's "+
+				"container is <name>-monitor, %d characters, and a container name stops at %d. Use at most %d "+
+				"characters", key, len(cb.Name), n, maxDNSLabelLen, maxDNSLabelLen-len("-monitor"))
 		}
 	}
-	if u := cb.RunUser; u != "" && !runUserRE.MatchString(u) {
-		return fmt.Errorf("%s.container.runUser %q is invalid: expected uid[:gid] using only letters, digits, '.', '_' and '-'",
-			platformKey(p), u)
-	}
-	if m := cb.Mem; m != "" && !containerMemRE.MatchString(m) {
-		// The likely mistake is copying kubernetes.msgNode.mem's Kubernetes quantity
-		// across; the engines reject "Mi"/"Gi", and catching it here beats a
-		// compose parse error at deploy time.
-		return fmt.Errorf("%s.container.mem %q is invalid: docker and podman take an integer followed by "+
-			"b, k, m or g (e.g. 6898m), not the Mi/Gi suffix kubernetes.msgNode.mem uses", platformKey(p), m)
-	}
-	if s := cb.CPUSet; s != "" {
-		// A core count ("4") and a memlock-style "-1" are the two likely mistakes,
-		// and both reach the engine as a bad flag otherwise.
-		if !cpuSetRE.MatchString(s) {
-			return fmt.Errorf("%s.container.cpuset %q is invalid: it is a list or range of host cpu ids "+
-				"(e.g. \"0-3\", \"0,2,4\"), not a core count. Leave it unset to take the scaling tier's cores",
-				platformKey(p), s)
-		}
-		if lo, hi, inverted := invertedCPUSetRange(s); inverted {
-			return fmt.Errorf("%s.container.cpuset %q runs backwards: write %d-%d", platformKey(p), s, hi, lo)
-		}
-		// The tier decides HOW MANY cpus the broker gets; this key decides which.
-		// A set of the wrong size silently resizes the broker, which is the one
-		// mistake the tier exists to prevent -- and it is invisible afterwards,
-		// since nothing downstream compares the two.
-		if want := c.Scaling.CPU; want != "" {
-			n, err := strconv.Atoi(want)
-			if err == nil && cpuSetCount(s) != n {
-				return fmt.Errorf("%s.container.cpuset %q names %d cpus, but scaling.maxConnections %d "+
-					"sizes this broker for %d: list exactly %d cpu ids (which ones is yours to choose, "+
-					"e.g. %s)", platformKey(p), s, cpuSetCount(s), c.Scaling.MaxConnections, n, n,
-					cpuSetRange(want))
-			}
+	// The tier decides HOW MANY cpus the broker gets; resources.cpuset decides which. A
+	// set of the wrong size silently resizes the broker, which is the one mistake the
+	// tier exists to prevent -- and it is invisible afterwards, since nothing downstream
+	// compares the two. The module has held the set to its grammar already.
+	if s, want := cb.Resources.CPUSet, c.Scaling.CPU; s != "" && want != "" {
+		n, err := strconv.Atoi(want)
+		if err == nil && cpuSetCount(s) != n {
+			return fmt.Errorf("%s.resources.cpuset names %d cpus, but scaling.maxConnections %d sizes this broker "+
+				"for %d: list exactly %d cpu ids (which ones is yours to choose, e.g. %s)", key, cpuSetCount(s),
+				c.Scaling.MaxConnections, n, n, cpuSetRange(want))
 		}
 	}
-	// The monitor's own cpu, checked the same way but against a fixed count: it
-	// arbitrates quorum rather than carrying the tier's load.
-	if s := cb.MonitorCPUSet; s != "" {
-		if !cpuSetRE.MatchString(s) {
-			return fmt.Errorf("%s.container.monitorCpuset %q is invalid: it is a host cpu id "+
-				"(e.g. \"0\", \"3\"). Leave it unset to take cpu 0", platformKey(p), s)
-		}
-		if lo, hi, inverted := invertedCPUSetRange(s); inverted {
-			return fmt.Errorf("%s.container.monitorCpuset %q runs backwards: write %d-%d",
-				platformKey(p), s, hi, lo)
+	// The monitor's own cpu, this tool's key: the same grammar, and a fixed count, since
+	// it arbitrates quorum rather than carrying the tier's load.
+	if s := cb.Resources.MonitorCPUSet; s != "" {
+		if fe := workload.ValidCPUSet(s); fe != nil {
+			return fe.At(key + ".resources.monitorCpuset")
 		}
 		if cpuSetCount(s) != MonitorCPUs {
-			return fmt.Errorf("%s.container.monitorCpuset %q names %d cpus: the monitor node gets "+
-				"exactly %d, since it arbitrates quorum and carries no spool. Name one cpu id, or set "+
-				"%s.container.cpuset for the messaging nodes", platformKey(p), s, cpuSetCount(s),
-				MonitorCPUs, platformKey(p))
+			return fmt.Errorf("%s.resources.monitorCpuset names %d cpus: the monitor node gets exactly %d, since it "+
+				"arbitrates quorum and carries no spool. Name one cpu id, or set %s.resources.cpuset for the "+
+				"messaging nodes", key, cpuSetCount(s), MonitorCPUs, key)
 		}
 	}
 	if err := c.validateAdditionalUsers(p); err != nil {
 		return err
 	}
-
-	if hc := cb.HealthCheck; hc.Enabled {
-		if len(hc.Cmd) > 0 {
-			// An explicit probe is the operator's own; it only gets the exec-boundary
-			// check, not the version gate -- and not the execution guard, since it
-			// runs inside the container rather than here (validateProbeCommand).
-			if err := validateProbeCommand(platformKey(p)+".container.healthCheck.cmd", Command(hc.Cmd)); err != nil {
-				return err
-			}
-		} else if err := c.checkHealthCheckVersion(p); err != nil {
+	// The built-in probe needs a broker that serves it; an explicit cmd is the
+	// operator's own and the module has held its tokens to the sink's rules.
+	if hc := cb.HealthCheck; hc.Enabled && len(hc.Cmd) == 0 {
+		if err := c.checkHealthCheckVersion(p); err != nil {
 			return err
 		}
 	}
+	// The core-dump limit is written into the quadlet and compose file as-is
+	// (artifactvalues.go).
+	return c.validateContainerArtifactValues(p)
+}
 
-	// The port list, the health-check timings and the core-dump limit are written
-	// into the quadlet and compose file as-is (artifactvalues.go).
-	if err := c.validateContainerArtifactValues(p); err != nil {
-		return err
+// validDataDir holds <key>.dataDir to SafeDataDir: an absolute path below the file system
+// root, which also means it cannot start with '-' and be read by find or rm as an option
+// (container.Manager.purgeData checks it again before it builds argv). The light load asks
+// it too: remove --delete-data empties this directory.
+func validDataDir(key, dir string) error {
+	if SafeDataDir(dir) {
+		return nil
 	}
-
-	// An empty ports list is legal in either mode: bridge then publishes nothing,
-	// which is the operator's call to make (applyContainerDefaults).
-	switch net := c.NetworkBlock(p); net.Mode {
-	case "bridge", "host":
-	default:
-		return fmt.Errorf("%s.network.mode must be 'bridge' or 'host' (got: %q)", platformKey(p), net.Mode)
-	}
-
-	return nil
+	return fmt.Errorf("%s.dataDir must be an absolute path below the file system root (the value is not shown; "+
+		"a drive letter or a leading '\\' only on Windows): it is the host side of a bind mount, and it is what "+
+		"`remove broker --delete-data` empties -- a relative value would be read by podman as a named volume, "+
+		"and a root or relative one would leave a recursive delete pointing at the whole file system or at "+
+		"whatever directory the command was run from (e.g. /opt/solace/data)", key)
 }
 
 // checkHealthCheckVersion gates the built-in readiness probe on the broker
@@ -1718,19 +1507,17 @@ func (c *Config) validateContainer(p Platform) error {
 // enough" is the dangerous direction. Both errors name the explicit-cmd escape
 // hatch, which is the supported way to probe an older or custom-tagged broker.
 func (c *Config) checkHealthCheckVersion(p Platform) error {
-	const field = ".container.healthCheck"
+	field := platformKey(p) + ".healthCheck"
 	ok, known := c.Image.AtLeast(HealthCheckMinMajor, HealthCheckMinMinor)
 	switch {
 	case !known:
-		return fmt.Errorf("%s%s is enabled with no cmd, which uses the built-in readiness probe, "+
-			"but the broker version cannot be read from image.tag %q; the probe needs %d.%d or later -- "+
-			"use a version-numbered tag, or set %s%s.cmd to your own probe",
-			platformKey(p), field, c.Image.Tag, HealthCheckMinMajor, HealthCheckMinMinor, platformKey(p), field)
+		return fmt.Errorf("%s is enabled with no cmd, which uses the built-in readiness probe, but the broker "+
+			"version cannot be read from image.tag; the probe needs %d.%d or later -- use a version-numbered tag, "+
+			"or set %s.cmd to your own probe", field, HealthCheckMinMajor, HealthCheckMinMinor, field)
 	case !ok:
-		return fmt.Errorf("%s%s is enabled with no cmd, which uses the built-in readiness probe, "+
-			"but image.tag %q is older than %d.%d, where /health-check/readiness was introduced -- "+
-			"upgrade the broker, or set %s%s.cmd to a probe that image supports",
-			platformKey(p), field, c.Image.Tag, HealthCheckMinMajor, HealthCheckMinMinor, platformKey(p), field)
+		return fmt.Errorf("%s is enabled with no cmd, which uses the built-in readiness probe, but image.tag is "+
+			"older than %d.%d, where /health-check/readiness was introduced -- upgrade the broker, or set %s.cmd "+
+			"to a probe that image supports", field, HealthCheckMinMajor, HealthCheckMinMinor, field)
 	}
 	return nil
 }

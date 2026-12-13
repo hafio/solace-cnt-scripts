@@ -13,37 +13,24 @@ import (
 	"solace/internal/config"
 )
 
-// wrappedCtrCfg is the docker ctrCfg with a multi-token runtime. The bash
-// container bootstrap expanded ${CONTAINER_RUNTIME} unquoted too, so a wrapper
-// such as `lima nerdctl` (the container CLI inside a Lima VM) has to reach exec as
-// argv, not as one impossible filename.
-// `lima` is not a CLI this tool drives, so the execution guard refuses it from
-// config alone; the operator approves it with --allow-command, which is what
-// AllowCommands models here. These tests are therefore also the container-side
-// proof that an approved chained runner reaches argv intact. Deliberately NOT a
-// privilege-escalation wrapper -- --allow-command can never approve one of those
-// (the shared execguard package), which its own tests cover.
-func wrappedCtrCfg() *config.Config {
+// contextCtrCfg is the docker ctrCfg with docker.context set, which reaches every docker
+// command line as `--context <name>` ahead of the call's own arguments -- the one way the
+// runtime now carries leading arguments, and what the compose plugin's command line
+// derives from too (`docker --context <name> compose`).
+func contextCtrCfg() *config.Config {
 	cfg := ctrCfg(config.Docker, "true")
-	cfg.Docker.Command = config.Command{"lima", "nerdctl"}
-	cfg.Docker.Compose = nil // let compose derive from the wrapped runtime
-	if err := cfg.AllowCommands([]string{"lima"}); err != nil {
-		panic("wrappedCtrCfg: " + err.Error()) // a fixture bug, not a test failure
-	}
+	cfg.Docker.Context = "lima-vm"
 	return cfg
 }
 
-// unapprovedCtrCfg is wrappedCtrCfg WITHOUT the operator's approval -- an env file
-// that tried to elevate on its own.
-func unapprovedCtrCfg(p config.Platform) *config.Config {
-	cfg := ctrCfg(p, "true")
-	cmd := config.Command{"lima", string(p)}
-	if p == config.Podman {
-		cfg.Podman.Command = cmd
-	} else {
-		cfg.Docker.Command = cmd
-		cfg.Docker.Compose = nil
-	}
+// unapprovedCtrCfg is the docker ctrCfg naming an engine program this tool does not run
+// in docker.cli, with no --allow-command approval: an env file that tried to choose its
+// own binary. The module's check refuses such a docker.cli at load; this Config never went
+// through it, which is the executor half of the guard these tests exercise. podman has no
+// such key -- its program is always podman.
+func unapprovedCtrCfg() *config.Config {
+	cfg := ctrCfg(config.Docker, "true")
+	cfg.Docker.CLI = "lima"
 	return cfg
 }
 
@@ -85,9 +72,10 @@ func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
 			return mgrOver(rr, cfg).deployDocker(context.Background(), cfg.ResolveNode(config.Primary))
 		}},
 		{"deploy", func(cfg *config.Config, rr *capRunner) error {
-			// The compose command is set (and approved), so only the runtime is refused:
-			// the digest probe and `ps` need it, and must not be reached without it.
-			cfg.Docker.Compose = config.Command{"docker-compose"}
+			// The standalone compose binary does not derive from docker.cli, so only the
+			// runtime is refused: the digest probe and `ps` need it, and must not be
+			// reached without it.
+			cfg.Docker.Compose = "standalone"
 			return mgrOver(rr, cfg).deployDocker(context.Background(), cfg.ResolveNode(config.Primary))
 		}},
 		{"interactive", func(cfg *config.Config, rr *capRunner) error {
@@ -120,12 +108,15 @@ func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &capRunner{}
-			err := tc.call(unapprovedCtrCfg(config.Docker), rr)
+			err := tc.call(unapprovedCtrCfg(), rr)
 			if err == nil {
 				t.Fatal("an unapproved runtime reached the runner")
 			}
 			if !strings.Contains(err.Error(), "--allow-command lima") {
 				t.Errorf("error = %v, want it to name the escape hatch", err)
+			}
+			if !strings.Contains(err.Error(), "docker.cli") {
+				t.Errorf("error = %v, want it to name the key the binary came from", err)
 			}
 			if len(rr.calls) != 0 {
 				t.Errorf("%d call(s) reached the runner before the refusal: %+v", len(rr.calls), rr.calls)
@@ -142,30 +133,32 @@ func mgrOver(rr *capRunner, cfg *config.Config) *Manager {
 	return m
 }
 
-// withWrapper is the argv prefix wrappedCtrCfg contributes ahead of every subcommand.
-func withWrapper(rest ...string) []string {
-	return append([]string{"nerdctl"}, rest...)
+// withContext is the argv contextCtrCfg contributes ahead of every subcommand, after
+// argv[0].
+func withContext(rest ...string) []string {
+	return append([]string{"--context", "lima-vm"}, rest...)
 }
 
 // TestManagerReachableProbesRuntimeThenCompose: on docker both the engine and the
-// compose command are probed, and the compose default derives from the wrapped
-// runtime -- a `lima nerdctl` runtime must yield `lima nerdctl compose`, not a
-// bare `docker compose` that would bypass the wrapper.
+// compose command are probed, and the compose plugin's command line derives from the
+// runtime's -- a docker.context must yield `docker --context <name> compose`, not a
+// bare `docker compose` that would reach another engine.
 func TestManagerReachableProbesRuntimeThenCompose(t *testing.T) {
-	m, rr, _ := newCapMgr(wrappedCtrCfg(), config.Docker)
+	m, rr, _ := newCapMgr(contextCtrCfg(), config.Docker)
 	if err := m.Reachable(context.Background()); err != nil {
 		t.Fatalf("Reachable: %v", err)
 	}
-	if !hasCall(rr, "lima", withWrapper("version")) {
-		t.Errorf("Reachable should probe the engine through the wrapper:\n%+v", rr.calls)
+	if !hasCall(rr, "docker", withContext("version")) {
+		t.Errorf("Reachable should probe the engine with the context:\n%+v", rr.calls)
 	}
-	if !hasCall(rr, "lima", withWrapper("compose", "version")) {
-		t.Errorf("Reachable should probe compose through the wrapper:\n%+v", rr.calls)
+	if !hasCall(rr, "docker", withContext("compose", "version")) {
+		t.Errorf("Reachable should probe compose with the context:\n%+v", rr.calls)
 	}
 }
 
 // TestManagerHonoursRuntime: the manager's own shell-outs run argv[0] from the
-// configured runtime with its leading arguments ahead of the subcommand.
+// configured runtime with its leading arguments (docker.context) ahead of the
+// subcommand.
 func TestManagerHonoursRuntime(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -177,7 +170,7 @@ func TestManagerHonoursRuntime(t *testing.T) {
 			name:       "run",
 			call:       func(m *Manager) error { return m.Logs(context.Background(), containercli.LogOptions{}, false) },
 			wantMethod: "Run",
-			wantArgs:   withWrapper("logs", "solace"),
+			wantArgs:   withContext("logs", "solace"),
 		},
 		{
 			// Reachable probes the engine then the compose command, so the compose
@@ -186,24 +179,24 @@ func TestManagerHonoursRuntime(t *testing.T) {
 			name:       "output",
 			call:       func(m *Manager) error { return m.Reachable(context.Background()) },
 			wantMethod: "Output",
-			wantArgs:   withWrapper("compose", "version"),
+			wantArgs:   withContext("compose", "version"),
 		},
 		{
 			name:       "cli",
 			call:       func(m *Manager) error { return m.CLI(context.Background()) },
 			wantMethod: "RunInteractive",
-			wantArgs:   withWrapper("exec", "-i", "-t", "solace", "cli", "-A"),
+			wantArgs:   withContext("exec", "-i", "-t", "solace", "cli", "-A"),
 		},
 		{
 			name:       "shell",
 			call:       func(m *Manager) error { return m.Shell(context.Background()) },
 			wantMethod: "RunInteractive",
-			wantArgs:   withWrapper("exec", "-i", "-t", "solace", "bash"),
+			wantArgs:   withContext("exec", "-i", "-t", "solace", "bash"),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, rr, _ := newCapMgr(wrappedCtrCfg(), config.Docker)
+			m, rr, _ := newCapMgr(contextCtrCfg(), config.Docker)
 			if err := tc.call(m); err != nil {
 				t.Fatalf("call: %v", err)
 			}
@@ -211,8 +204,8 @@ func TestManagerHonoursRuntime(t *testing.T) {
 			if got.method != tc.wantMethod {
 				t.Errorf("method = %q, want %q", got.method, tc.wantMethod)
 			}
-			if got.name != "lima" {
-				t.Errorf("argv[0] = %q, want lima (from docker.command)", got.name)
+			if got.name != "docker" {
+				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.name)
 			}
 			if !eqArgs(got.args, tc.wantArgs) {
 				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
@@ -236,7 +229,7 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 				return tr.Run(context.Background(), config.Primary, "ls")
 			},
 			wantMethod: "Run",
-			wantArgs:   withWrapper("exec", "solace", "ls"),
+			wantArgs:   withContext("exec", "solace", "ls"),
 		},
 		{
 			name: "upload rides stdin",
@@ -244,7 +237,7 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 				return tr.Upload(context.Background(), config.Primary, []byte("body"), "/tmp/f")
 			},
 			wantMethod: "RunInput",
-			wantArgs:   withWrapper("exec", "-i", "solace", "sh", "-c", "cat > '/tmp/f'"),
+			wantArgs:   withContext("exec", "-i", "solace", "sh", "-c", "cat > '/tmp/f'"),
 		},
 		{
 			name: "cp out",
@@ -252,13 +245,13 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 				return tr.Download(context.Background(), config.Primary, "/tmp/remote", "local")
 			},
 			wantMethod: "Run",
-			wantArgs:   withWrapper("cp", "solace:/tmp/remote", "local"),
+			wantArgs:   withContext("cp", "solace:/tmp/remote", "local"),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &capRunner{}
-			tr := NewTransport(rr, wrappedCtrCfg(), config.Docker)
+			tr := NewTransport(rr, contextCtrCfg(), config.Docker)
 			if err := tc.call(tr); err != nil {
 				t.Fatalf("call: %v", err)
 			}
@@ -266,8 +259,8 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 			if got.method != tc.wantMethod {
 				t.Errorf("method = %q, want %q", got.method, tc.wantMethod)
 			}
-			if got.name != "lima" {
-				t.Errorf("argv[0] = %q, want lima (from docker.command)", got.name)
+			if got.name != "docker" {
+				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.name)
 			}
 			if !eqArgs(got.args, tc.wantArgs) {
 				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)

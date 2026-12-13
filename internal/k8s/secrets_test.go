@@ -91,8 +91,8 @@ func TestSecretGoldens(t *testing.T) {
 				cfg.TLS.Cert = crt
 				cfg.TLS.CAs = []string{ca}
 				cfg.TLS.CertKey = key
-				// The sample no longer opts into TLS, so the name comes from here too.
-				cfg.K8s.TLSServerSecret = "solace-tls-secret"
+				// The sample does not opt into TLS: the pair above is what builds the Secret,
+				// under the derived <kubernetes.name>-tls.
 				b, err := TLSSecret(cfg)
 				if err != nil {
 					t.Fatalf("TLSSecret: %v", err)
@@ -179,9 +179,9 @@ func TestAdminSecretErrors(t *testing.T) {
 		mutate func(c *config.Config)
 	}{
 		{"empty admin pass", func(c *config.Config) { c.SEMP.AdminPass = "" }},
-		// An unset kubernetes.adminSecret alone derives <kubernetes.name>-admin, so the
-		// name is missing only with no kubernetes.name to derive it from either.
-		{"no name and nothing to derive one from", func(c *config.Config) { c.K8s.AdminSecret, c.K8s.Name = "", "" }},
+		// The password derives <kubernetes.name>-admin, so the name is missing only with
+		// no kubernetes.name to derive it from.
+		{"no name and nothing to derive one from", func(c *config.Config) { c.K8s.Name = "" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,18 +194,22 @@ func TestAdminSecretErrors(t *testing.T) {
 	}
 }
 
-// TestAdminSecretUnderTheDerivedName: with a password and no name configured the Secret
-// is built as <kubernetes.name>-admin, the name the CR's adminCredentialsSecret references
-// (render.TestAdminCredentialsSecretFollowsTheStates).
+// TestAdminSecretUnderTheDerivedName: with a password the Secret is built as
+// <kubernetes.name>-admin, the name the CR's adminCredentialsSecret references
+// (render.TestAdminCredentialsSecretFollowsTheStates), whatever the old adminSecret key
+// says: it is read and ignored.
 func TestAdminSecretUnderTheDerivedName(t *testing.T) {
 	cfg := loadK8s(t)
-	cfg.K8s.AdminSecret = ""
+	cfg.K8s.AdminSecret = "stale-admin"
 	got, err := AdminSecret(cfg)
 	if err != nil {
 		t.Fatalf("AdminSecret: %v", err)
 	}
 	if !bytes.Contains(got, []byte("name: dev-broker-admin\n")) {
 		t.Errorf("the admin Secret must be built under the derived name:\n%s", got)
+	}
+	if bytes.Contains(got, []byte("stale-admin")) {
+		t.Errorf("the old kubernetes.adminSecret key must be ignored:\n%s", got)
 	}
 }
 
@@ -217,17 +221,17 @@ func TestTLSSecretErrors(t *testing.T) {
 			t.Error("TLSSecret should fail when tls.cert is unset")
 		}
 	})
-	// An unset kubernetes.tlsServerSecret derives <kubernetes.name>-tls, so a missing
-	// name is an error only when there is no kubernetes.name to derive it from either --
-	// a Config built in code, since Load requires the name.
+	// The pair derives <kubernetes.name>-tls, so a missing name is an error only when
+	// there is no kubernetes.name to derive it from -- a Config built in code, since Load
+	// requires the name.
 	t.Run("no name and nothing to derive one from", func(t *testing.T) {
 		cfg := loadK8s(t)
 		dir := t.TempDir()
 		cfg.TLS.Cert = writeTempPEM(t, dir, "tls.crt", "CERTIFICATE")
 		cfg.TLS.CertKey = writeTempPEM(t, dir, "tls.key", "PRIVATE KEY")
-		cfg.K8s.TLSServerSecret, cfg.K8s.Name = "", ""
+		cfg.K8s.Name = ""
 		if _, err := TLSSecret(cfg); err == nil {
-			t.Error("TLSSecret should fail when neither a Secret name nor kubernetes.name is set")
+			t.Error("TLSSecret should fail when there is no kubernetes.name to derive the name from")
 		}
 	})
 	t.Run("cert file missing", func(t *testing.T) {
@@ -266,18 +270,15 @@ func TestTLSSecretErrors(t *testing.T) {
 }
 
 // TestDockerRegistrySecretEmptyName pins the defence-in-depth guard inside
-// dockerRegistrySecret, reachable through a different path than before. Clearing
-// kubernetes.imagePullSecret alone no longer gets here: the sample fixture also supplies
-// image.user/image.pass, so ImagePullSecretName now falls through to the derived default
-// instead of "" (see TestDockerRegistrySecretDerivesTheDefaultName). DockerRegistrySecret's
+// dockerRegistrySecret. With the sample's image.user/image.pass ImagePullSecretName always
+// derives a name (see TestDockerRegistrySecretDerivesTheDefaultName). DockerRegistrySecret's
 // own doc comment says it is "called only when ManagesImagePullSecret is true, so the
 // derived name is always a real name here" -- this proves the other half of that claim by
-// breaking the assumption on purpose: with neither a configured name nor credentials,
+// breaking the assumption on purpose: with neither an existing name nor credentials,
 // ImagePullSecretName itself returns "", and the guard is what turns that into a build
 // error instead of a Secret manifest with an empty name.
 func TestDockerRegistrySecretEmptyName(t *testing.T) {
 	cfg := loadK8s(t)
-	cfg.K8s.ImagePullSecret = ""
 	cfg.Image.User, cfg.Image.Pass = "", ""
 	if _, err := DockerRegistrySecret(cfg); err == nil {
 		t.Error("DockerRegistrySecret should fail when ImagePullSecretName has nothing to give it")
@@ -285,18 +286,21 @@ func TestDockerRegistrySecretEmptyName(t *testing.T) {
 }
 
 // TestDockerRegistrySecretDerivesTheDefaultName is the state this function had no
-// coverage for before ImagePullSecretName existed: credentials present, no
-// kubernetes.imagePullSecret configured, the Secret is still built -- under
-// <kubernetes.name>-image-pull rather than failing or silently naming nothing.
+// coverage for before ImagePullSecretName existed: credentials present, the Secret is
+// built under <kubernetes.name>-image-pull rather than failing or silently naming nothing,
+// whatever the old imagePullSecret key says: it is read and ignored.
 func TestDockerRegistrySecretDerivesTheDefaultName(t *testing.T) {
 	cfg := loadK8s(t)
-	cfg.K8s.ImagePullSecret = ""
+	cfg.K8s.ImagePullSecret = "stale-pull"
 	got, err := DockerRegistrySecret(cfg)
 	if err != nil {
 		t.Fatalf("DockerRegistrySecret: %v", err)
 	}
 	if !bytes.Contains(got, []byte("name: dev-broker-image-pull")) {
 		t.Errorf("the Secret must carry the derived name:\n%s", got)
+	}
+	if bytes.Contains(got, []byte("stale-pull")) {
+		t.Errorf("the old kubernetes.imagePullSecret key must be ignored:\n%s", got)
 	}
 }
 
@@ -367,7 +371,7 @@ func TestAdminSecretCarriesThePSKOnlyWhenSet(t *testing.T) {
 // certs/tls.crt -- an invented path -- and fail on a file the operator never mentioned.
 func TestGenSecretsSkipsATLSSecretItDoesNotOwn(t *testing.T) {
 	cfg := loadK8s(t)
-	cfg.K8s.TLSServerSecret = "byo-tls-secret"
+	cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret"
 	cfg.TLS.Cert, cfg.TLS.CertKey = "", ""
 
 	got, err := GenSecrets(cfg)
@@ -384,11 +388,12 @@ func TestGenSecretsSkipsATLSSecretItDoesNotOwn(t *testing.T) {
 }
 
 // TestGenSecretsBuildsATLSSecretItOwns is the other arm: with the pair supplied the
-// Secret is rendered as before, under the configured name.
+// Secret is rendered, under the derived name, and the old tlsServerSecret key is read and
+// ignored.
 func TestGenSecretsBuildsATLSSecretItOwns(t *testing.T) {
 	cfg := loadK8s(t)
 	dir := t.TempDir()
-	cfg.K8s.TLSServerSecret = "solace-tls-secret"
+	cfg.K8s.TLSServerSecret = "stale-tls"
 	cfg.TLS.Cert = writeTempPEM(t, dir, "tls.crt", "CERTIFICATE")
 	cfg.TLS.CertKey = writeTempPEM(t, dir, "tls.key", "PRIVATE KEY")
 
@@ -396,21 +401,23 @@ func TestGenSecretsBuildsATLSSecretItOwns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenSecrets: %v", err)
 	}
-	for _, want := range []string{"kubernetes.io/tls", "solace-tls-secret"} {
+	for _, want := range []string{"kubernetes.io/tls", "name: dev-broker-tls\n"} {
 		if !bytes.Contains(got, []byte(want)) {
 			t.Errorf("the built TLS Secret is missing %q:\n%s", want, got)
 		}
 	}
+	if bytes.Contains(got, []byte("stale-tls")) {
+		t.Errorf("the old kubernetes.tlsServerSecret key must be ignored:\n%s", got)
+	}
 }
 
-// TestGenSecretsBuildsATLSSecretUnderTheDerivedName: with the pair supplied and no name
-// configured, the Secret is built under <kubernetes.name>-tls -- the same name the CR's
-// tls block references (render.TestTLSBlockFollowsTheStates), which is the whole point
-// of both reading config.Config.TLSServerSecretName.
+// TestGenSecretsBuildsATLSSecretUnderTheDerivedName: with the pair supplied the Secret is
+// built under <kubernetes.name>-tls -- the same name the CR's tls block references
+// (render.TestTLSBlockFollowsTheStates), which is the whole point of both reading
+// config.Config.TLSServerSecretName.
 func TestGenSecretsBuildsATLSSecretUnderTheDerivedName(t *testing.T) {
 	cfg := loadK8s(t)
 	dir := t.TempDir()
-	cfg.K8s.TLSServerSecret = ""
 	cfg.TLS.Cert = writeTempPEM(t, dir, "tls.crt", "CERTIFICATE")
 	cfg.TLS.CertKey = writeTempPEM(t, dir, "tls.key", "PRIVATE KEY")
 
@@ -426,14 +433,16 @@ func TestGenSecretsBuildsATLSSecretUnderTheDerivedName(t *testing.T) {
 }
 
 // A pull secret follows the identical rule the TLS Secret above does: keyed on the
-// MATERIAL (image.user/image.pass), never on the NAME (kubernetes.imagePullSecret).
+// MATERIAL (image.user/image.pass), never on an existing NAME
+// (kubernetes.secrets.imagePull.existing).
 
 // TestGenSecretsSkipsAnImagePullSecretItDoesNotOwn is the pull-secret analogue of
 // TestGenSecretsSkipsATLSSecretItDoesNotOwn: a configured name with no credentials behind
 // it is a Secret the operator created themselves, and GenSecrets must not invent
 // credentials to rebuild it -- there are none to invent.
 func TestGenSecretsSkipsAnImagePullSecretItDoesNotOwn(t *testing.T) {
-	cfg := loadK8s(t) // sample sets kubernetes.imagePullSecret
+	cfg := loadK8s(t) // sample sets image.user/image.pass
+	cfg.K8s.Secrets.ImagePull.Existing = "byo-pull"
 	cfg.Image.User, cfg.Image.Pass = "", ""
 
 	got, err := GenSecrets(cfg)
@@ -450,11 +459,10 @@ func TestGenSecretsSkipsAnImagePullSecretItDoesNotOwn(t *testing.T) {
 }
 
 // TestGenSecretsBuildsAnImagePullSecretUnderTheDerivedName is the other arm: credentials
-// present, no name configured -- the Secret is still rendered, under the derived default
+// present -- the Secret is rendered under the derived name
 // rather than being silently dropped.
 func TestGenSecretsBuildsAnImagePullSecretUnderTheDerivedName(t *testing.T) {
 	cfg := loadK8s(t)
-	cfg.K8s.ImagePullSecret = ""
 
 	got, err := GenSecrets(cfg)
 	if err != nil {

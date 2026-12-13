@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
@@ -30,7 +31,7 @@ import (
 // left unset (Check's "(not configured)" branch); tests that need it set it.
 func ctrCfg(p config.Platform, redundancy string) *config.Config {
 	c := &config.Config{}
-	c.Image.Repo = "solace/solace-pubsub-standard"
+	c.Image.Name = "solace/solace-pubsub-standard"
 	c.Image.Tag = "latest"
 	c.SEMP.AdminPass = "secret-pass"
 	c.Redundancy = config.Redundancy{
@@ -47,28 +48,25 @@ func ctrCfg(p config.Platform, redundancy string) *config.Config {
 	// of the deploy path a real run takes.
 	c.Scaling.MaxConnections = 1000
 	c.Scaling.CPU = "2"
+	// network.mode is stated: an empty one is the engine's bridge network, and these
+	// tests were written against host networking. docker.cli is left empty, which is
+	// docker; podman's program is always podman.
 	switch p {
 	case config.Podman:
-		c.Podman.Command = config.Command{"podman"}
 		// Rootful, as the tests below were written against: the schema default is
 		// rootless now, so a test that wants it sets Rootful = false.
 		c.Podman.Rootful = true
-		c.Podman.Container.Name = "sol-pod"
-		c.Podman.Container.RunUser = "1000:0" // config.RootlessRunUser, which ctrCfg skips deriving
-		c.Podman.Container.Mem = "6898m"
-		c.Podman.Container.DataDir = "/opt/solace/data"
+		c.Podman.Name = "sol-pod"
+		c.Podman.RunAs = "1000:0" // config.RootlessRunUser, which ctrCfg skips deriving
+		c.Podman.Resources.Memory = "6898m"
+		c.Podman.DataDir = "/opt/solace/data"
 		c.Podman.QuadletDir = "/etc/containers/systemd"
-		// No podman.baseDir: it is optional, and deploy and remove DELETE the legacy
-		// bundle file under it (removeLegacyCertBundle) -- so a fixed host path here
-		// would aim every capRunner deploy at a real file. Tests of that clean-up set
-		// it to a t.TempDir().
 		c.Podman.Network.Mode = "host"
 	default:
-		c.Docker.Command = config.Command{"docker"}
-		c.Docker.Container.Name = "solace"
-		c.Docker.Container.RunUser = "0:0"
-		c.Docker.Container.Mem = "6898m"
-		c.Docker.Container.DataDir = "/opt/solace/data"
+		c.Docker.Name = "solace"
+		c.Docker.RunAs = "0:0"
+		c.Docker.Resources.Memory = "6898m"
+		c.Docker.DataDir = "/opt/solace/data"
 		c.Docker.Network.Mode = "host"
 	}
 	return c
@@ -307,23 +305,53 @@ func TestManagerCheckDryRun(t *testing.T) {
 	}
 }
 
-// TestCheckEnvReportsBaseDirOnlyWhenSet: podman.baseDir is optional and consulted
-// only to delete a legacy key file, so the report names it when set, says that is all
-// it does, and leaves it out when unset rather than printing an empty value.
-func TestCheckEnvReportsBaseDirOnlyWhenSet(t *testing.T) {
-	for _, tc := range []struct{ base, want, unwanted string }{
-		{"/srv/solace-base", "baseDir=/srv/solace-base (legacy bundle clean-up only)", ""},
-		{"", "rootful=true quadletDir=/etc/containers/systemd", "baseDir="},
-	} {
-		cfg := ctrCfg(config.Podman, "false")
-		cfg.Podman.BaseDir = tc.base
-		m, buf := newEchoMgr(cfg, config.Podman)
+// TestCheckEnvReportsTheEngineRows: the report names each engine's own settings -- the
+// run user from <platform>.runAs, host or bridge networking (an empty network.mode is
+// the bridge network), podman's rootful and quadlet directory and nothing of the retired
+// podman.baseDir, and on docker the compose command line docker.cli, docker.compose and
+// docker.context make, as the guard passes it, or "(refused)" when the guard refuses it
+// -- never a command line this tool would not run.
+func TestCheckEnvReportsTheEngineRows(t *testing.T) {
+	report := func(cfg *config.Config, p config.Platform) string {
+		m, buf := newEchoMgr(cfg, p)
 		m.CheckEnv()
-		if !strings.Contains(buf.String(), tc.want) {
-			t.Errorf("baseDir=%q: report missing %q:\n%s", tc.base, tc.want, buf.String())
+		return buf.String()
+	}
+	// row is a KV row's value, as KVBlock ends it.
+	row := func(v string) string { return ": " + v + "\n" }
+
+	podman := report(ctrCfg(config.Podman, "false"), config.Podman)
+	for _, want := range []string{"rootful=true quadletDir=/etc/containers/systemd", "1000:0", "host"} {
+		if !strings.Contains(podman, row(want)) {
+			t.Errorf("podman report missing the row %q:\n%s", want, podman)
 		}
-		if tc.unwanted != "" && strings.Contains(buf.String(), tc.unwanted) {
-			t.Errorf("baseDir=%q: report should not carry %q:\n%s", tc.base, tc.unwanted, buf.String())
+	}
+	if strings.Contains(podman, "baseDir") {
+		t.Errorf("podman report still names podman.baseDir:\n%s", podman)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*config.Config)
+		want []string
+	}{
+		{"defaults", func(*config.Config) {}, []string{"compose=docker compose", "0:0", "host"}},
+		{"empty mode is bridge", func(c *config.Config) {
+			c.Docker.Network = envblock.Network{Ports: []string{"18080:8080", "55555:55555"}}
+		}, []string{"bridge ports=2"}},
+		{"context", func(c *config.Config) { c.Docker.Context = "lima-vm" },
+			[]string{"compose=docker --context lima-vm compose"}},
+		{"standalone", func(c *config.Config) { c.Docker.Compose = "standalone" },
+			[]string{"compose=docker-compose"}},
+		{"refused", func(c *config.Config) { c.Docker.CLI = "lima" }, []string{"compose=(refused)"}},
+	} {
+		cfg := ctrCfg(config.Docker, "false")
+		tc.edit(cfg)
+		out := report(cfg, config.Docker)
+		for _, want := range tc.want {
+			if !strings.Contains(out, row(want)) {
+				t.Errorf("%s: docker report missing the row %q:\n%s", tc.name, want, out)
+			}
 		}
 	}
 }
@@ -377,27 +405,6 @@ func TestManagerPrepHostRootlessUsesUnshareChown(t *testing.T) {
 	} else if chmod > chown {
 		t.Errorf("chmod 775 must come before the chown, got chmod at %d and chown at %d:\n%+v",
 			chmod, chown, rr.calls)
-	}
-}
-
-// TestManagerPrepHostLeavesBaseDirAlone: prep used to create podman.baseDir 0700
-// for the server-certificate bundle. The certificate rides podman's secret store
-// now, so a configured baseDir must not make prep create, chmod or chown anything
-// there -- a directory made for a private key that never arrives is just clutter.
-func TestManagerPrepHostLeavesBaseDirAlone(t *testing.T) {
-	cfg := ctrCfg(config.Podman, "false")
-	cfg.Podman.Rootful = false
-	cfg.Podman.BaseDir = "/srv/solace-base"
-	m, rr, _ := newCapMgr(cfg, config.Podman)
-	m.Geteuid = func() int { return 1000 }
-	rr.outFor = healthyRootlessOut(healthyNrOpen)
-	if err := m.PrepHost(context.Background()); err != nil {
-		t.Fatalf("PrepHost: %v", err)
-	}
-	for _, c := range rr.calls {
-		if slices.Contains(c.args, cfg.Podman.BaseDir) {
-			t.Errorf("prep must not touch podman.baseDir any more: %s %v", c.name, c.args)
-		}
 	}
 }
 
@@ -472,11 +479,11 @@ func TestManagerDeployDockerFeedsComposeOnStdin(t *testing.T) {
 }
 
 // TestManagerDockerComposeCommandOverride covers the standalone-binary form: a
-// host without the compose plugin sets docker.compose, and every compose call has
-// to go through it rather than the runtime.
+// host without the compose plugin sets docker.compose: standalone, and every compose
+// call has to go through docker-compose rather than the runtime.
 func TestManagerDockerComposeCommandOverride(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
-	cfg.Docker.Compose = config.Command{"docker-compose"}
+	cfg.Docker.Compose = "standalone"
 	m, rr, _ := newCapMgr(cfg, config.Docker)
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
@@ -1104,7 +1111,7 @@ func TestManagerDeployDockerPassesSecretsAsEnv(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		// Quoted: the secret name derives from container.name, and a name YAML 1.1
+		// Quoted: the secret name derives from docker.name, and a name YAML 1.1
 		// reads as a boolean or number (`yes`, `off`, `0123`) is legal to both
 		// engines, so every identifier scalar in the compose document is quoted.
 		`source: "solace-admin-password"`,
@@ -1687,6 +1694,22 @@ func TestManagerDeletePodmanRemovesSecrets(t *testing.T) {
 	}
 }
 
+// TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret: a tls.certPassphraseEnv
+// whose variable this shell does not hold (a light load leaves the value empty) still
+// names the passphrase secret deploy created, so remove deletes it.
+func TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	cfg.TLS.CertPassphraseEnv = "SOLACE_UTIL_TEST_UNSET_PASSPHRASE"
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-tls-passphrase"}) {
+		t.Errorf("Delete should remove the passphrase secret sol-pod-tls-passphrase:\n%+v", rr.calls)
+	}
+}
+
 func TestManagerDeletePodmanPurgeRootless(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.Rootful = false
@@ -1761,13 +1784,33 @@ func TestManagerDeleteDockerPurgeClearsDataDir(t *testing.T) {
 	}
 }
 
+// TestManagerDeletePurgeRefusesUnsafeDataDir: purgeData re-checks the data dir and does
+// not trust config load. A relative value, a `-delete` value (which find would read
+// as an expression and empty the current directory) and the file system root however
+// it is spelled are refused naming docker.dataDir, and no find runs.
+func TestManagerDeletePurgeRefusesUnsafeDataDir(t *testing.T) {
+	for _, dir := range []string{"data/solace", "-delete", "", "/", "//", "/opt/.."} {
+		cfg := ctrCfg(config.Docker, "false")
+		cfg.Docker.DataDir = dir
+		m, rr, _ := newCapMgr(cfg, config.Docker)
+		err := m.Delete(context.Background(), true)
+		if err == nil || !strings.Contains(err.Error(), "docker.dataDir") {
+			t.Errorf("dataDir %q: want a docker.dataDir refusal, got %v", dir, err)
+		}
+		for _, c := range rr.calls {
+			if c.name == "find" {
+				t.Errorf("dataDir %q: find must not run: %s %v", dir, c.name, c.args)
+			}
+		}
+	}
+}
+
 // TestManagerDeleteDockerNeedsNoComposeFile: a teardown no longer looks for a file on
 // disk or falls back to stop and rm by name. A host that never had a compose file (or
 // whose earlier build's file was deleted) comes down the same way, by the project name in
 // the file rendered now.
 func TestManagerDeleteDockerNeedsNoComposeFile(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
-	cfg.Docker.ComposeFile = filepath.Join(t.TempDir(), "absent.yml") // retired: never read
 	m, rr, _ := newCapMgr(cfg, config.Docker)
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -1776,9 +1819,9 @@ func TestManagerDeleteDockerNeedsNoComposeFile(t *testing.T) {
 		if len(c.args) > 0 && (c.args[0] == "stop" || c.args[0] == "rm") {
 			t.Errorf("Delete must not fall back to stop/rm: %s %v", c.name, c.args)
 		}
-		if slices.Contains(c.args, cfg.Docker.ComposeFile) {
-			t.Errorf("the retired composeFile must not reach any command: %s %v", c.name, c.args)
-		}
+	}
+	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "--project-directory", ".", "down"}) {
+		t.Errorf("Delete should compose down with the file on stdin:\n%+v", rr.calls)
 	}
 }
 
@@ -2179,7 +2222,7 @@ func TestManagerLogsRefusesPrevious(t *testing.T) {
 // Manager over a config with no container name fails before it attaches anything.
 func TestManagerSessionNeedsAContainerName(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
-	cfg.Docker.Container.Name = ""
+	cfg.Docker.Name = ""
 	m, rr, _ := newCapMgr(cfg, config.Docker)
 	if err := m.Shell(context.Background()); err == nil || !strings.Contains(err.Error(), "container name") {
 		t.Fatalf("Shell err = %v, want the missing-name refusal", err)
@@ -2418,7 +2461,7 @@ func TestContainerRunningMatchesNameExactly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := ctrCfg(config.Docker, "false") // container.name is "solace"
+			cfg := ctrCfg(config.Docker, "false") // docker.name is "solace"
 			m, rr, _ := newCapMgr(cfg, config.Docker)
 			rr.out = []byte(tc.listing)
 			got, answered, err := m.containerRunningKnown(context.Background(), []string{"docker"})

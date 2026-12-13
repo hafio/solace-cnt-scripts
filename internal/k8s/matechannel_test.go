@@ -10,15 +10,16 @@ import (
 	"solace/internal/config"
 )
 
-// replSite is a kubernetes-reached replication site, with the cluster carried in the
-// command the way a DR mate in another cluster has to be.
+// replSite is a kubernetes-reached replication site, with the cluster carried in its own
+// cli and context keys the way a DR mate in another cluster has to be.
 func replSite() config.ReplSite {
 	return config.ReplSite{
 		VirtualRouterName: "v:sol-dr",
 		RouterNames:       []string{"sol-dr1"},
 		Endpoints:         []config.ReplEndpoint{{Host: "10.0.1.1", Port: 55443, Transport: config.TransportSSL}},
 		Via: config.ReplVia{Kubernetes: &config.ReplViaKube{
-			Command:   config.Command{"kubectl", "--context", "dr"},
+			CLI:       "kubectl",
+			Context:   "dr",
 			Namespace: "solace-dr",
 			// Deliberately unlike the local deployment's name and namespace: if the
 			// two matched, an assertion that the SITE's values were used could not fail.
@@ -230,11 +231,15 @@ func indexOf(argv []string, want string) int {
 func TestNewMateChannelGuardsTheSiteCommand(t *testing.T) {
 	cfg := replCfg(t)
 	bad := replSite()
-	bad.Via.Kubernetes.Command = config.Command{"curl"}
+	bad.Via.Kubernetes.CLI = "curl"
 	cfg.Replication.Sites[1] = bad
 
-	if _, err := NewMateChannel(&recRunner{}, cfg, bad, nil); err == nil {
+	_, err := NewMateChannel(&recRunner{}, cfg, bad, nil)
+	if err == nil {
 		t.Fatal("a site command outside the kubernetes allowlist must be refused at construction")
+	}
+	if !strings.Contains(err.Error(), "via.kubernetes.cli") {
+		t.Errorf("the refusal should name the key replication.sites[1].via.kubernetes.cli, got: %v", err)
 	}
 }
 
@@ -314,7 +319,7 @@ func TestReadSecretKeyEscapesADottedKey(t *testing.T) {
 
 // TestReadSecretKeyFallsBackToThisClusterCLI proves a SEMP-reached site can still keep
 // its password in a cluster: with no via.kubernetes to borrow a command from, the read
-// uses THIS env file's kubernetes.command.
+// uses THIS env file's cluster command (kubernetes.cli).
 func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 	r := &recRunner{out: []byte("czNjcmV0Cg==")}
 	site := sempSite()
@@ -328,8 +333,12 @@ func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 		t.Error("a site with no via.kubernetes has no cluster command to borrow; " +
 			"the read must fall back to this env file's runtime")
 	}
-	if r.calls[0].name != cfg.K8s.Command.Name() {
-		t.Errorf("read ran %q, want this env file's command %q", r.calls[0].name, cfg.K8s.Command.Name())
+	want, err := cfg.ClusterCommand()
+	if err != nil {
+		t.Fatalf("ClusterCommand: %v", err)
+	}
+	if r.calls[0].name != want.Name() {
+		t.Errorf("read ran %q, want this env file's command %q", r.calls[0].name, want.Name())
 	}
 }
 
@@ -367,7 +376,7 @@ func TestReadSecretKeyRefusesNonBase64(t *testing.T) {
 func TestReadSecretKeyGuardsTheCommand(t *testing.T) {
 	cfg := replCfg(t)
 	bad := replSite()
-	bad.Via.Kubernetes.Command = config.Command{"curl"}
+	bad.Via.Kubernetes.CLI = "curl"
 	cfg.Replication.Sites[1] = bad
 
 	r := &recRunner{out: []byte("czNjcmV0Cg==")}

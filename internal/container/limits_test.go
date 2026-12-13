@@ -363,14 +363,14 @@ func TestCheckLimitsRootlessCoreFloorFollowsTheConfiguredLimit(t *testing.T) {
 	}
 
 	m, rr, _ := limitsMgr(t, config.Podman, true, healthyNrOpen)
-	m.Cfg.Podman.Container.Ulimits.Core = "0"
+	m.Cfg.Podman.Ulimits.Core = "0"
 	rr.outFor = noCoreDumps(rr.outFor)
 	if err := m.checkLimits(context.Background(), true); err != nil {
 		t.Errorf("core 0 asks the user manager for nothing, got: %v", err)
 	}
 
 	m, rr, _ = limitsMgr(t, config.Podman, true, healthyNrOpen)
-	m.Cfg.Podman.Container.Ulimits.Core = "1073741824"
+	m.Cfg.Podman.Ulimits.Core = "1073741824"
 	rr.outFor = noCoreDumps(rr.outFor)
 	err := m.checkLimits(context.Background(), true)
 	if err == nil {
@@ -534,7 +534,7 @@ func TestCheckLimitsRootlessSessionCore(t *testing.T) {
 	for _, want := range []string{
 		"session core is 0, needs infinity", "setrlimit RLIMIT_CORE", pamLimitsDropIn,
 		"solace hard core unlimited", "solace soft core unlimited",
-		"podman.container.ulimits.core to 0 or less", "loginctl terminate-user 1000",
+		"podman.ulimits.core to 0 or less", "loginctl terminate-user 1000",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal should name %q, got: %v", want, err)
@@ -563,11 +563,11 @@ func TestCheckLimitsRootlessSessionCoreFollowsTheConfiguredLimit(t *testing.T) {
 		{"1 GiB on an unlimited session", "1073741824", "unlimited", nil},
 		{"1 GiB on a 1 MiB session", "1073741824", "1048576",
 			[]string{"session core is 1048576, needs 1073741824", "solace hard core 1048576",
-				"podman.container.ulimits.core to 1048576 or less"}},
+				"podman.ulimits.core to 1048576 or less"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, rr, _ := limitsMgr(t, config.Podman, true, healthyNrOpen)
-			m.Cfg.Podman.Container.Ulimits.Core = tc.core
+			m.Cfg.Podman.Ulimits.Core = tc.core
 			healthy := rr.outFor
 			rr.outFor = func(name string, args []string) []byte {
 				if name == "cat" && slices.Contains(args, "/proc/self/limits") {

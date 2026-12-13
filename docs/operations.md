@@ -11,7 +11,15 @@
 Running a broker after the [quick start](../README.md#quick-start): what each phase does,
 what re-deploying and removing actually change, and how to upgrade. For the complete command
 surface see [commands.md](commands.md); for the env file see
-[configuration.md](configuration.md).
+[configuration.md](configuration.md), and for moving a file from an earlier release
+[migration.md](migration.md).
+
+**Which commands read the whole env file.** Only `validate`, `deploy` and `generate` (under
+`broker` and `operator`, and `validate` at the top level) load and check the whole file. Every
+other command -- `status`, `stop`, `start`, `configure`, `perform`, `remove` -- needs only the
+keys it uses: on Kubernetes a broker command needs `kubernetes.name` and `kubernetes.namespace`,
+an operator command neither. See
+[How the file is loaded](configuration.md#how-the-file-is-loaded).
 
 - [Exit codes](#exit-codes)
 - [The preflight](#the-preflight)
@@ -230,7 +238,7 @@ custom resource the cluster does not know how to reconcile.
 `validate`'s report opens with a **Config** section, ahead of Deployment: it states that
 the env file was already accepted -- `config.Load` validates before this report can even
 start building, so reaching the report means it passed; this is not a fresh check running --
-then lists the resolved `kubernetes.ports` as `name=port` pairs behind a leading count (e.g.
+then lists the resolved `kubernetes.service.ports` as `name=port` pairs behind a leading count (e.g.
 `ports (3)`) -- or, when the env file sets none, says the CR omits them and the operator's
 default applies -- so what will actually render into the broker CR is visible
 without deploying or running `broker generate`. Every row in this section is informational
@@ -385,7 +393,7 @@ certificate it was created with until `broker deploy` recreates it, which that d
 because the deploy digest no longer matches. If
 the env file names a Secret it supplies no certificate files for, that Secret is assumed
 managed elsewhere (kubectl, cert-manager) and the command refuses rather than guessing, and
-with a TLS Secret in play -- named in `kubernetes.tlsServerSecret`, or derived as
+with a TLS Secret in play -- named in `kubernetes.secrets.tls.existing`, or derived as
 `<kubernetes.name>-tls` from `tls.cert`/`tls.certKey` -- `--remove` refuses too, since the
 operator would put the certificate straight back; clear those keys and redeploy instead.
 If this env file built that Secret, delete it by hand after the redeploy: once the files are
@@ -452,8 +460,8 @@ passes credentials on stdin as a curl config file so the password never reaches 
 process list or log, and a failed login is reported as a failure of the login itself -- the
 request was made and answered, and the answer was no. On Kubernetes without `semp.adminPass`
 it reads the password from the admin Secret the broker uses -- the referenced
-`kubernetes.adminSecret`, or the operator's generated `<kubernetes.name>-pubsubplus-admin-creds`
--- which needs `get secrets` in the namespace; see
+`kubernetes.secrets.credentials.existing`, or the operator's generated
+`<kubernetes.name>-pubsubplus-admin-creds` -- which needs `get secrets` in the namespace; see
 [The admin Secret](configuration.md#the-admin-secret). `gather-diagnostics` asks the broker
 for one day of history and a readable `.tgz` bundle by default; `--days N` (at least 1, refused
 as a usage error otherwise) widens the history, and `--encrypt` produces the `.tgz.p7m` only
@@ -512,7 +520,7 @@ here. `broker validate` states where they land rather than leaving it to be disc
 
 Two consequences worth knowing:
 
-- **The Secret is separate from `kubernetes.adminSecret`, and must be.** `extraEnvVarsSecret`
+- **The Secret is separate from the credentials Secret, and must be.** `extraEnvVarsSecret`
   is projected with `envFrom`, which turns EVERY key of the Secret it names into an
   environment variable -- pointing it at the credentials Secret would publish the admin and
   monitor passwords too, just to get the extra users in. (Extra `username_<user>_password`
@@ -554,10 +562,14 @@ confirms the redundancy hostnames resolve, and logs in to the configured registr
 creating the engine secrets and writing and starting the artifact.
 
 **The compose project name is declared, not derived.** The generated compose file carries a
-top-level `name:` taken from `docker.container.name`, lowercased with anything outside
-`[a-z0-9_-]` folded to `-`. Without it, compose names the project after the *directory* the
-file happens to sit in, so generating the artifact somewhere else -- or renaming that
-directory -- silently starts a new project and leaves the old containers, network and
+top-level `name:`. Today that is `docker.name`, lowercased with anything outside
+`[a-z0-9_-]` folded to `-`; from step 2 of the shared-module adoption it is `docker.projectName`
+(default `solace-event-brokers`), checked at load already, and **a host deployed under the old
+name needs the old project taken down first** -- see
+[migration.md](migration.md#before-you-start-take-the-old-compose-project-down). Without it,
+compose names the project after the *directory* the file happens to sit in, so generating the
+artifact somewhere else -- or renaming that directory -- silently starts a new project and
+leaves the old containers, network and
 volumes as orphans `docker compose down` can no longer find. Declaring it in the file (rather
 than passing `docker compose -p`) also keeps it visible in `broker generate`, and leaves
 `COMPOSE_PROJECT_NAME` working as an override: compose's own precedence puts that environment
@@ -679,7 +691,7 @@ on each host detects and announces the same role.
 **One host runs one node: this tool does not deploy an HA group onto a single host.** The
 three nodes are meant to fail independently, and a single host is one failure for all of
 them. The layout also cannot be built from one env file: every role on a host gets the same
-`container.name`, and so the same container, quadlet unit or compose project, data directory
+`<docker|podman>.name`, and so the same container, quadlet unit or compose project, data directory
 and secret names -- so deploying a second role on a host that already runs one does not add
 a node, it **replaces** the one that is there (a changed unit, so under the usual restart
 prompt, or at once with `--restart` or `--no-prompt`). With host networking the three would also contend for
@@ -700,10 +712,10 @@ group table every host renders, and no host can fill in another machine's.
 ### Which user the broker runs as
 
 Both artifacts always carry a `-u` equivalent -- quadlet `User=`/`Group=`, compose `user:` --
-so `container.runUser` overrides whatever USER the image declares. The default is chosen by
+so `<docker|podman>.runAs` overrides whatever USER the image declares. The default is chosen by
 platform, and for podman by whether it is rootful (`podman.rootful`, default rootless):
 
-| Deployment | Default `runUser` | Why |
+| Deployment | Default `runAs` | Why |
 | --- | --- | --- |
 | docker | `1000001:0` | the image's own user and group. The engine is privileged, so container uid 0 would be **host root** |
 | podman, rootful | `1000001:0` | same reason |
@@ -730,12 +742,12 @@ source of confusion:
 | uid `1000001` | 1000001 | needs a hand-allocated range |
 | gid `0` | the root group | the invoking user's own primary group -- no subgid needed |
 
-So `runUser: "0:0"` is genuinely safe on rootless (it is just you) and is the setting to
+So `runAs: "0:0"` is genuinely safe on rootless (it is just you) and is the setting to
 reach for if you want the bind-mounted data directory readable from the host without
 `podman unshare`. It needs no subuid allocation at all. The cost is that the broker runs as
 container-root, with no in-container isolation.
 
-Changing `runUser` on an existing deployment changes who owns the data directory. `broker
+Changing `runAs` on an existing deployment changes who owns the data directory. `broker
 deploy` re-chowns it on every run, so a redeploy heals it -- but the broker must be restarted
 to pick the new identity up, and on rootless the host-side ownership moves into the subuid
 range.
@@ -790,10 +802,10 @@ promises:
 | --- | --- | --- |
 | `euid` | rootless (the default): not root. `podman.rootful: true`: root. Root without `rootful: true` is refused, and so is `rootful: true` as an ordinary user | refused before any row is read and before `podman info` runs, exit 2. Re-run as the account the file names -- the rootless user itself, without `sudo` -- or set `podman.rootful: true` and run as root. Rootful is never assumed. Probed as the wrong account every row below would answer about a user the deploy never uses |
 | `user session` | `XDG_RUNTIME_DIR` names a directory that exists (`sh -c 'test -d <dir>'`: exit status 1 is a missing directory, any other failure is a probe that could not run) | you are under `sudo`/`su`/cron, or the user has no session |
-| `id mapping` | `podman info` shows a subuid/subgid range that reaches `container.runUser`; container id 0 is the invoking user and always passes | an administrator allocates or widens it (below), then you run `podman system migrate` |
+| `id mapping` | `podman info` shows a subuid/subgid range that reaches `podman.runAs`; container id 0 is the invoking user and always passes | an administrator allocates or widens it (below), then you run `podman system migrate` |
 | `linger` | `loginctl show-user <uid> --property=Linger` reports `yes` | **`broker deploy` enables it for you**; `validate` reports it, and its refusal names the account and the `loginctl enable-linger` command |
 | `user systemd` | `systemctl --user` answers | `systemctl --user start podman.socket` |
-| `data dir` | `container.dataDir`'s nearest existing parent is writable, or the directory is already writable inside the user namespace | move `dataDir`, or pre-create and chown it |
+| `data dir` | `podman.dataDir`'s nearest existing parent is writable, or the directory is already writable inside the user namespace | move `dataDir`, or pre-create and chown it |
 
 The container's rlimits are checked too, but not here: they bind every engine, so they have
 [a section of their own](#the-limits-the-container-actually-gets).
@@ -821,7 +833,7 @@ setups, or a distribution that has tightened `org.freedesktop.login1.set-self-li
 says so when that happens, and names the administrator's `loginctl enable-linger <user>` as
 the way round it.
 
-**What prep does to the two directories.** `container.dataDir` is created, made `775`, and
+**What prep does to the two directories.** `podman.dataDir` is created, made `775`, and
 then handed to the container with `podman unshare chown`. Both the chmod and the chown run
 **inside the namespace**: on a re-deploy the directory already belongs to that subuid, so a
 host-side `chmod` is refused outright, while inside the namespace you are root either way.
@@ -839,7 +851,7 @@ arrive with **nothing** are worth knowing before you go asking: those made with 
 --system` (a plausible way to create a broker service account), directory accounts from
 LDAP/AD/SSSD, which are not in `/etc/subuid` at all, and accounts predating the distribution
 enabling auto-allocation. The `id mapping` row reports that case as a failure rather than
-skipping it, because podman then maps only container id 0 and every non-zero `runUser`
+skipping it, because podman then maps only container id 0 and every non-zero `runAs`
 becomes unusable with nothing on screen to explain it.
 
 **What to hand an administrator.** The rows that need root print these, naming your account
@@ -880,9 +892,9 @@ LimitCORE=infinity
 <user> soft memlock unlimited
 <user> hard core unlimited
 <user> soft core unlimited
-# (core in KB: with podman.container.ulimits.core lowered to a byte count, that count / 1024)
+# (core in KB: with podman.ulimits.core lowered to a byte count, that count / 1024)
 
-# only if container.dataDir is somewhere this user cannot create
+# only if podman.dataDir is somewhere this user cannot create
 sudo mkdir -p /opt/solace/data && sudo chown <user> /opt/solace/data
 ```
 
@@ -893,16 +905,17 @@ podman system migrate
 ```
 
 `podman system migrate` is what makes a changed subuid range take effect for containers and
-storage that already exist. Setting `podman.container.dataDir` to something under your own
+storage that already exist. Setting `podman.dataDir` to something under your own
 home (`~/solace/data`) removes the third step entirely.
 
 **The quadlet directory.** A rootless unit is written to `$XDG_CONFIG_HOME/containers/systemd`, or
-`$HOME/.config/containers/systemd` when that is unset, unless `podman.quadletDir` says
-otherwise. The directory is worked out when the env file loads, and a relative `XDG_CONFIG_HOME`
-(which podman's generator cannot use either) or a home directory that cannot be resolved stops the
-load with exit 2 instead of writing the unit somewhere systemd never looks. The generator runs
+`$HOME/.config/containers/systemd` when that is unset; a rootful unit goes to
+`/etc/containers/systemd`, and there is no key to move either. The directory is worked out
+when the env file loads, and a relative `XDG_CONFIG_HOME` (which podman's generator cannot use
+either) or a home directory that cannot be resolved stops the load with exit 2 instead of
+writing the unit somewhere systemd never looks. The generator runs
 under the user's systemd manager, so an `XDG_CONFIG_HOME` exported only from a shell profile is
-not seen there: set it for the manager too, or set `podman.quadletDir`.
+not seen there: set it for the manager too.
 
 **The session variables are set for you too.** `systemctl --user` and
 `loginctl` reach the user bus through `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, and
@@ -1026,9 +1039,9 @@ needs the private key and the certificate in ONE file, so this tool builds that 
 `tls.certKey`, then `tls.cert`, then the `tls.cas` chain -- and hands it over like any other
 credential: docker through
 the compose child's environment, podman through its secret store as
-`<container.name>-tls-servercertificate`. Both mount it at `/mnt/certs/server/tls.pem`,
-`0444`, so the broker can read it whatever `runUser` it runs as, root or not. The secret name
-is derived from `container.name`, the same scheme every other secret uses, so two
+`<name>-tls-servercertificate`. Both mount it at `/mnt/certs/server/tls.pem`,
+`0444`, so the broker can read it whatever `runAs` it runs as, root or not. The secret name
+is derived from `<docker|podman>.name`, the same scheme every other secret uses, so two
 deployments on one host collide only if they also share a container name and a unit file,
 which the engine and systemd already refuse; rootful and rootless deployments keep separate
 secret stores.
@@ -1065,10 +1078,8 @@ with no restart at all.
 
 Earlier builds wrote podman's bundle to `<podman.baseDir>/<container.name>-tls-servercertificate.pem`
 instead, `0600` and owned by container root, which the default non-root broker could not
-read. If `podman.baseDir` is still set, `broker deploy` (once the new unit is written) and
-`broker remove` delete that file, and failing to delete it is **fatal**, because it holds the
-private key. Leave `podman.baseDir` set until every podman host has been redeployed once;
-nothing else reads it.
+read. `podman.baseDir` is no longer a key and nothing deletes that file any more: a host that
+still holds one has the private key on disk, so delete it by hand.
 
 **Nothing prints the secret values on a container platform any more.** There used to be a
 renderer that emitted `podman secret create` commands and `export` lines for running compose
@@ -1096,7 +1107,7 @@ mate). The rest of the `redundancy.*`
 table and `redundancy.psk` are consumed earlier, by `broker deploy`, which externalizes the
 key as a secret -- it does not create it, and no command here writes to an env file.
 Container-only knobs live under `docker.*` /
-`podman.*` (runtime, compose invocation, container name, data dir, network mode, rootful).
+`podman.*` (the client keys, container name, data dir, network mode, rootful).
 See a bare `solace-util examples`, or the same text at [env/sample.yaml](../env/sample.yaml).
 
 ## Rendering without applying
@@ -1173,15 +1184,16 @@ container matches the data keys of the equivalent Kubernetes Secret:
 
 | Secret | In-container path | Host-side name |
 | --- | --- | --- |
-| `semp.adminPass` | `/mnt/secrets/username_admin_password` | `<container.name>-admin-password` |
-| `semp.additionalUsers[].password` | `/mnt/secrets/username_<username>_password` | `<container.name>-user-<username>-password` |
-| `redundancy.psk` (HA) | `/mnt/secrets/redundancy_authentication_presharedkey_key` | `<container.name>-redundancy-psk` |
-| `tls.certPassphrase` | `/mnt/secrets/tls_servercertificate_passphrase` | `<container.name>-tls-passphrase` |
-| `tls.cert` + `tls.certKey` (+ `tls.cas`) | `/mnt/certs/server/tls.pem` | `<container.name>-tls-servercertificate` (one file: the key, the certificate, then the chain, each starting on a line of its own) |
+| `semp.adminPass` | `/mnt/secrets/username_admin_password` | `<name>-admin-password` |
+| `semp.additionalUsers[].password` | `/mnt/secrets/username_<username>_password` | `<name>-user-<username>-password` |
+| `redundancy.psk` (HA) | `/mnt/secrets/redundancy_authentication_presharedkey_key` | `<name>-redundancy-psk` |
+| `tls.certPassphrase` | `/mnt/secrets/tls_servercertificate_passphrase` | `<name>-tls-passphrase` |
+| `tls.cert` + `tls.certKey` (+ `tls.cas`) | `/mnt/certs/server/tls.pem` | `<name>-tls-servercertificate` (one file: the key, the certificate, then the chain, each starting on a line of its own) |
 
-The host-side name carries `container.name` (default `solace`) so two brokers on one host
-never share a podman store entry or a compose variable. On Kubernetes the operator mounts
-the credentials Secret itself -- the one this tool builds, the one you reference, or the one
+The host-side name carries `<docker|podman>.name` (default `solace`; `<name>` above) so two
+brokers on one host never share a podman store entry or a compose variable. On Kubernetes the
+operator mounts the credentials Secret itself -- the one this tool builds, the one you
+reference, or the one
 it generates ([The admin Secret](configuration.md#the-admin-secret)) -- so the only data keys
 that matter are `username_admin_password` and `username_monitor_password`.
 
@@ -1199,7 +1211,7 @@ inferred. The operator's image-pull secret is removed either way.
 
 Only the Secrets this tool built are deleted: an admin, TLS or image-pull Secret the env file
 only names stays where it is managed. With neither `semp.adminPass` nor
-`kubernetes.adminSecret`, the admin password lives only in the operator's generated
+`kubernetes.secrets.credentials.existing`, the admin password lives only in the operator's generated
 `<kubernetes.name>-pubsubplus-admin-creds`, which is deleted with the broker while the data
 is kept. `broker remove` says so before it asks, with the command to copy the password: a
 later deploy onto that data needs it, because the broker reads its password only on a fresh
@@ -1237,7 +1249,7 @@ omission, and it cannot lose it by *asking* either: without a terminal to answer
 question, the run fails and names `--no-prompt` rather than proceeding in silence.
 
 On docker and podman the directory `--delete-data` empties is exactly
-`<platform>.container.dataDir`, which is why that key is **required to be an absolute path**
+`<platform>.dataDir`, which is why that key is **required to be an absolute path**
 and is the one host path not resolved against the env file's directory: what a recursive
 delete points at should never move because of where the command was run from
 ([configuration.md](configuration.md#relative-paths-resolve-against-the-env-file-not-the-current-directory)).
@@ -1291,8 +1303,8 @@ runs in this order, stopping at the first step that does not pass:
      Services and the Secrets the operator generates;
    - the Secrets **this env file builds** (the admin, TLS, image-pull and additional-users
      Secrets it owns). A Secret the env file only *names*
-     (`kubernetes.adminSecret`, `kubernetes.tlsServerSecret`, `kubernetes.imagePullSecret`
-     with nothing to build it from) is not owned, so it still counts;
+     (`kubernetes.secrets.<kind>.existing`, with nothing in the file to build it from) is not
+     owned, so it still counts;
    - objects already being deleted (terminating);
    - what Kubernetes itself puts in every namespace -- the `kube-root-ca.crt` ConfigMap, the
      default ServiceAccount and the default ServiceAccount's token Secret (without that, no
@@ -1320,18 +1332,17 @@ merely stays.
 The sequence is: stop the container and remove it (Docker: `compose down`, fed the file
 rendered now on stdin, so there is no compose file to find or leave behind; a compose file an
 earlier build wrote is not read and may be deleted), remove the quadlet unit on podman, remove
-the engine secrets (and, on podman, any legacy certificate file under `podman.baseDir`),
-then ask about the data directory -- whose CONTENTS are what `--delete-data` removes; the
-directory stays. `compose down` needs every secret *defined* but never reads one, so it gets
-placeholders and a certificate that has since moved cannot block a teardown.
+the engine secrets, then ask about the data directory -- whose CONTENTS are what
+`--delete-data` removes; the directory stays. `compose down` needs every secret *defined* but
+never reads one, so it gets placeholders and a certificate that has since moved cannot block a
+teardown.
 
 - Podman's secret store is a real, separate persistence layer -- `broker remove` removes
   every secret `broker deploy` loaded into it as part of removing the container. A secret
   that is already gone is a success, and one that fails to remove only warns -- except the
-  server certificate, `<container.name>-tls-servercertificate`: failing to remove that one
-  is **fatal** (after every other secret has been attempted), and so is failing to delete a
-  legacy certificate file under `podman.baseDir`, because leaving a private key on the host
-  is the worst outcome available.
+  server certificate, `<name>-tls-servercertificate`: failing to remove that one
+  is **fatal** (after every other secret has been attempted), because leaving a private key
+  on the host is the worst outcome available.
 - If `systemctl stop` (Podman) fails, the removal aborts before touching the unit, the
   container, or the data directory -- it continues only when the broker is *confirmed* down:
   systemd reporting `inactive`, `failed` or `unknown`. "Still running" and "could not be
@@ -1854,7 +1865,7 @@ block; `configure` needs none. The key that is present is the mechanism
 
 | `via:` | What it does |
 | --- | --- |
-| `kubernetes` | Runs that site's own cluster CLI (`kubectl --context dr ...`) and drives the broker CLI in its primary pod, exactly as this tool drives a local one. The command goes through the same allowlist as `kubernetes.command` |
+| `kubernetes` | Runs that site's own cluster CLI (`kubectl --context dr ...`) and drives the broker CLI in its primary pod, exactly as this tool drives a local one. The client keys (`cli`, `contextFile`, `context`) go through the same allowlist as `kubernetes.cli` |
 | `semp` | Posts SEMP v1 requests, with `curl` exec'd inside THIS broker's own container -- so it needs no second kubeconfig and no new binary on your machine. The password is the MATE's admin password, never this deployment's |
 
 The SEMP leg has one advantage worth knowing when a run is being debugged: a SEMP reply
@@ -1886,10 +1897,10 @@ solace-util broker deploy -e dev.yaml
 pods itself (monitor, then backup, then the active node). Any CR change does the same, and one
 can arrive with an upgrade of this tool rather than an edit: an env file with no
 `semp.monitorPass` now omits `spec.monitoringCredentialsSecret`, and one that sets
-`semp.adminPass` without `kubernetes.adminSecret` now derives `<kubernetes.name>-admin` instead
-of `solace-admin-secret`. Either way the first deploy after upgrading rolls the pods -- see
-[Secrets](configuration.md#secrets) and [The admin Secret](configuration.md#the-admin-secret).
-
+`semp.adminPass` now always builds `<kubernetes.name>-admin` instead of the Secret a
+`kubernetes.adminSecret` named (default `solace-admin-secret`). Either way the first deploy
+after upgrading rolls the pods -- see [Secrets](configuration.md#secrets) and [The admin
+Secret](configuration.md#the-admin-secret).
 **Kubernetes, `updateStrategy: manualPodRestart`**
 
 ```
@@ -1926,7 +1937,7 @@ group, upgrade the monitor and backup before the primary.
 Both container artifacts ask the engine for a fixed `nofile` limit of `2448:1048576`,
 `memlock` unlimited and `2g` of `/dev/shm` -- none of it configurable, since it is what a
 Solace broker needs -- plus `core` unlimited by default, the one limit
-`<docker|podman>.container.ulimits.core` can lower. `validate` and the first step of
+`<docker|podman>.ulimits.core` can lower. `validate` and the first step of
 `broker deploy` check the host can grant them.
 
 `--ulimit` is only a REQUEST. What the engine may actually set depends on the privilege it
@@ -2021,7 +2032,7 @@ error: session core is 0, needs infinity: podman exec, and so every command run 
   Create /etc/security/limits.d/99-solace.conf as root:
     solace hard core unlimited
     solace soft core unlimited
-  Or, to keep core dumps limited, set podman.container.ulimits.core to 0 or less and run broker deploy again
+  Or, to keep core dumps limited, set podman.ulimits.core to 0 or less and run broker deploy again
   Then run: sudo loginctl terminate-user 1000
 ```
 
@@ -2108,10 +2119,10 @@ any of these cases. See [Data replication](#data-replication).
 
 ### A wrapper runtime is refused
 
-`kubernetes.command`, `docker.command`, `podman.command` and `docker.compose` accept only an
-allowlisted bare binary name. A wrapper such as `microk8s kubectl` or `lima nerdctl` needs
-`--allow-command <name>` on the invocation -- see
-[The command fields are executable content](configuration.md#the-command-fields-are-executable-content).
+`kubernetes.cli` takes `kubectl` or `oc` and `docker.cli` takes `docker`; no key takes a
+wrapper such as `microk8s kubectl` or `lima nerdctl`. Put a `kubectl` or `docker` on `PATH`
+that runs it -- see
+[The client keys are executable content](configuration.md#the-client-keys-are-executable-content).
 
 ### Forbidden: cannot list deployments at the cluster scope
 

@@ -7,9 +7,9 @@ redundancy:
   enabled: "true"
 
 image:
-  repo: solace-pubsub-standard
-  tag: latest
   registry: localhost
+  name: solace-pubsub-standard
+  tag: latest
   user: docker-user
   pass: docker-pass
 
@@ -21,7 +21,7 @@ tls:
   cert: "/path/to/tls.crt"
   certKey: "/path/to/tls.key"
   cas:
-    - "/path/to/ca/cert"
+  - "/path/to/ca/cert"
 
 scaling:
   maxConnections: 100
@@ -41,23 +41,22 @@ broker:
       CERT_NAME: "/path/to/domain/ca/cert.crt"
 
 kubernetes:
-  command: "kubectl --kubeconfig /home/localadmin/.kubeconfig-dev"
+  cli: kubectl
+  contextFile: "/home/localadmin/.kubeconfig-dev"
   name: solace-broker
   namespace: solace-namespace
-  adminSecret: solace-cli-secret
-  tlsServerSecret: solace-tls-secret
-  imagePullSecret: registry-pull-secret
   updateStrategy: automatedRolling
   storage:
     class: solace-storage-class
     msgNodeSize: "16100Mi"
     monNodeSize: "2300Mi"
-  msgNode:
-    mem: "3410Mi"
+  resources:
+    memory: "3410Mi"
   operator:
-    cpu: "500m"
-    mem: "512Mi"
+    resources:
+      cpu: "500m"
+      memory: "512Mi"
   placement:
     antiAffinityNamespaces:
-      - solace-namespace
+    - solace-namespace
     antiAffinityWeight: 100

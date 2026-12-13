@@ -35,9 +35,9 @@ only own the first, which is what this document is about.
 | 1 | Deny extended privileges | `privileged: false`, `cap_drop: [ALL]`, bridge networking unless host is asked for | `DropCapability=all`, the engine's private network (bridge rootful, pasta or slirp4netns rootless) unless host is asked for; there is no `Privileged=` key, so never widen | operator's job | audit greps 2 and 3 find the negatives, 4 finds nothing, 5 finds only asked-for host networking |
 | 2 | Deny privilege escalation | `security_opt: no-new-privileges=true` | `NoNewPrivileges=true` | operator's job (`allowPrivilegeEscalation: false` in a raw pod spec) | grep 1 finds it in every container artifact |
 | 3 | Run as a non-root identity | `user:` always emitted | `User=` always emitted, `Group=` whenever the run user carries a gid | non-zero `runAsUser`/`runAsGroup`/`fsGroup`, or unset where the operator or an SCC assigns them | grep 7 finds an identity in every artifact, never uid 0 on a privileged engine, and grep 10 finds SCC handling where OpenShift is a target |
-| 4 | Bind only non-root ports | published ports are the operator's own list, passed through | same | `kubernetes.ports` passed through, or the operator's default Service ports (8008/1443/1943 among them) when unset | grep 8 finds none of 80, 443 or 843 |
+| 4 | Bind only non-root ports | published ports are the operator's own list, passed through | same | `kubernetes.service.ports` passed through, or the operator's default Service ports (8008/1443/1943 among them) when unset | grep 8 finds none of 80, 443 or 843 |
 | 5 | Hand secrets over as files | engine secret, absolute target | engine secret, absolute target | Kubernetes Secrets | grep 9 finds a `*filepath` for every sensitive setting |
-| 6 | Narrow the filesystem | private key as a secret, never a bind mount; read-only root not supported | same | read-only root not supported (`readOnlyRootFilesystem` is refused) | grep 6 finds nothing |
+| 6 | Narrow the filesystem | private key as a secret, never a bind mount; read-only root not supported | same | read-only root not supported (`readOnlyRootFilesystem` is an unknown key) | grep 6 finds nothing |
 | 7 | State the setting, do not inherit it | emit it, pin it with a golden | same | emit what the CR carries and pin it; document the operator's hardcodes and pin the operator version | a golden per emitted setting, and a test forbidding every widening token |
 | 8 | Document the version floor each setting needs | compose release per key | podman release per quadlet key | bundled operator version, and broker release per CR field | every floor has a row saying whether anything enforces it |
 
@@ -74,9 +74,9 @@ own private network -- a bridge on docker and rootful podman; rootless podman's 
 pasta, or slirp4netns before podman 5.0 -- publish only the ports the operator lists, and
 render host networking only when the operator asks for it, so the choice is visible in the
 artifact (rule 7). This tool
-defaults `network.mode` to `bridge` and passes `network.ports` through as written, so an empty
-list publishes nothing -- and an HA member on bridge must list its redundancy and SEMP ports
-itself.
+treats an unset `network.mode` as `bridge` (no default is filled) and passes `network.ports`
+through with both sides of each entry written, so an empty list publishes nothing -- and an
+HA member on bridge must list its redundancy and SEMP ports itself.
 
 The Solace `PubSubPlusEventBroker` CRD exposes no `privileged` field, so a tool rendering
 that CR cannot state this rule either way. The operator hardcodes `privileged: false` plus
@@ -167,7 +167,7 @@ Plaintext SEMP is 8080 and needs no change. A tool does not usually choose these
 broker image does -- so the tool's job is to make sure every port list it emits (a published
 list in bridge mode, a Kubernetes Service list the env file sets, a health check, its own
 SEMP client) names the same set, and that 80, 443 and 843 appear nowhere. With
-`kubernetes.ports` unset the CR carries no list at all and the operator's own default names
+`kubernetes.service.ports` unset the CR carries no list at all and the operator's own default names
 the Service ports. Under host networking nothing is published
 at all and the image's listeners bind directly on the host, which is worth saying out loud in
 the documentation, because it means the port rule is satisfied by the image and not by you --
@@ -237,8 +237,10 @@ A read-only root filesystem is the strongest form of this rule: only the data di
 whatever scratch paths the broker writes, stay writable. The broker accepts one from 10.9 (the
 floor the operator's CRD states for `readOnlyRootFilesystem`), but **this tool does not support
 it on any platform yet**. Nothing it renders asks for one, and
-`kubernetes.containerSecurity.readOnlyRootFilesystem` is refused by name, so no env file can
-believe it is in effect. Turning it on needs the paths the broker writes outside its data
+`kubernetes.containerSecurity.readOnlyRootFilesystem` is an unknown key, and the docker and
+podman `readOnlyRoot` key defaults to `false`. The key is checked at load now, but it is
+applied only from step 2 of the adoption round, so no env file can believe it is in effect.
+Turning it on needs the paths the broker writes outside its data
 directory established per engine -- docker gives a read-only container no writable scratch
 space of its own -- and proven against a running broker. Until then the root stays writable,
 and the sixth audit grep proves nothing asks otherwise.

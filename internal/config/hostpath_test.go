@@ -122,7 +122,7 @@ func TestCheckHostPathRejects(t *testing.T) {
 		{"~/certs/tls.crt", "not loaded from a file"},
 		{`~\certs\tls.crt`, "not loaded from a file"},
 		// The unsupported ~user form is refused BY NAME at expand time
-		// (TestExpandTilde); reaching this gate it is just another leading tilde.
+		// (TestExpandHomePathsTildeForms); reaching this gate it is just another leading tilde.
 		{"~bob/certs", "not loaded from a file"},
 		// A raw byte that is not UTF-8 would reach compose.Quote as a volume entry
 		// and come out as a different code point; refused first, before the rune checks
@@ -145,9 +145,20 @@ func TestCheckHostPathRejects(t *testing.T) {
 	}
 }
 
-// TestExpandTilde covers expandTilde directly: a home-directory seam so no case
-// depends on the environment the test happens to run in.
-func TestExpandTilde(t *testing.T) {
+// expandOne runs expandHomePaths over a config holding only tls.cert = in, with home as the
+// home-directory seam, so no case depends on the environment the test happens to run in.
+func expandOne(in string, home func() (string, error)) (string, error) {
+	c := &Config{homeDir: home}
+	c.TLS.Cert = in
+	err := c.expandHomePaths()
+	return c.TLS.Cert, err
+}
+
+// TestExpandHomePathsTildeForms covers the forms of a leading tilde that tilde.Expand
+// answers through expandHomePaths, and the three refusals: another user's home, a home
+// directory that cannot be resolved, and one that holds whitespace or nothing. A refusal
+// names the key and never the path, which may be a secret pasted into the wrong key.
+func TestExpandHomePathsTildeForms(t *testing.T) {
 	home := func() (string, error) { return "/home/op", nil }
 
 	accept := []struct{ in, want string }{
@@ -157,56 +168,88 @@ func TestExpandTilde(t *testing.T) {
 		{"~/certs/tls.crt", "/home/op/certs/tls.crt"},
 		// The backslash form, normalised to forward slashes -- and this row asserts
 		// the SAME answer on both operating systems, which is the whole point of it.
-		// expandTilde used filepath.ToSlash here, which rewrites only the separator
-		// of the OS running: identity on Linux. So this row passed on Windows and
-		// failed on Linux CI with "/home/op\\certs\\tls.crt", where that entire
-		// value is one filename. The env file it came from is authored on one OS and
-		// run on the other routinely, so one answer is the requirement.
+		// The env file is authored on one OS and run on the other routinely, so one
+		// answer is the requirement.
 		{`~\certs\tls.crt`, "/home/op/certs/tls.crt"},
 		// An embedded tilde -- an 8.3 short name -- is not a LEADING one and must
 		// survive completely untouched, backslashes included.
 		{`C:\Users\RUNNER~1\AppData\Local\Temp`, `C:\Users\RUNNER~1\AppData\Local\Temp`},
 	}
 	for _, tc := range accept {
-		got, err := expandTilde(tc.in, home)
+		got, err := expandOne(tc.in, home)
 		if err != nil {
-			t.Errorf("expandTilde(%q) = %v, want accepted", tc.in, err)
+			t.Errorf("expandOne(%q) = %v, want accepted", tc.in, err)
 			continue
 		}
 		if got != tc.want {
-			t.Errorf("expandTilde(%q) = %q, want %q", tc.in, got, tc.want)
+			t.Errorf("expandOne(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 
+	t.Run("a value with no leading tilde never asks for the home directory", func(t *testing.T) {
+		asked := func() (string, error) {
+			t.Error("the home directory was asked for a value with no leading tilde")
+			return "", nil
+		}
+		if _, err := expandOne("certs/tls.crt", asked); err != nil {
+			t.Errorf("expandOne = %v, want accepted", err)
+		}
+	})
+
 	t.Run("another user's home is refused, not guessed at", func(t *testing.T) {
-		_, err := expandTilde("~bob/certs", home)
+		_, err := expandOne("~bob/certs", home)
 		if err == nil {
 			t.Fatal("~bob/certs must be refused: this tool has no notion of another account's home")
 		}
-		if !strings.Contains(err.Error(), "another user's home") {
-			t.Errorf("error %q must say why, not just that it failed", err)
+		for _, want := range []string{"tls.cert", "another account's home"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must contain %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "bob") {
+			t.Errorf("error %q must not show the path", err)
 		}
 	})
 
 	t.Run("an unresolvable home directory is an error", func(t *testing.T) {
 		broken := func() (string, error) { return "", fmt.Errorf("no HOME set") }
-		if _, err := expandTilde("~/certs", broken); err == nil {
-			t.Error("an unresolvable home directory must fail rather than silently keep the literal ~")
+		_, err := expandOne("~/secret-dir", broken)
+		if err == nil {
+			t.Fatal("an unresolvable home directory must fail rather than silently keep the literal ~")
+		}
+		for _, want := range []string{"tls.cert", "no HOME set"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must contain %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "secret-dir") {
+			t.Errorf("error %q must not show the path", err)
+		}
+	})
+
+	t.Run("an empty home directory is refused", func(t *testing.T) {
+		empty := func() (string, error) { return "  ", nil }
+		_, err := expandOne("~/certs", empty)
+		if err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Errorf("expandOne with an empty home = %v, want the empty-home refusal", err)
 		}
 	})
 
 	t.Run("a home directory containing whitespace is refused", func(t *testing.T) {
-		// The real-world case: a Windows home like C:\Users\John Smith. The
-		// charset gate already ran on the literal "~/certs" (which has no
-		// space), so the expanded value has to be re-checked here or the space
-		// would reach a compose/quadlet mount line this tool cannot delimit.
+		// The real-world case: a Windows home like C:\Users\John Smith. The expanded
+		// value would reach a compose/quadlet mount line this tool cannot delimit.
 		spaced := func() (string, error) { return `C:\Users\John Smith`, nil }
-		_, err := expandTilde("~/certs", spaced)
+		_, err := expandOne("~/secret-dir", spaced)
 		if err == nil {
 			t.Fatal("an expanded value containing whitespace must be refused")
 		}
-		if !strings.Contains(err.Error(), "whitespace") {
-			t.Errorf("error %q must say why", err)
+		for _, want := range []string{"tls.cert", "whitespace"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must contain %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "secret-dir") {
+			t.Errorf("error %q must not show the path", err)
 		}
 	})
 }
@@ -238,6 +281,46 @@ func TestIsAbsHostPath(t *testing.T) {
 		if IsAbsHostPath(p) {
 			t.Errorf("IsAbsHostPath(%q) = true, want false", p)
 		}
+	}
+}
+
+// TestSafeDataDir: the data directory remove --delete-data empties with find is an
+// absolute path below the file system root however that is spelled, and takes a Windows
+// form -- a drive letter with its separator, a leading '\' -- only on Windows. Both
+// answers are asked on every OS through safeDataDir.
+func TestSafeDataDir(t *testing.T) {
+	for _, tc := range []struct {
+		dir            string
+		linux, windows bool
+	}{
+		{"/opt/solace/data", true, true},
+		{"/srv/a/../data", true, true},
+		{"/", false, false},
+		{"//", false, false},
+		{"/opt/..", false, false},
+		{"/./", false, false},
+		{"", false, false},
+		{"data/solace", false, false},
+		{"-delete", false, false},
+		{"a:x", false, false},
+		{"C:", false, false},
+		{"C:/", false, false},
+		{`C:\`, false, false},
+		{`\`, false, false},
+		{`C:\solace\data`, false, true},
+		{"C:/solace/data", false, true},
+		{`\opt\data`, false, true},
+		{`\\server\share\data`, false, true},
+	} {
+		if got := safeDataDir(tc.dir, false); got != tc.linux {
+			t.Errorf("safeDataDir(%q) off Windows = %v, want %v", tc.dir, got, tc.linux)
+		}
+		if got := safeDataDir(tc.dir, true); got != tc.windows {
+			t.Errorf("safeDataDir(%q) on Windows = %v, want %v", tc.dir, got, tc.windows)
+		}
+	}
+	if SafeDataDir("/") || !SafeDataDir("/opt/solace/data") {
+		t.Error("SafeDataDir must refuse / and accept /opt/solace/data on every OS")
 	}
 }
 
@@ -281,7 +364,8 @@ func TestHasPathSeparator(t *testing.T) {
 }
 
 // TestValidateHostPathsChecksEveryPlatformsFields walks each platform and asserts
-// the gate actually fires for every field it is supposed to cover. It uses a
+// the gate actually fires for every field it is supposed to cover. (kubernetes.contextFile
+// is gated by the module's own check, TestKubernetesContextFileIsGated.) It uses a
 // character the path charset refuses ('$') so a failure can only come from
 // CheckHostPath, and it sets one field at a time so a message naming the wrong
 // field is caught rather than being masked by a neighbour.
@@ -298,12 +382,10 @@ func TestValidateHostPathsChecksEveryPlatformsFields(t *testing.T) {
 			"broker.domainCerts.files[ca]": func(c *Config) { c.Broker.DomainCerts.Files = map[string]string{"ca": "certs$x.pem"} },
 		},
 		Docker: {
-			"docker.container.dataDir": func(c *Config) { c.Docker.Container.DataDir = "/opt/sol$ace" },
+			"docker.dataDir": func(c *Config) { c.Docker.DataDir = "/opt/sol$ace" },
 		},
 		Podman: {
-			"podman.quadletDir":        func(c *Config) { c.Podman.QuadletDir = "/etc/quad$let" },
-			"podman.baseDir":           func(c *Config) { c.Podman.BaseDir = "/opt/base$dir" },
-			"podman.container.dataDir": func(c *Config) { c.Podman.Container.DataDir = "/opt/sol$ace" },
+			"podman.dataDir": func(c *Config) { c.Podman.DataDir = "/opt/sol$ace" },
 		},
 	}
 	for p, fields := range perPlatform {
@@ -324,8 +406,8 @@ func TestValidateHostPathsChecksEveryPlatformsFields(t *testing.T) {
 
 // TestValidateHostPathsMatchesTheRebaseList is the drift test between the two
 // halves of the host-path story: a field that is rebased must also be gated. The
-// reverse is allowed and deliberate -- podman.quadletDir is gated but never
-// rebased, because the unit has to live where systemd scans.
+// reverse is allowed and deliberate -- <platform>.dataDir is gated but never
+// rebased, because it is required absolute instead.
 func TestValidateHostPathsMatchesTheRebaseList(t *testing.T) {
 	for _, p := range Platforms() {
 		// Every rebased field, given a value the gate refuses, must make
@@ -418,74 +500,91 @@ func TestRebaseIsANoOpWithoutABaseDir(t *testing.T) {
 	}
 }
 
-// TestQuadletDirAndDataDirAreNotRebased pins the two deliberate exclusions, each
-// for its own reason: the unit must live where systemd scans, and the data dir is
-// what a recursive delete points at.
-func TestQuadletDirAndDataDirAreNotRebased(t *testing.T) {
+// TestQuadletDirDataDirsAndContextFilesAreNotRebased pins the deliberate exclusions, each
+// for its own reason: the unit must live where systemd scans, the data dir is what a
+// recursive delete points at, and a kubeconfig file is read by the cluster CLI, which
+// resolves a relative one against the working directory as it always has.
+func TestQuadletDirDataDirsAndContextFilesAreNotRebased(t *testing.T) {
 	c := guardConfig(Podman)
 	c.baseDir = filepath.FromSlash("/srv/solace/env")
 	c.Podman.QuadletDir = "relative/quadlet"
-	c.Podman.Container.DataDir = "relative/data"
-	c.Podman.BaseDir = "relative/base"
+	c.Podman.DataDir = "relative/data"
+	c.Docker.DataDir = "relative/docker-data"
+	c.K8s.ContextFile = "relative/kubeconfig"
+	c.Replication.Sites = []ReplSite{{
+		VirtualRouterName: "v:dr",
+		Via:               ReplVia{Kubernetes: &ReplViaKube{ContextFile: "relative/dr-kubeconfig"}},
+	}}
 	c.rebaseHostPaths()
 	if c.Podman.QuadletDir != "relative/quadlet" {
-		t.Errorf("podman.quadletDir must not be rebased, got %q: systemd only reads its own scan "+
+		t.Errorf("podman quadlet directory must not be rebased, got %q: systemd only reads its own scan "+
 			"directories, so resolving a relative value would invent a location it never reads", c.Podman.QuadletDir)
 	}
-	if c.Podman.Container.DataDir != "relative/data" {
-		t.Errorf("container.dataDir must not be rebased, got %q: it is required absolute instead, because it "+
-			"is the target of `remove broker --delete-data`", c.Podman.Container.DataDir)
+	if c.Podman.DataDir != "relative/data" {
+		t.Errorf("podman.dataDir must not be rebased, got %q: it is required absolute instead, because it "+
+			"is the target of `remove broker --delete-data`", c.Podman.DataDir)
 	}
-	if c.Podman.BaseDir != "relative/base" {
-		t.Errorf("podman.baseDir must not be rebased, got %q: it is required absolute instead, because it "+
-			"receives a file holding a private key and resolving a relative value would invent a location "+
-			"for that key the operator never named", c.Podman.BaseDir)
+	if c.Docker.DataDir != "relative/docker-data" {
+		t.Errorf("docker.dataDir must not be rebased, got %q: it is required absolute instead", c.Docker.DataDir)
+	}
+	if c.K8s.ContextFile != "relative/kubeconfig" {
+		t.Errorf("kubernetes.contextFile must not be rebased, got %q: the cluster CLI resolves it against "+
+			"the working directory", c.K8s.ContextFile)
+	}
+	if got := c.Replication.Sites[0].Via.Kubernetes.ContextFile; got != "relative/dr-kubeconfig" {
+		t.Errorf("a site's via.kubernetes.contextFile must not be rebased, got %q", got)
 	}
 }
 
-// TestPodmanBaseDirIsOptionalButAbsolute pins podman.baseDir's reduced role. Nothing
-// is written there any more -- the server certificate rides podman's secret store --
-// so an unset value validates. A SET one is still held absolute rather than rebased:
-// deploy and remove delete the legacy bundle file under it, and a relative value
-// would aim that delete at whatever directory the command ran from.
-func TestPodmanBaseDirIsOptionalButAbsolute(t *testing.T) {
-	c := guardConfig(Podman)
-	c.Podman.BaseDir = ""
-	if err := c.Validate(Podman); err != nil {
-		t.Errorf("an unset podman.baseDir must validate: nothing reads it but the legacy clean-up: %v", err)
-	}
-
-	// Relative is refused, and the message says why rather than only that it is invalid.
-	for _, bad := range []string{"solace", "relative/base", "./base"} {
-		c := guardConfig(Podman)
-		c.Podman.BaseDir = bad
-		err := c.Validate(Podman)
+// TestKubernetesContextFileIsGated: kubernetes.contextFile is a host path the module's own
+// check holds to the path charset (a '$' would be read by compose and a quadlet unit), on
+// the full check and on the light check every other command runs, naming the key.
+func TestKubernetesContextFileIsGated(t *testing.T) {
+	c := guardConfig(K8s)
+	c.K8s.ContextFile = "kube/$config"
+	for name, check := range map[string]func(*Config, Platform) error{
+		"Validate":      (*Config).Validate,
+		"ValidateLight": (*Config).ValidateLight,
+	} {
+		err := check(c, K8s)
 		if err == nil {
-			t.Errorf("podman.baseDir %q must be refused", bad)
+			t.Errorf("%s accepted a '$' in kubernetes.contextFile", name)
 			continue
 		}
-		for _, want := range []string{"podman.baseDir", "absolute", "delete"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("podman.baseDir %q error %q must say %q: a relative value aims a delete somewhere "+
-					"unnamed", bad, err, want)
+		if !strings.Contains(err.Error(), "kubernetes.contextFile") {
+			t.Errorf("%s error %q must name the key", name, err)
+		}
+	}
+}
+
+// TestRetiredContainerPathKeysAreUnknown: the keys of the old container sub-block and the
+// podman directories that are derived now are unknown keys, refused by their full path.
+// podman.baseDir held nothing since the certificate rode podman's secret store, and
+// podman.quadletDir follows from podman.rootful.
+func TestRetiredContainerPathKeysAreUnknown(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"podman.baseDir", "podman:\n  baseDir: /opt/solace\n", "the key podman.baseDir is not one this tool reads"},
+		{"podman.quadletDir", "podman:\n  quadletDir: /etc/containers/systemd\n",
+			"the key podman.quadletDir is not one this tool reads"},
+		{"docker.container", "docker:\n  container:\n    dataDir: /opt/solace/data\n",
+			"the key docker.container is not one this tool reads"},
+		{"podman.container", "podman:\n  container:\n    name: solace\n",
+			"the key podman.container is not one this tool reads"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeStrict([]byte(tc.doc))
+			if err == nil {
+				t.Fatalf("%s decoded; it is not a key of this schema", tc.name)
 			}
-		}
-	}
-
-	// Absolute is accepted, in both spellings a real env file might use.
-	for _, good := range []string{"/opt/solace", "/etc/solace"} {
-		c := guardConfig(Podman)
-		c.Podman.BaseDir = good
-		if err := c.Validate(Podman); err != nil {
-			t.Errorf("podman.baseDir %q must be accepted: %v", good, err)
-		}
-	}
-
-	// Docker never looks at it, set or not.
-	d := guardConfig(Docker)
-	d.Podman.BaseDir = "relative/base"
-	if err := d.Validate(Docker); err != nil {
-		t.Errorf("docker must not police podman.baseDir: %v", err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -502,9 +601,9 @@ func TestDataDirMustBeAbsolute(t *testing.T) {
 		for _, bad := range []string{"data", "relative/data", "./data"} {
 			c := guardConfig(p)
 			if p == Docker {
-				c.Docker.Container.DataDir = bad
+				c.Docker.DataDir = bad
 			} else {
-				c.Podman.Container.DataDir = bad
+				c.Podman.DataDir = bad
 			}
 			err := c.Validate(p)
 			if err == nil {
@@ -523,23 +622,17 @@ func TestDataDirMustBeAbsolute(t *testing.T) {
 	}
 }
 
-// TestContainerHostDirsExpandATilde replaces TestContainerHostPathsRefuseATilde, which
-// pinned an exclusion that is gone. podman.quadletDir, podman.baseDir and
-// <platform>.container.dataDir were the three fields expandHomePaths deliberately skipped,
-// on the argument that they name a path on the machine running the CONTAINER while
-// os.UserHomeDir answers for the machine running this TOOL -- so a leading '~' in one had
-// to be refused by a check of its own (checkContainerHostPath). hostpath.go carries the
-// evidence that the premise is wrong: this process writes the quadlet unit and the
-// certificate bundle itself (os.WriteFile / os.Remove) and creates, chowns and `rm -rf`s
-// the data dir through local subprocesses, and the rootless quadletDir DEFAULT is already
-// built from os.UserHomeDir. So they expand like every other path key, and the per-field
-// refusal went with the exception it existed for.
+// TestContainerDataDirsExpandATilde replaces TestContainerHostDirsExpandATilde, which also
+// pinned podman.quadletDir and podman.baseDir: the first is derived from podman.rootful now
+// (resolveQuadletDir) and the second is gone. <platform>.dataDir names a path on the machine
+// running the TOOL -- this process creates, chowns and `rm -rf`s it through local
+// subprocesses -- so it expands like every other path key.
 //
-// Two things are pinned per field, and the second is what forced load.go's ordering
-// change: the value expands, and the EXPANDED value then satisfies Validate's own
-// absoluteness requirement. `dataDir: ~/solace/data` is not absolute by IsAbsHostPath, so
-// a Validate that ran first refused it before anything could expand it.
-func TestContainerHostDirsExpandATilde(t *testing.T) {
+// Two things are pinned per field, and the second is what forced load.go's ordering: the
+// value expands, and the EXPANDED value then satisfies Validate's own absoluteness
+// requirement. `dataDir: ~/solace/data` is not absolute by IsAbsHostPath, so a Validate that
+// ran first refused it before anything could expand it.
+func TestContainerDataDirsExpandATilde(t *testing.T) {
 	const home = "/home/op"
 	for _, tc := range []struct {
 		field string
@@ -547,18 +640,12 @@ func TestContainerHostDirsExpandATilde(t *testing.T) {
 		set   func(*Config)
 		get   func(*Config) string
 	}{
-		{"podman.quadletDir", Podman,
-			func(c *Config) { c.Podman.QuadletDir = "~/quadlets" },
-			func(c *Config) string { return c.Podman.QuadletDir }},
-		{"podman.baseDir", Podman,
-			func(c *Config) { c.Podman.BaseDir = "~/solace" },
-			func(c *Config) string { return c.Podman.BaseDir }},
-		{"podman.container.dataDir", Podman,
-			func(c *Config) { c.Podman.Container.DataDir = "~/solace/data" },
-			func(c *Config) string { return c.Podman.Container.DataDir }},
-		{"docker.container.dataDir", Docker,
-			func(c *Config) { c.Docker.Container.DataDir = "~/solace/data" },
-			func(c *Config) string { return c.Docker.Container.DataDir }},
+		{"podman.dataDir", Podman,
+			func(c *Config) { c.Podman.DataDir = "~/solace/data" },
+			func(c *Config) string { return c.Podman.DataDir }},
+		{"docker.dataDir", Docker,
+			func(c *Config) { c.Docker.DataDir = "~/solace/data" },
+			func(c *Config) string { return c.Docker.DataDir }},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			c := guardConfig(tc.p)
@@ -588,20 +675,19 @@ func TestContainerHostDirsExpandATilde(t *testing.T) {
 		})
 	}
 	// And the fail-closed half, for these fields like every other: a Config that never
-	// went through the expansion pass is refused by CheckHostPath ITSELF -- one rule and
-	// one gate now, which is what deleting checkContainerHostPath bought.
+	// went through the expansion pass is refused by CheckHostPath ITSELF.
 	c := guardConfig(Podman)
-	c.Podman.QuadletDir = "~/quadlets"
+	c.Podman.DataDir = "~/solace/data"
 	err := c.validateHostPaths(Podman)
 	if err == nil {
 		t.Fatal("an unexpanded leading '~' must still be refused, not left as a literal segment " +
 			"for a quadlet Volume= line")
 	}
-	if !strings.Contains(err.Error(), "podman.quadletDir") {
+	if !strings.Contains(err.Error(), "podman.dataDir") {
 		t.Errorf("error %q must name the field", err)
 	}
 	if !strings.Contains(err.Error(), "not loaded from a file") {
-		t.Errorf("error %q must say what a surviving '~' actually means now (the Config did not "+
+		t.Errorf("error %q must say what a surviving '~' actually means (the Config did not "+
 			"come through Load), not that the field is unexpandable", err)
 	}
 }
@@ -635,34 +721,32 @@ func TestDomainCertsDirsAreNotDefaulted(t *testing.T) {
 	}
 }
 
-// TestRenamedBrokerKeysFailLoud pins the remaining three retained-legacy-field
-// migrations (the three .runtime keys have their own pin,
-// TestRenamedRuntimeKeysFailLoud, in command_test.go): the old key decodes, is
-// never defaulted, and Validate's error names the replacement.
-func TestRenamedBrokerKeysFailLoud(t *testing.T) {
+// TestRetiredBrokerKeysAreUnknown pins the three broker keys an earlier release renamed
+// (the three .runtime keys have their own pin, TestRetiredRuntimeKeysAreUnknown, in
+// command_test.go): each is an unknown key now, named by its full path, with the page that
+// lists the renames. The replacement key is not guessed at by this tool.
+func TestRetiredBrokerKeysAreUnknown(t *testing.T) {
 	cases := []struct {
 		name string
 		doc  string
 		want string
 	}{
-		{"cliScriptsFolder", "broker:\n  cliScriptsFolder: cli\n", "broker.cliScriptsFolder was renamed to broker.cliScriptsDir"},
-		{"diagDir", "broker:\n  diagDir: diag-configs\n", "broker.diagDir was renamed to broker.hostDiagnosticDir"},
+		{"cliScriptsFolder", "broker:\n  cliScriptsFolder: cli\n",
+			"the key broker.cliScriptsFolder is not one this tool reads"},
+		{"diagDir", "broker:\n  diagDir: diag-configs\n", "the key broker.diagDir is not one this tool reads"},
 		{"domainCerts.folder", "broker:\n  domainCerts:\n    folder: certs\n",
-			"broker.domainCerts.folder was renamed to broker.domainCerts.dirs"},
+			"the key broker.domainCerts.folder is not one this tool reads"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var c Config
-			if err := decodeStrict(tc.doc, &c); err != nil {
-				t.Fatalf("the old key must still decode (that is the point): %v", err)
-			}
-			c.ApplyDefaults(K8s)
-			err := c.Validate(K8s)
+			_, err := DecodeStrict([]byte(tc.doc))
 			if err == nil {
-				t.Fatal("the old key must fail validation")
+				t.Fatal("the old key must be refused")
 			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to contain %q", err, tc.want)
+			for _, want := range []string{tc.want, "docs/migration.md"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %v, want it to contain %q", err, want)
+				}
 			}
 		})
 	}
@@ -800,61 +884,57 @@ func TestKubernetesNameIsBoundedByItsDerivedNames(t *testing.T) {
 	}
 }
 
-// TestContainerNameMustBeAnEngineName covers the half of container.name's grammar the
-// charset check did not: the FIRST character must be alphanumeric.
-//
-// `-broker` passes the charset and both engines refuse it -- but not before this tool
-// has written it into a compose file and a quadlet unit, and not before it has reached
-// argument positions where a leading dash reads as a flag rather than a name. A bound
-// too, since container.name is the stem of every derived name and nothing else imposed
-// one.
-func TestContainerNameMustBeAnEngineName(t *testing.T) {
+// TestContainerNameIsADNSLabel replaces TestContainerNameMustBeAnEngineName: the module holds
+// <platform>.name to the grammar of a name this tool gives a container -- a DNS label of 1 to
+// 63 lower-case letters, digits and '-', starting and ending with a letter or digit -- and
+// this tool keeps no grammar of its own. The earlier rule let upper case, '.' and '_' through
+// and bounded nothing but the length; both engines refuse a leading '-', '.' or '_', and a
+// leading dash reads as a flag on a command line.
+func TestContainerNameIsADNSLabel(t *testing.T) {
 	for _, p := range []Platform{Docker, Podman} {
-		for _, bad := range []string{"-broker", ".broker", "_broker", "-", "."} {
+		key := platformKey(p) + ".name"
+		for _, bad := range []string{"-broker", ".broker", "_broker", "-", ".", "Solace", "sol.broker_1", "broker-"} {
 			c := validContainerConfig(p, "false")
 			setContainerName(c, p, bad)
 			err := c.Validate(p)
 			if err == nil {
-				t.Errorf("%s: container.name %q must be refused: both engines reject it, and a leading dash "+
-					"reads as a flag on a command line", p, bad)
+				t.Errorf("%s: %s %q must be refused: it is not a DNS label, and a leading dash reads as a "+
+					"flag on a command line", p, key, bad)
 				continue
 			}
-			if !strings.Contains(err.Error(), "container.name") {
-				t.Errorf("%s: error %q must name the field", p, err)
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("%s: error %q must name the key %s", p, err, key)
 			}
 		}
-		// Legal engine names stay legal, including the ones a stricter grammar would
-		// have refused for no reason.
-		for _, good := range []string{"solace", "Solace", "sol.broker_1", "s", "0broker"} {
+		for _, good := range []string{"solace", "s", "0broker", "sol-broker-1", strings.Repeat("a", 63)} {
 			c := validContainerConfig(p, "false")
 			setContainerName(c, p, good)
 			if err := c.Validate(p); err != nil {
-				t.Errorf("%s: container.name %q must be accepted: %v", p, good, err)
+				t.Errorf("%s: %s %q must be accepted: %v", p, key, good, err)
 			}
 		}
-		// Bounded.
+		// Bounded at 63: the name is the stem of every derived name.
 		c := validContainerConfig(p, "false")
-		setContainerName(c, p, "a"+strings.Repeat("b", maxContainerNameLen))
+		setContainerName(c, p, strings.Repeat("a", 64))
 		if err := c.Validate(p); err == nil {
-			t.Errorf("%s: a container.name longer than %d must be refused: it is the stem of every derived "+
-				"name, and the host-side secret names are longer still", p, maxContainerNameLen)
+			t.Errorf("%s: a %s longer than 63 characters must be refused: it is the stem of every "+
+				"derived name", p, key)
 		}
 	}
 }
 
-// setContainerName writes container.name into whichever platform block p names.
+// setContainerName writes <platform>.name into whichever platform block p names.
 func setContainerName(c *Config, p Platform, name string) {
 	if p == Podman {
-		c.Podman.Container.Name = name
+		c.Podman.Name = name
 		return
 	}
-	c.Docker.Container.Name = name
+	c.Docker.Name = name
 }
 
-// TestLoadExpandsATildeThroughTheWholePipeline is the WIRING test for BOTH expansion
-// passes, and it is the one that was missing: every other tilde test calls expandTilde,
-// expandHomePaths or expandCommandHomes directly, so deleting either call from Load left
-// the whole suite green.
+// TestLoadExpandsATildeThroughTheWholePipeline is the WIRING test for the expansion pass, and
+// it is the one that was missing: every other tilde test calls expandHomePaths directly, so
+// deleting the call from Load left the whole suite green.
 //
 // That is a real gap rather than a stylistic one. The behaviour this feature replaced --
 // CheckHostPath's outright refusal of a leading '~' -- was reached through Validate, whose
@@ -873,14 +953,14 @@ func TestLoadExpandsATildeThroughTheWholePipeline(t *testing.T) {
 	path := writeTempYAML(t, `redundancy:
   enabled: "false"
 image:
-  repo: solace/broker
+  name: solace/broker
   tag: latest
 semp:
   adminPass: s3cret
 broker:
   cliScriptsDir: ~/scripts
 kubernetes:
-  command: kubectl --kubeconfig ~/kc
+  contextFile: ~/kc
   name: mybroker
   namespace: sol-ns
   storage:
@@ -897,7 +977,7 @@ kubernetes:
 	// directory this test sets is a t.TempDir under `C:\Users\RUNNER~1\...` -- an 8.3
 	// short name whose own tilde is embedded. The expansion had worked perfectly and the
 	// assertion failed on the substring it introduced. That is the same leading-vs-
-	// everywhere-else line expandTilde and CheckHostPath are both built around, so the
+	// everywhere-else line tilde.Expand and CheckHostPath are both built around, so the
 	// test has to draw it too.
 	if strings.HasPrefix(c.Broker.CLIScriptsDir, "~") {
 		t.Fatalf("broker.cliScriptsDir = %q: the leading tilde survived Load, so nothing expanded it",
@@ -915,24 +995,28 @@ kubernetes:
 		t.Errorf("broker.cliScriptsDir = %q, want it to keep the path after the tilde",
 			c.Broker.CLIScriptsDir)
 	}
-	// The command pass has exactly the same wiring gap, and one more reason to be pinned
-	// here: `kubernetes.command: oc --kubeconfig ~/solace/kubecontext` is the env file that
-	// reported this feature missing, so this is the line an operator actually writes,
+	// kubernetes.contextFile is the key an operator writes `~/solace/kubecontext` under,
 	// loaded exactly as they load it. Two things have to hold at once and only a full Load
-	// shows both -- the token expanded, and the guard Validate runs afterwards ACCEPTED the
-	// expanded token. An expanded home is why tildeHome normalises separators to '/':
-	// '\' is in execguard.UnsafeChars, so a Windows home spliced in verbatim would be refused
-	// by the very check this pass exists to satisfy.
-	kc := c.K8s.Command[len(c.K8s.Command)-1]
+	// shows both -- the key expanded, and the command line the guard builds from it carries
+	// the expanded path. tilde.Expand turns a Windows home's backslashes into '/', which
+	// the guard's token charset accepts.
+	kc := c.K8s.ContextFile
 	if strings.HasPrefix(kc, "~") {
-		t.Fatalf("kubernetes.command last token = %q: the leading tilde survived Load, so "+
-			"expandCommandHomes is not wired into it", kc)
+		t.Fatalf("kubernetes.contextFile = %q: the leading tilde survived Load, so expandHomePaths "+
+			"does not cover it", kc)
 	}
 	if !strings.HasPrefix(kc, filepath.ToSlash(home)) {
-		t.Errorf("kubernetes.command last token = %q, want it under the home directory %q", kc, home)
+		t.Errorf("kubernetes.contextFile = %q, want it under the home directory %q", kc, home)
 	}
 	if !strings.HasSuffix(kc, "/kc") {
-		t.Errorf("kubernetes.command last token = %q, want it to keep the path after the tilde", kc)
+		t.Errorf("kubernetes.contextFile = %q, want it to keep the path after the tilde", kc)
+	}
+	cmd, err := c.ClusterCommand()
+	if err != nil {
+		t.Fatalf("ClusterCommand after Load = %v", err)
+	}
+	if len(cmd) != 3 || cmd[1] != "--kubeconfig" || cmd[2] != kc {
+		t.Errorf("ClusterCommand = %q, want kubectl --kubeconfig %s", cmd, kc)
 	}
 }
 
@@ -945,9 +1029,11 @@ kubernetes:
 // '~' in it. That surfaces as a missing file somewhere far from the env file, which is
 // precisely the failure the refusal this feature replaced existed to prevent.
 //
-// Setting every field at once also pins the loops: the CA list, the certificate directory
-// list and the files map are each iterated separately, and a loop that expanded only its
-// first element would pass any test that set one value per field.
+// Setting every field at once also pins the loops: the CA list, the replication sites, the
+// certificate directory list and the files map are each iterated separately, and a loop that
+// expanded only its first element would pass any test that set one value per field. A value
+// that is not a path key (a context, a password) keeps its '~', which only a path key may
+// have expanded.
 func TestExpandHomePathsCoversEveryFieldItClaims(t *testing.T) {
 	const home = "/home/op"
 	c := &Config{homeDir: func() (string, error) { return home, nil }}
@@ -956,14 +1042,21 @@ func TestExpandHomePathsCoversEveryFieldItClaims(t *testing.T) {
 	c.TLS.CAs = []string{"~/tls/ca1.pem", "~/tls/ca2.pem"}
 	c.Broker.CLIScriptsDir = "~/scripts"
 	c.Broker.HostDiagnosticDir = "~/diag"
-	// The four container-host directories. They are listed unconditionally by
-	// expandHomePaths -- not per platform -- so they are set unconditionally here:
-	// a per-platform list there would be a second enumeration of the schema, and a
-	// per-platform loop here would not notice one appearing.
-	c.Docker.Container.DataDir = "~/solace/docker-data"
-	c.Podman.QuadletDir = "~/quadlets"
-	c.Podman.BaseDir = "~/solace/base"
-	c.Podman.Container.DataDir = "~/solace/podman-data"
+	// The two data directories. They are listed unconditionally by expandHomePaths -- not
+	// per platform -- so they are set unconditionally here: a per-platform list there
+	// would be a second enumeration of the schema, and a per-platform loop here would not
+	// notice one appearing.
+	c.Docker.DataDir = "~/solace/docker-data"
+	c.Podman.DataDir = "~/solace/podman-data"
+	c.K8s.ContextFile = "~/kube/config"
+	c.K8s.Context = "~ctx"
+	c.SEMP.AdminPass = "~pw"
+	c.Replication.Sites = []ReplSite{
+		{VirtualRouterName: "v:a", Via: ReplVia{Kubernetes: &ReplViaKube{ContextFile: "~/kube/a"}}},
+		{VirtualRouterName: "v:b", Via: ReplVia{SEMP: &ReplViaSEMP{Host: "mate"}}},
+		{VirtualRouterName: "v:c"},
+		{VirtualRouterName: "v:d", Via: ReplVia{Kubernetes: &ReplViaKube{ContextFile: "~/kube/d"}}},
+	}
 	c.Broker.DomainCerts.Dirs = []CertDir{{Path: "~/cas/a"}, {Path: "~/cas/b"}}
 	c.Broker.DomainCerts.Files = map[string]string{
 		"first":  "~/cas/one.pem",
@@ -974,55 +1067,70 @@ func TestExpandHomePathsCoversEveryFieldItClaims(t *testing.T) {
 		t.Fatalf("expandHomePaths: %v", err)
 	}
 
-	got := map[string]string{
-		"tls.cert":                    c.TLS.Cert,
-		"tls.certKey":                 c.TLS.CertKey,
-		"tls.cas[0]":                  c.TLS.CAs[0],
-		"tls.cas[1]":                  c.TLS.CAs[1],
-		"broker.cliScriptsDir":        c.Broker.CLIScriptsDir,
-		"broker.hostDiagnosticDir":    c.Broker.HostDiagnosticDir,
-		"docker.container.dataDir":    c.Docker.Container.DataDir,
-		"podman.quadletDir":           c.Podman.QuadletDir,
-		"podman.baseDir":              c.Podman.BaseDir,
-		"podman.container.dataDir":    c.Podman.Container.DataDir,
-		"broker.domainCerts.dirs[0]":  c.Broker.DomainCerts.Dirs[0].Path,
-		"broker.domainCerts.dirs[1]":  c.Broker.DomainCerts.Dirs[1].Path,
-		"broker.domainCerts.files[1]": c.Broker.DomainCerts.Files["first"],
-		"broker.domainCerts.files[2]": c.Broker.DomainCerts.Files["second"],
-	}
-	for field, v := range got {
-		if strings.Contains(v, "~") {
+	for _, f := range []struct{ field, v string }{
+		{"tls.cert", c.TLS.Cert},
+		{"tls.certKey", c.TLS.CertKey},
+		{"tls.cas[0]", c.TLS.CAs[0]},
+		{"tls.cas[1]", c.TLS.CAs[1]},
+		{"broker.cliScriptsDir", c.Broker.CLIScriptsDir},
+		{"broker.hostDiagnosticDir", c.Broker.HostDiagnosticDir},
+		{"docker.dataDir", c.Docker.DataDir},
+		{"podman.dataDir", c.Podman.DataDir},
+		{"kubernetes.contextFile", c.K8s.ContextFile},
+		{"replication.sites[0].via.kubernetes.contextFile", c.Replication.Sites[0].Via.Kubernetes.ContextFile},
+		{"replication.sites[3].via.kubernetes.contextFile", c.Replication.Sites[3].Via.Kubernetes.ContextFile},
+		{"broker.domainCerts.dirs[0]", c.Broker.DomainCerts.Dirs[0].Path},
+		{"broker.domainCerts.dirs[1]", c.Broker.DomainCerts.Dirs[1].Path},
+		{"broker.domainCerts.files[first]", c.Broker.DomainCerts.Files["first"]},
+		{"broker.domainCerts.files[second]", c.Broker.DomainCerts.Files["second"]},
+	} {
+		if strings.Contains(f.v, "~") {
 			t.Errorf("%s = %q: the tilde survived, so this field is not in expandHomePaths' list",
-				field, v)
+				f.field, f.v)
 		}
-		if !strings.HasPrefix(filepath.ToSlash(v), home) {
-			t.Errorf("%s = %q, want it under %q", field, v, home)
+		if !strings.HasPrefix(filepath.ToSlash(f.v), home) {
+			t.Errorf("%s = %q, want it under %q", f.field, f.v, home)
 		}
+	}
+	if c.K8s.Context != "~ctx" {
+		t.Errorf("kubernetes.context = %q, want it untouched: it is not a path key", c.K8s.Context)
+	}
+	if c.SEMP.AdminPass != "~pw" {
+		t.Error("semp.adminPass was expanded: a secret is never a path key")
 	}
 }
 
 // TestExpandHomePathsReportsWhichFieldFailed pins that a failure names the field, for each
-// SHAPE of field the pass holds -- a plain one, a list element, and a map entry.
+// SHAPE of field the pass holds -- a plain one, a list element, a site, and a map entry --
+// and never shows the path.
 //
 // The field name is the whole value of the error here. An operator sees the message, not
 // the struct, and "starts with '~'" on its own would leave them searching an env file for
 // which of a dozen path keys caused it.
 func TestExpandHomePathsReportsWhichFieldFailed(t *testing.T) {
-	// "~other" is the unsupported another-user's-home form, which is refused by name
+	// "~zed" is the unsupported another-user's-home form, which is refused by name
 	// rather than guessed at -- so it is the shape that drives the error path.
 	for _, tc := range []struct {
 		name, wantField string
 		set             func(c *Config)
 	}{
-		{"a plain field", "broker.cliScriptsDir", func(c *Config) { c.Broker.CLIScriptsDir = "~other/x" }},
+		{"a plain field", "broker.cliScriptsDir", func(c *Config) { c.Broker.CLIScriptsDir = "~zed/x" }},
+		{"a data directory", "docker.dataDir", func(c *Config) { c.Docker.DataDir = "~zed/data" }},
+		{"the kubeconfig file", "kubernetes.contextFile", func(c *Config) { c.K8s.ContextFile = "~zed/kc" }},
 		{"a list element", "tls.cas[1]", func(c *Config) {
-			c.TLS.CAs = []string{"/fine/ca.pem", "~other/ca.pem"}
+			c.TLS.CAs = []string{"/fine/ca.pem", "~zed/ca.pem"}
+		}},
+		{"a replication site's kubeconfig file", "replication.sites[1].via.kubernetes.contextFile", func(c *Config) {
+			c.Replication.Sites = []ReplSite{
+				{VirtualRouterName: "v:a"},
+				{VirtualRouterName: "v:b", Via: ReplVia{Kubernetes: &ReplViaKube{ContextFile: "~zed/kc"}}},
+			}
 		}},
 		{"a certificate dir", "broker.domainCerts.dirs[0]", func(c *Config) {
-			c.Broker.DomainCerts.Dirs = []CertDir{{Path: "~other/cas"}}
+			c.Broker.DomainCerts.Dirs = []CertDir{{Path: "~zed/cas"}}
 		}},
 		{"a map entry, named by its CA name", "broker.domainCerts.files[my-ca]", func(c *Config) {
-			c.Broker.DomainCerts.Files = map[string]string{"my-ca": "~other/ca.pem"}
+			c.Broker.DomainCerts.Files = map[string]string{"my-ca": "~zed/ca.pem"}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1036,13 +1144,16 @@ func TestExpandHomePathsReportsWhichFieldFailed(t *testing.T) {
 				t.Errorf("err = %v, want it to name the field %q -- an operator reads the message, "+
 					"not the struct", err, tc.wantField)
 			}
+			if strings.Contains(err.Error(), "zed") {
+				t.Errorf("err = %v, must not show the path", err)
+			}
 		})
 	}
 }
 
 // TestExpandHomePathsSurfacesAnUnresolvableHome pins the remaining branch: when the home
-// directory itself cannot be determined, that is an error naming the field rather than a
-// silent fallthrough leaving the tilde in place.
+// directory itself cannot be determined, that is an error naming the field and carrying the
+// cause, rather than a silent fallthrough leaving the tilde in place.
 func TestExpandHomePathsSurfacesAnUnresolvableHome(t *testing.T) {
 	c := &Config{homeDir: func() (string, error) { return "", fmt.Errorf("no home for this user") }}
 	c.Broker.CLIScriptsDir = "~/scripts"
@@ -1051,10 +1162,9 @@ func TestExpandHomePathsSurfacesAnUnresolvableHome(t *testing.T) {
 	if err == nil {
 		t.Fatal("an unresolvable home must fail rather than leave the tilde in the value")
 	}
-	if !strings.Contains(err.Error(), "broker.cliScriptsDir") {
-		t.Errorf("err = %v, want it to name the field", err)
-	}
-	if strings.Contains(c.Broker.CLIScriptsDir, "~") && err == nil {
-		t.Error("the value must not be left half-expanded on failure")
+	for _, want := range []string{"broker.cliScriptsDir", "no home for this user"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
 	}
 }

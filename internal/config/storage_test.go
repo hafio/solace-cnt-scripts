@@ -15,11 +15,13 @@ func storageCfg(class string, redundancy string, mounts map[string]string) *Conf
 	c.Redundancy.Enabled = redundancy
 	c.K8s.Name = "dev-broker"
 	c.K8s.Namespace = "solace"
-	c.K8s.Command = Command{"kubectl"}
 	c.K8s.UpdateStrategy = "automatedRolling" // validateK8s checks it beyond the required set
+	// validateK8s holds the operator image to the module's rules, so it needs one.
+	c.K8s.Operator.Image.Name = DefaultOperatorImageName
+	c.K8s.Operator.Image.Tag = DefaultOperatorImageTag
 	c.K8s.Storage.Class = class
 	c.K8s.Storage.CustomVolumeMount = mounts
-	c.Image.Repo = "solace-pubsub-standard"
+	c.Image.Name = "solace-pubsub-standard"
 	c.Image.Tag = "10.10.1.128"
 	c.SEMP.AdminPass = "CHANGE-ME-admin"
 	return c

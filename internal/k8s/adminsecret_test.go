@@ -3,6 +3,8 @@ package k8s
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,7 +17,8 @@ import (
 // because it would leave nobody holding it.
 
 // operatorManagedCfg is haCfg in the neither state: no semp.adminPass, no
-// kubernetes.adminSecret, so the operator generates dev-broker-pubsubplus-admin-creds.
+// kubernetes.secrets.credentials.existing, so the operator generates
+// dev-broker-pubsubplus-admin-creds.
 func operatorManagedCfg() *config.Config { return haCfg() }
 
 // TestOperatorAdminSecretNameMatchesTheBrokerNames: config spells the operator's
@@ -30,12 +33,12 @@ func TestOperatorAdminSecretNameMatchesTheBrokerNames(t *testing.T) {
 
 // TestAdminSecretInUseFollowsTheStates: the Secret the broker's password is actually in.
 func TestAdminSecretInUseFollowsTheStates(t *testing.T) {
-	built := adminCfg() // semp.adminPass and kubernetes.adminSecret
-	if got := AdminSecretInUse(built); got != "solace-admin-secret" {
-		t.Errorf("built: AdminSecretInUse = %q, want the configured name", got)
+	built := adminCfg() // semp.adminPass: built under the derived name
+	if got := AdminSecretInUse(built); got != "dev-broker-admin" {
+		t.Errorf("built: AdminSecretInUse = %q, want the derived name", got)
 	}
 	ref := haCfg()
-	ref.K8s.AdminSecret = "byo-admin"
+	ref.K8s.Secrets.Credentials.Existing = "byo-admin"
 	if got := AdminSecretInUse(ref); got != "byo-admin" {
 		t.Errorf("referenced: AdminSecretInUse = %q, want the referenced name", got)
 	}
@@ -56,7 +59,7 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := haCfg()
-			cfg.K8s.AdminSecret = tc.adminSecret
+			cfg.K8s.Secrets.Credentials.Existing = tc.adminSecret
 			r := &recRunner{out: []byte("czNjcmV0Cg==\n")} // "s3cret\n"
 			got, err := ReadAdminPassword(r, cfg)
 			if err != nil {
@@ -78,12 +81,13 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 // permission the read needs. It never prints a value.
 func TestReadAdminPasswordNamesTheNextStep(t *testing.T) {
 	ref := haCfg()
-	ref.K8s.AdminSecret = "byo-admin"
+	ref.K8s.Secrets.Credentials.Existing = "byo-admin"
 	_, err := ReadAdminPassword(&recRunner{outErr: errors.New("secrets \"byo-admin\" not found")}, ref)
 	if err == nil {
 		t.Fatal("a failed read must be an error")
 	}
-	for _, want := range []string{"not found", "byo-admin", "references but never creates", "semp.adminPass", "get secrets"} {
+	for _, want := range []string{"not found", "byo-admin", "references but never creates", "semp.adminPass", "get secrets",
+		"kubernetes.secrets.credentials.existing"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("referenced: error %q should mention %q", err, want)
 		}
@@ -93,10 +97,60 @@ func TestReadAdminPasswordNamesTheNextStep(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed read must be an error")
 	}
-	for _, want := range []string{"forbidden", "dev-broker-pubsubplus-admin-creds", "deploy the broker first", "get secrets"} {
+	for _, want := range []string{"forbidden", "dev-broker-pubsubplus-admin-creds", "deploy the broker first", "get secrets",
+		"kubernetes.secrets.credentials.existing"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("operator-generated: error %q should mention %q", err, want)
 		}
+	}
+}
+
+// TestReadAdminPasswordNamesTheUnsetVariable: on a light command whose semp.adminPassEnv
+// names a variable this shell does not hold, the password is read back from the Secret
+// deploy built from it, and a failed read names the unset variable and that Secret -- not
+// kubernetes.secrets.credentials.existing, which the file does not use.
+func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
+	const name = "SOLACE_UTIL_TEST_UNSET_ADMIN_PASS"
+	t.Setenv(name, "")
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "env.yaml")
+	body := "kubernetes:\n  name: b\n  namespace: ns\nsemp:\n  adminPassEnv: " + name + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadLight(path, config.K8s)
+	if err != nil {
+		t.Fatalf("LoadLight: %v", err)
+	}
+	r := &recRunner{outErr: errors.New("secrets \"b-admin\" not found")}
+	_, err = ReadAdminPassword(r, cfg)
+	if err == nil {
+		t.Fatal("a failed read must be an error")
+	}
+	for _, want := range []string{"not found", "semp.adminPassEnv", name, "not set", "b-admin",
+		"`broker deploy` builds", "deploy the broker first", "get secrets"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "credentials.existing") {
+		t.Errorf("the file names no existing Secret, so the hint must not send the reader there: %v", err)
+	}
+	want := []string{"get", "secret", "b-admin", "-n", "ns", "-o", "jsonpath={.data.username_admin_password}"}
+	if len(r.calls) != 1 || !eqArgs(r.calls[0].args, want) {
+		t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.calls, strings.Join(want, " "))
+	}
+
+	// The same branch without a recorded unset variable (a Config built in code) still
+	// names the key.
+	built := haCfg()
+	built.SEMP.AdminPassEnv = name
+	_, err = ReadAdminPassword(&recRunner{outErr: errors.New("forbidden")}, built)
+	if err == nil || !strings.Contains(err.Error(), "semp.adminPassEnv gives no password in this shell") {
+		t.Errorf("err = %v, want the semp.adminPassEnv hint", err)
 	}
 }
 
@@ -104,10 +158,14 @@ func TestReadAdminPasswordNamesTheNextStep(t *testing.T) {
 // every other command, and a refused command is refused before anything runs.
 func TestReadAdminPasswordGuardsTheCommand(t *testing.T) {
 	cfg := operatorManagedCfg()
-	cfg.K8s.Command = config.Command{"curl"}
+	cfg.K8s.CLI = "curl"
 	r := &recRunner{out: []byte("czNjcmV0Cg==")}
-	if _, err := ReadAdminPassword(r, cfg); err == nil {
-		t.Fatal("a kubernetes.command outside the allowlist must be refused before the read")
+	_, err := ReadAdminPassword(r, cfg)
+	if err == nil {
+		t.Fatal("a kubernetes.cli outside the allowlist must be refused before the read")
+	}
+	if !strings.Contains(err.Error(), "kubernetes.cli") {
+		t.Errorf("the refusal should name the key kubernetes.cli, got: %v", err)
 	}
 	if len(r.calls) != 0 {
 		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
@@ -116,7 +174,8 @@ func TestReadAdminPasswordGuardsTheCommand(t *testing.T) {
 
 // TestReadAdminPasswordRefusesAMalformedReference: the admin read goes through the same
 // reader as a mate's passSecret, so it gets the same refusal. Load already holds
-// kubernetes.namespace and kubernetes.adminSecret to these rules; this config skips Load,
+// kubernetes.namespace and kubernetes.secrets.credentials.existing to these rules; this
+// config skips Load,
 // which is the case the reader's own check exists for.
 func TestReadAdminPasswordRefusesAMalformedReference(t *testing.T) {
 	for _, tc := range []struct {
@@ -125,7 +184,8 @@ func TestReadAdminPasswordRefusesAMalformedReference(t *testing.T) {
 		want  string
 	}{
 		{"namespace", func(c *config.Config) { c.K8s.Namespace = "--kubeconfig=/x" }, `secret namespace "--kubeconfig=/x" is invalid`},
-		{"adminSecret", func(c *config.Config) { c.K8s.AdminSecret = "-A" }, `secret name "-A" is invalid`},
+		{"existing credentials Secret", func(c *config.Config) { c.K8s.Secrets.Credentials.Existing = "-A" },
+			`secret name "-A" is invalid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := operatorManagedCfg()
@@ -158,7 +218,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 	t.Run("a named admin Secret asks nothing", func(t *testing.T) {
 		for _, cfg := range []*config.Config{adminCfg(), func() *config.Config {
 			c := haCfg()
-			c.K8s.AdminSecret = "byo-admin"
+			c.K8s.Secrets.Credentials.Existing = "byo-admin"
 			return c
 		}()} {
 			r := &recRunner{}
@@ -173,7 +233,8 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		if err == nil {
 			t.Fatal("dropping the running broker's admin Secret reference must be refused")
 		}
-		for _, want := range []string{"solace-admin-secret", "kubernetes.adminSecret: solace-admin-secret", "dev-broker-pubsubplus-admin-creds"} {
+		for _, want := range []string{"solace-admin-secret", "kubernetes.secrets.credentials.existing: solace-admin-secret",
+			"dev-broker-pubsubplus-admin-creds"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q should mention %q", err, want)
 			}

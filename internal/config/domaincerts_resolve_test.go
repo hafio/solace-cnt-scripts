@@ -289,8 +289,8 @@ func TestCertDirUnmarshalMappingNeedsPath(t *testing.T) {
 	}
 }
 
-// TestCertDirUnmarshalRejectsUnknownKey is the strictness Command's own
-// UnmarshalYAML does not need: a custom UnmarshalYAML takes over decoding for
+// TestCertDirUnmarshalRejectsUnknownKey is the strictness a custom UnmarshalYAML has to
+// supply by hand: a custom UnmarshalYAML takes over decoding for
 // the node, so yaml.v3's KnownFields(true) never reaches inside it, and a
 // typo'd `fileExts:` would otherwise decode clean and silently keep the
 // default extensions instead of failing loud the way every other typo here does.
@@ -331,18 +331,18 @@ func TestCertDirUnmarshalRejectsOtherKinds(t *testing.T) {
 // drifting back to the op.
 func TestDomainCertsNamesAreCheckedAtLoadNotAtUpload(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		doc  string
-		want string
+		name  string
+		files map[string]string
+		want  string
 	}{
 		{
 			"an illegal character in the name",
-			"broker:\n  domainCerts:\n    files:\n      \"bad name\": /certs/ca.pem\n",
+			map[string]string{"bad name": "/certs/ca.pem"},
 			"only letters, digits, underscore, dash and period",
 		},
 		{
 			"a name that is too long",
-			"broker:\n  domainCerts:\n    files:\n      " + strings.Repeat("a", CANameMax+1) + ": /certs/ca.pem\n",
+			map[string]string{strings.Repeat("a", CANameMax+1): "/certs/ca.pem"},
 			"config.CANameMax",
 		},
 		{
@@ -351,46 +351,46 @@ func TestDomainCertsNamesAreCheckedAtLoadNotAtUpload(t *testing.T) {
 			// an empty value precisely because unset means defaulted. Nothing
 			// defaults a files entry, so an empty one can only ever fail at upload.
 			"a name with no path behind it",
-			"broker:\n  domainCerts:\n    files:\n      my-ca: \"\"\n",
+			map[string]string{"my-ca": ""},
 			"has no path",
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var c Config
-			if err := decodeStrict(tc.doc, &c); err != nil {
-				t.Fatalf("the document must decode -- the point is that VALIDATION catches it: %v", err)
-			}
-			c.ApplyDefaults(K8s)
-			err := c.Validate(K8s)
-			if err == nil {
-				t.Fatal("a files entry this broken must fail at LOAD, not wait for the upload")
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to contain %q", err, tc.want)
-			}
-		})
+		// Both loads: the full check of validate, deploy and generate, and the light
+		// check of every other command.
+		for checkName, check := range map[string]func(*Config, Platform) error{
+			"Validate":      (*Config).Validate,
+			"ValidateLight": (*Config).ValidateLight,
+		} {
+			t.Run(tc.name+" under "+checkName, func(t *testing.T) {
+				c := validK8sConfig()
+				c.Broker.DomainCerts.Files = tc.files
+				err := check(c, K8s)
+				if err == nil {
+					t.Fatal("a files entry this broken must fail at LOAD, not wait for the upload")
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("error = %v, want it to contain %q", err, tc.want)
+				}
+			})
+		}
 	}
 }
 
-// TestDomainCertsRenameErrorWinsOverTheNewBlock pins the ORDER of the two checks.
-//
-// A file still carrying the retired broker.domainCerts.folder has not written the
-// new block yet, so it must hear that its key was renamed and reshaped -- not a
-// complaint about the shape of something it never wrote.
-func TestDomainCertsRenameErrorWinsOverTheNewBlock(t *testing.T) {
-	var c Config
+// TestDomainCertsFolderIsAnUnknownKey: the retired broker.domainCerts.folder is an unknown
+// key now, refused when the file is read -- before any check of the new block runs, so a
+// file still carrying it hears that the key is not one this tool reads, not a complaint
+// about the shape of something it never wrote.
+func TestDomainCertsFolderIsAnUnknownKey(t *testing.T) {
 	doc := "broker:\n  domainCerts:\n    folder: certs\n    files:\n      \"bad name\": /certs/ca.pem\n"
-	if err := decodeStrict(doc, &c); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	c.ApplyDefaults(K8s)
-	err := c.Validate(K8s)
+	_, err := DecodeStrict([]byte(doc))
 	if err == nil {
 		t.Fatal("this document is invalid twice over and must fail")
 	}
-	if !strings.Contains(err.Error(), "was renamed to broker.domainCerts.dirs") {
-		t.Errorf("error = %v, want the RENAME error: an operator who has not migrated the key yet cannot "+
-			"act on a complaint about the block they have not written", err)
+	if !strings.Contains(err.Error(), "the key broker.domainCerts.folder is not one this tool reads") {
+		t.Errorf("error = %v, want the unknown-key refusal naming broker.domainCerts.folder", err)
+	}
+	if strings.Contains(err.Error(), "only letters, digits") {
+		t.Errorf("error = %v, must not reach the check of the new block", err)
 	}
 }
 

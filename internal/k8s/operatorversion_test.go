@@ -120,7 +120,7 @@ func TestOperatorVersionWarningFiresOnlyOnADowngrade(t *testing.T) {
 func TestConfirmNoDowngradeIsSilentInAPreview(t *testing.T) {
 	buf := &bytes.Buffer{}
 	cfg := haCfg()
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	c := NewCluster(runner.Echo{W: buf}, cfg, func(f string, a ...any) {
 		fmt.Fprintf(buf, f+"\n", a...)
 	}, buf)
@@ -158,7 +158,7 @@ func operatorDeployJSON(image string) []byte {
 // one already running, and nothing is applied before the refusal.
 func TestConfirmNoDowngradeRefusesByDefault(t *testing.T) {
 	cfg := haCfg()
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	rr := &recRunner{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
 	}}
@@ -176,7 +176,7 @@ func TestConfirmNoDowngradeRefusesByDefault(t *testing.T) {
 // answering no: still refused, still nothing applied.
 func TestConfirmNoDowngradeRefusedWhenConfirmDeclines(t *testing.T) {
 	cfg := haCfg()
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	rr := &recRunner{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
 	}}
@@ -196,7 +196,7 @@ func TestConfirmNoDowngradeRefusedWhenConfirmDeclines(t *testing.T) {
 // not read as a "no", and nothing is applied.
 func TestConfirmNoDowngradeReturnsAQuestionThatCouldNotBePut(t *testing.T) {
 	cfg := haCfg()
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	rr := &recRunner{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
 	}}
@@ -220,7 +220,7 @@ func TestConfirmNoDowngradeReturnsAQuestionThatCouldNotBePut(t *testing.T) {
 func TestConfirmNoDowngradeProceedsWhenConfirmAccepts(t *testing.T) {
 	cfg := loadK8s(t) // pull secret set -> regcred applied
 	cfg.K8s.Operator.Namespace = "op-ns"
-	cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 	rr := &recRunner{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
 	}}
@@ -255,7 +255,7 @@ func TestConfirmNoDowngradeAsksNothingWhenNotADowngrade(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
 			// Pinned rather than the sample's default, so "same version" really is equal.
-			cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+			cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 			rr := &recRunner{outQueue: [][]byte{operatorDeployJSON(tc.existing)}}
 			c := NewCluster(rr, cfg, nil, nil)
 			asked := false
@@ -321,7 +321,7 @@ func TestConfirmNoDowngradeStillAsksWhenTheFallbackFindsANewerOperator(t *testin
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
-			cfg.K8s.Operator.Image = "solace/pubsubplus-eventbroker-operator:1.4.0"
+			cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
 			rr := deniedRunner(namedOperatorJSON("op-ns", "solace/pubsubplus-eventbroker-operator:1.4.2", "solace"))
 			buf := &bytes.Buffer{}
 			c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, buf)

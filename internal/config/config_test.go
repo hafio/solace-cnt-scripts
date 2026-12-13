@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"solace/internal/examples"
 )
 
 // TestPlatformConstantsMatchSchemaSections pins the naming rule CLAUDE.md states:
@@ -71,15 +76,16 @@ func TestRedundancyEnabled(t *testing.T) {
 
 func TestImageRef(t *testing.T) {
 	tests := []struct {
-		name string
-		img  Image
-		want string
+		name, registry, repo, tag string
+		want                      string
 	}{
-		{"no registry", Image{Repo: "solace/broker", Tag: "latest"}, "solace/broker:latest"},
-		{"with registry", Image{Repo: "solace/broker", Tag: "10.0", Registry: "reg.example.com"}, "reg.example.com/solace/broker:10.0"},
+		{"no registry", "", "solace/broker", "latest", "solace/broker:latest"},
+		{"with registry", "reg.example.com", "solace/broker", "10.0", "reg.example.com/solace/broker:10.0"},
 	}
 	for _, tc := range tests {
-		if got := tc.img.Ref(); got != tc.want {
+		var img Image
+		img.Registry, img.Name, img.Tag = tc.registry, tc.repo, tc.tag
+		if got := img.Ref(); got != tc.want {
 			t.Errorf("%s: Ref() = %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -238,16 +244,17 @@ func TestResolveNodeHA(t *testing.T) {
 	}
 }
 
+// TestContainerRuntime: the display command line is built from docker.cli and
+// docker.context, and podman's is always podman.
 func TestContainerRuntime(t *testing.T) {
 	c := &Config{}
-	c.Docker.Command = Command{"docker"}
-	c.Podman.Command = Command{"lima", "podman"}
+	c.Docker.Context = "remote"
 	tests := []struct {
 		p    Platform
 		want string
 	}{
-		{Docker, "docker"},
-		{Podman, "lima podman"}, // leading args survive the lookup
+		{Docker, "docker --context remote"}, // docker.cli is empty, which is docker
+		{Podman, "podman"},
 		{K8s, ""},
 	}
 	for _, tc := range tests {
@@ -257,19 +264,25 @@ func TestContainerRuntime(t *testing.T) {
 	}
 }
 
+// TestContainerBlock: the view carries the name and user of the platform's module block
+// and its Engine keys.
 func TestContainerBlock(t *testing.T) {
 	c := &Config{}
-	c.Docker.Container.Name = "dkr"
-	c.Podman.Container.Name = "pod"
-	if got := c.ContainerBlock(Docker).Name; got != "dkr" {
-		t.Errorf("ContainerBlock(Docker).Name = %q, want %q", got, "dkr")
-	}
-	if got := c.ContainerBlock(Podman).Name; got != "pod" {
-		t.Errorf("ContainerBlock(Podman).Name = %q, want %q", got, "pod")
-	}
-	// Non-podman falls through to the docker block.
-	if got := c.ContainerBlock(K8s).Name; got != "dkr" {
-		t.Errorf("ContainerBlock(K8s).Name = %q, want %q", got, "dkr")
+	c.Docker.Name, c.Docker.RunAs, c.Docker.DataDir = "dkr", "1:1", "/srv/dkr"
+	c.Podman.Name, c.Podman.RunAs, c.Podman.DataDir = "pod", "2:2", "/srv/pod"
+	for _, tc := range []struct {
+		p                    Platform
+		name, runAs, dataDir string
+	}{
+		{Docker, "dkr", "1:1", "/srv/dkr"},
+		{Podman, "pod", "2:2", "/srv/pod"},
+		{K8s, "dkr", "1:1", "/srv/dkr"}, // non-podman falls through to the docker block
+	} {
+		b := c.ContainerBlock(tc.p)
+		if b.Name != tc.name || b.RunAs != tc.runAs || b.DataDir != tc.dataDir {
+			t.Errorf("ContainerBlock(%q) = name %q, runAs %q, dataDir %q; want %q, %q, %q", tc.p, b.Name, b.RunAs,
+				b.DataDir, tc.name, tc.runAs, tc.dataDir)
+		}
 	}
 }
 
@@ -282,6 +295,32 @@ func TestNetworkBlock(t *testing.T) {
 	}
 	if got := c.NetworkBlock(Podman).Mode; got != "bridge" {
 		t.Errorf("NetworkBlock(Podman).Mode = %q, want %q", got, "bridge")
+	}
+}
+
+// TestHostNetwork: only network.mode host shares the host's network. Every other mode,
+// the empty one that is no longer defaulted among them, is written as bridge.
+func TestHostNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"host", true},
+		{"", false},
+		{"bridge", false},
+		{"none", false},
+		{"pasta", false},
+	} {
+		for _, p := range []Platform{Docker, Podman} {
+			c := &Config{}
+			c.Docker.Network.Mode = tc.mode
+			if p == Podman {
+				c.Docker.Network.Mode, c.Podman.Network.Mode = "host", tc.mode // read p's own block only
+			}
+			if got := c.HostNetwork(p); got != tc.want {
+				t.Errorf("%s network.mode %q: HostNetwork = %v, want %v", p, tc.mode, got, tc.want)
+			}
+		}
 	}
 }
 
@@ -298,12 +337,13 @@ func TestApplyDefaultsK8s(t *testing.T) {
 	if c.K8s.UpdateStrategy != "automatedRolling" {
 		t.Errorf("UpdateStrategy = %q, want automatedRolling", c.K8s.UpdateStrategy)
 	}
-	// Not defaulted: whether the admin Secret has a default depends on whether a password
+	// Not defaulted: whether a Secret is built or referenced depends on whether the material
 	// is there to build it from, which is Config.AdminSecretName's question at read time.
-	// Filling the field would make "reference this Secret" and "let the operator generate
-	// one" indistinguishable (adminsecret_test.go pins the states).
-	if c.K8s.AdminSecret != "" {
-		t.Errorf("K8s.AdminSecret = %q, want it left unset for AdminSecretName to resolve", c.K8s.AdminSecret)
+	// Filling an existing name would make "reference this Secret" and "build it" (or "let
+	// the operator generate one") indistinguishable (adminsecret_test.go pins the states).
+	if s := c.K8s.Secrets; s.Credentials.Existing != "" || s.ImagePull.Existing != "" || s.TLS.Existing != "" ||
+		s.AdditionalUsers.Existing != "" {
+		t.Errorf("K8s.Secrets = %+v, want every existing name left unset for the name methods to resolve", s)
 	}
 	if c.Broker.HostDiagnosticDir != "diag-configs" {
 		t.Errorf("HostDiagnosticDir = %q", c.Broker.HostDiagnosticDir)
@@ -314,34 +354,44 @@ func TestApplyDefaultsK8s(t *testing.T) {
 	if c.K8s.Storage.MonNodeSize != "5Gi" {
 		t.Errorf("Storage.MonNodeSize = %q", c.K8s.Storage.MonNodeSize)
 	}
-	// CPU is never defaulted into the msgNode block any more: it is fixed by the
-	// scaling tier and lands on Scaling.CPU, leaving MsgNode.CPU as the sentinel
-	// validateK8s rejects. Memory comes from the same tier (100 -> 3410Mi).
-	if c.K8s.MsgNode.CPU != "" {
-		t.Errorf("MsgNode.CPU = %q, want empty (CPU is tier-fixed)", c.K8s.MsgNode.CPU)
-	}
-	if c.K8s.MsgNode.Mem != "3410Mi" {
-		t.Errorf("MsgNode.Mem = %q, want 3410Mi", c.K8s.MsgNode.Mem)
+	// CPU has no key: it is fixed by the scaling tier and lands on Scaling.CPU. Memory
+	// comes from the same tier (100 -> 3410Mi) into kubernetes.resources.memory.
+	if c.K8s.Resources.Memory != "3410Mi" {
+		t.Errorf("Resources.Memory = %q, want 3410Mi", c.K8s.Resources.Memory)
 	}
 	if c.Scaling.CPU != "2" {
 		t.Errorf("Scaling.CPU = %q, want 2", c.Scaling.CPU)
 	}
-	if c.K8s.Operator.Image != "solace/pubsubplus-eventbroker-operator:1.4.2" {
-		t.Errorf("Operator.Image = %q", c.K8s.Operator.Image)
+	if img := c.K8s.Operator.Image; img.Registry != "" || img.Name != "solace/pubsubplus-eventbroker-operator" ||
+		img.Tag != "1.4.2" {
+		t.Errorf("Operator.Image = %+v", img)
 	}
-	if c.K8s.Operator.CPU != "500m" || c.K8s.Operator.Mem != "512Mi" {
-		t.Errorf("Operator resources = %+v", c.K8s.Operator)
+	if r := c.K8s.Operator.Resources; r.CPU != "500m" || r.Memory != "512Mi" {
+		t.Errorf("Operator resources = %+v", r)
+	}
+	// The shared keys the module requires stated, filled with what the CR has always
+	// carried: the pull policy, the Service type and the spread of the built-in
+	// anti-affinity.
+	if c.K8s.ImagePullPolicy != "IfNotPresent" || c.K8s.Service.Type != "LoadBalancer" ||
+		c.K8s.Placement.Spread != "preferred" {
+		t.Errorf("imagePullPolicy = %q, service.type = %q, placement.spread = %q", c.K8s.ImagePullPolicy,
+			c.K8s.Service.Type, c.K8s.Placement.Spread)
 	}
 	if c.Scaling.MaxConnections != 100 || c.Scaling.MaxSpoolUsageMB != 10000 ||
 		c.Scaling.MaxQueueMessages != 100 || c.Scaling.MaxBridges != 25 ||
 		c.Scaling.MaxSubscriptions != 50000 || c.Scaling.MaxGuaranteedMsgMB != 10 {
 		t.Errorf("Scaling defaults = %+v", c.Scaling)
 	}
-	// kubernetes.ports is NOT defaulted: unset, the CR carries no spec.service.ports and
-	// the operator's own CRD default applies, so filling a copy here would pin one
+	// kubernetes.service.ports is NOT defaulted: unset, the CR carries no spec.service.ports
+	// and the operator's own CRD default applies, so filling a copy here would pin one
 	// operator version's list onto every cluster.
-	if len(c.K8s.Ports) != 0 {
-		t.Errorf("K8s.Ports = %v, want it left empty for the operator's default", c.K8s.Ports)
+	if len(c.K8s.Service.Ports) != 0 {
+		t.Errorf("K8s.Service.Ports = %v, want it left empty for the operator's default", c.K8s.Service.Ports)
+	}
+	// Nor are the four security ids: unset writes no securityContext block, and the
+	// operator applies its own.
+	if c.K8s.SecurityContext.Configured() || c.K8s.ContainerSecurity.Configured() {
+		t.Errorf("security ids were defaulted: %+v %+v", c.K8s.SecurityContext, c.K8s.ContainerSecurity)
 	}
 	// Anti-affinity defaults to the broker namespace with weight 100.
 	if len(c.K8s.Placement.AntiAffinityNS) != 1 || c.K8s.Placement.AntiAffinityNS[0] != "sol-ns" {
@@ -356,30 +406,33 @@ func TestApplyDefaultsK8s(t *testing.T) {
 // default depends on the platform and, for podman, on rootless (load.go).
 func assertContainerBlockDefaults(t *testing.T, b Container, wantRunUser string) {
 	t.Helper()
-	if b.RunUser != wantRunUser {
-		t.Errorf("RunUser = %q, want %q", b.RunUser, wantRunUser)
+	if b.RunAs != wantRunUser {
+		t.Errorf("RunAs = %q, want %q", b.RunAs, wantRunUser)
+	}
+	if b.Name != "solace" {
+		t.Errorf("Name = %q, want solace", b.Name)
 	}
 	// The container default tier is 1000 connections -> 6898Mi, rewritten into the
 	// b|k|m|g suffix docker and podman accept, and 2 cores -> cpuset 0-1.
-	if b.Mem != "6898m" {
-		t.Errorf("Mem = %q, want 6898m", b.Mem)
+	if b.Resources.Memory != "6898m" {
+		t.Errorf("Resources.Memory = %q, want 6898m", b.Resources.Memory)
 	}
-	if b.CPUSet != "0-1" {
-		t.Errorf("CPUSet = %q, want 0-1 (tier 1000, 2 cores)", b.CPUSet)
+	if b.Resources.CPUSet != "0-1" {
+		t.Errorf("Resources.CPUSet = %q, want 0-1 (tier 1000, 2 cores)", b.Resources.CPUSet)
 	}
 	// The monitor's cpu does not move with the tier, so it defaults flat.
-	if b.MonitorCPUSet != "0" {
-		t.Errorf("MonitorCPUSet = %q, want 0", b.MonitorCPUSet)
+	if b.Resources.MonitorCPUSet != "0" {
+		t.Errorf("Resources.MonitorCPUSet = %q, want 0", b.Resources.MonitorCPUSet)
 	}
 	if b.DataDir != "/opt/solace/data" {
 		t.Errorf("DataDir = %q, want /opt/solace/data", b.DataDir)
 	}
-	// The retired keys must stay EMPTY: validateRetiredContainerKeys reads any value
-	// here as the operator's own, so a default would fail every container load. core
-	// is the live one, and takes Solace's recommended unlimited.
-	if b.ShmSize != "" || b.Ulimits.NoFile != "" || b.Ulimits.MemLock != "" {
-		t.Errorf("retired keys were defaulted: shmSize=%q ulimits=%+v", b.ShmSize, b.Ulimits)
+	// network.mode is not filled: empty is the engine's own default network, and host
+	// networking is an opt-in widening.
+	if b.Network.Mode != "" {
+		t.Errorf("Network.Mode = %q, want it left empty", b.Network.Mode)
 	}
+	// core is the one ulimit an env file sets, and takes Solace's recommended unlimited.
 	if b.Ulimits.Core != ContainerCore {
 		t.Errorf("Ulimits.Core = %q, want the default %q", b.Ulimits.Core, ContainerCore)
 	}
@@ -418,20 +471,22 @@ func TestApplyDefaultsDocker(t *testing.T) {
 	c := &Config{}
 	c.ApplyDefaults(Docker)
 
-	if c.Docker.Command.String() != "docker" {
-		t.Errorf("Docker.Command = %q, want docker", c.Docker.Command)
+	// The client keys are not filled: empty docker.cli is docker and empty docker.compose
+	// is the plugin, which is what the command lines are built from.
+	if c.Docker.CLI != "" || c.Docker.Compose != "" || c.Docker.Context != "" {
+		t.Errorf("client keys were filled: cli=%q compose=%q context=%q", c.Docker.CLI, c.Docker.Compose,
+			c.Docker.Context)
 	}
-	// The compose default is derived from the runtime, not hardcoded, so a runtime
-	// override carries into it.
-	if c.Docker.Compose.String() != "docker compose" {
-		t.Errorf("Docker.Compose = %q, want 'docker compose'", c.Docker.Compose)
+	if got := c.ContainerRuntime(Docker).String(); got != "docker" {
+		t.Errorf("ContainerRuntime(Docker) = %q, want docker", got)
 	}
-	// Bridge, not host: host networking is a widening, so it is opted into.
-	if c.Docker.Network.Mode != "bridge" {
-		t.Errorf("Docker.Network.Mode = %q, want bridge", c.Docker.Network.Mode)
+	if c.Docker.ProjectName != DefaultProjectName || c.Docker.Restart != "always" ||
+		c.Docker.ImagePullPolicy != "missing" {
+		t.Errorf("projectName = %q, restart = %q, imagePullPolicy = %q", c.Docker.ProjectName, c.Docker.Restart,
+			c.Docker.ImagePullPolicy)
 	}
-	if c.Docker.Container.Name != "solace" {
-		t.Errorf("Docker.Container.Name = %q, want solace", c.Docker.Container.Name)
+	if ro := c.Docker.ReadOnlyRoot; ro == nil || *ro {
+		t.Errorf("readOnlyRoot = %v, want a stated false", ro)
 	}
 	// Container config/verify reuse these broker.* fields, so they default here too.
 	if c.Broker.HostDiagnosticDir != "diag-configs" {
@@ -442,7 +497,7 @@ func TestApplyDefaultsDocker(t *testing.T) {
 	}
 	// Docker takes the image's own uid: its engine is privileged, so container uid 0
 	// would be host root.
-	assertContainerBlockDefaults(t, c.Docker.Container, ImageRunUser)
+	assertContainerBlockDefaults(t, c.ContainerBlock(Docker), ImageRunUser)
 	assertContainerScaling(t, c)
 }
 
@@ -451,16 +506,16 @@ func TestApplyDefaultsPodmanRootful(t *testing.T) {
 	c.Podman.Rootful = true
 	c.ApplyDefaults(Podman)
 
-	if c.Podman.Command.String() != "podman" {
-		t.Errorf("Podman.Command = %q, want podman", c.Podman.Command)
+	if got := c.ContainerRuntime(Podman).String(); got != "podman" {
+		t.Errorf("ContainerRuntime(Podman) = %q, want podman", got)
 	}
-	if c.Podman.Network.Mode != "bridge" {
-		t.Errorf("Podman.Network.Mode = %q, want bridge", c.Podman.Network.Mode)
+	if c.Podman.Restart != "always" || c.Podman.ImagePullPolicy != "missing" {
+		t.Errorf("restart = %q, imagePullPolicy = %q", c.Podman.Restart, c.Podman.ImagePullPolicy)
 	}
-	if c.Podman.Container.Name != "solace" {
-		t.Errorf("Podman.Container.Name = %q, want solace", c.Podman.Container.Name)
+	if ro := c.Podman.ReadOnlyRoot; ro == nil || *ro {
+		t.Errorf("readOnlyRoot = %v, want a stated false", ro)
 	}
-	assertContainerBlockDefaults(t, c.Podman.Container, ImageRunUser)
+	assertContainerBlockDefaults(t, c.ContainerBlock(Podman), ImageRunUser)
 	assertContainerScaling(t, c)
 
 	if c.Podman.QuadletDir != "/etc/containers/systemd" {
@@ -500,8 +555,8 @@ func TestApplyDefaultsPodmanRootlessXDG(t *testing.T) {
 	// The fourth knob rootless changes, and the only one that is not a systemd
 	// detail: the image's own 1000001 is unreachable inside a stock 65536-entry
 	// subuid range, so rootless takes a low id the default allocation covers.
-	if c.Podman.Container.RunUser != RootlessRunUser {
-		t.Errorf("rootless RunUser = %q, want %q", c.Podman.Container.RunUser, RootlessRunUser)
+	if c.Podman.RunAs != RootlessRunUser {
+		t.Errorf("rootless RunAs = %q, want %q", c.Podman.RunAs, RootlessRunUser)
 	}
 }
 
@@ -577,37 +632,29 @@ func TestApplyDefaultsPodmanRootlessHomeDir(t *testing.T) {
 // TestResolveQuadletDirRefusals: a rootless quadlet directory that cannot be resolved
 // is a load error, never a guess. A relative XDG_CONFIG_HOME is one podman's generator
 // cannot use either, and an unresolvable or empty home leaves nothing to build on.
-// Each refusal names the way out, and a quadletDir the operator set skips the lookup.
+// Each refusal names the way out. The directory is no key of the env file
+// (podman.quadletDir is an unknown one), so there is nothing an operator set to skip to.
 func TestResolveQuadletDirRefusals(t *testing.T) {
 	home := func() (string, error) { return "/home/op", nil }
 	for _, tc := range []struct {
 		name    string
 		xdg     string
 		home    func() (string, error)
-		preset  string
 		wantErr string
 	}{
 		{name: "relative XDG_CONFIG_HOME", xdg: "rel/config", home: home, wantErr: "not an absolute path"},
 		{name: "unresolvable home", home: func() (string, error) { return "", fmt.Errorf("no home for this user") },
 			wantErr: "no home for this user"},
 		{name: "empty home", home: func() (string, error) { return "", nil }, wantErr: "home directory"},
-		{name: "operator-set quadletDir skips the lookup", xdg: "rel/config", home: home, preset: "/srv/units"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", tc.xdg)
 			c := &Config{homeDir: tc.home}
-			c.Podman.QuadletDir = tc.preset
 			err := c.resolveQuadletDir(Podman)
-			if tc.wantErr == "" {
-				if err != nil || c.Podman.QuadletDir != tc.preset {
-					t.Fatalf("a set quadletDir must stand: dir=%q err=%v", c.Podman.QuadletDir, err)
-				}
-				return
-			}
 			if err == nil {
 				t.Fatalf("want an error mentioning %q, got dir %q", tc.wantErr, c.Podman.QuadletDir)
 			}
-			for _, want := range []string{tc.wantErr, "podman.quadletDir"} {
+			for _, want := range []string{tc.wantErr, "rootless quadlet directory cannot be resolved"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q should mention %q", err, want)
 				}
@@ -637,61 +684,9 @@ func TestResolveQuadletDirOnlyForRootlessPodman(t *testing.T) {
 	}
 }
 
-// TestLoadRefusesTheRetiredPodmanRootlessKey: podman.rootless was replaced by
-// podman.rootful and its default flipped, so the old key is refused by name -- with
-// either value -- rather than silently read as the opposite of what it said.
-func TestLoadRefusesTheRetiredPodmanRootlessKey(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	for _, v := range []string{"true", "false"} {
-		path := filepath.Join(t.TempDir(), "env.yaml")
-		if err := os.WriteFile(path, []byte("podman:\n  rootless: "+v+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := Load(path, Podman)
-		if err == nil {
-			t.Fatalf("rootless: %s must be refused", v)
-		}
-		for _, want := range []string{"podman.rootless", "podman.rootful", "default", "rootful: true"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("rootless: %s error %q should mention %q", v, err, want)
-			}
-		}
-	}
-}
-
-// TestLoadRefusesTheRetiredDockerComposeFileKey: docker.composeFile is retired, because the
-// compose file goes to compose on stdin and is never written, so there is no path to choose.
-// The old key is refused by name, with the fix, and is neither rebased nor home-expanded on
-// its way to the refusal: an env file that still carries it is told, not silently ignored.
-func TestLoadRefusesTheRetiredDockerComposeFileKey(t *testing.T) {
-	for _, v := range []string{"docker-compose.yml", "~/compose.yaml", "/srv/solace/compose.yml"} {
-		path := filepath.Join(t.TempDir(), "env.yaml")
-		if err := os.WriteFile(path, []byte("docker:\n  composeFile: "+v+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := Load(path, Docker)
-		if err == nil {
-			t.Fatalf("composeFile: %s must be refused", v)
-		}
-		for _, want := range []string{"docker.composeFile", "retired", "stdin", "drop the key", "can be deleted"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("composeFile: %s error %q should mention %q", v, err, want)
-			}
-		}
-	}
-	// A file without the key loads: the retirement is about the key, not the platform.
-	path := filepath.Join(t.TempDir(), "env.yaml")
-	if err := os.WriteFile(path, []byte("docker:\n  command: docker\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path, Docker); err != nil && strings.Contains(err.Error(), "composeFile") {
-		t.Errorf("a file with no composeFile must not mention it: %v", err)
-	}
-}
-
 func validK8sConfig() *Config {
 	c := &Config{}
-	c.Image.Repo = "solace/broker"
+	c.Image.Name = "solace/broker"
 	c.Image.Tag = "latest"
 	c.SEMP.AdminPass = "s3cret"
 	c.K8s.Name = "mybroker"
@@ -707,21 +702,37 @@ func TestValidateK8sValid(t *testing.T) {
 	}
 }
 
+// TestValidateK8sMissingMandatory: the mandatory shared keys are the module's, and it
+// reports every one that is missing at once, counted, one indented line per key in the
+// order of its tree. The image counts once: the module names the first part of the
+// reference it refuses. semp.adminPass is not among them on Kubernetes: without it the CR
+// references kubernetes.secrets.credentials.existing or lets the operator generate one
+// (adminsecret_test.go). kubernetes.storage.msgNodeSize is this tool's own and waits for
+// a file the module accepts.
 func TestValidateK8sMissingMandatory(t *testing.T) {
 	c := &Config{Redundancy: Redundancy{Enabled: "true"}} // no defaults applied; all mandatory empty
-	// The scaling tier and message size are checked ahead of the platform switch, so a
-	// hand-built config has to name both to reach the mandatory-field message under test.
-	c.Scaling.MaxConnections = 100
-	c.Scaling.MaxGuaranteedMsgMB = 10
 	err := c.Validate(K8s)
 	if err == nil {
 		t.Fatal("expected error for missing mandatory k8s fields")
 	}
-	// semp.adminPass is not among them on Kubernetes: without it the CR references
-	// kubernetes.adminSecret or lets the operator generate one (adminsecret_test.go).
-	want := "these fields must not be empty: image.repo, image.tag, kubernetes.name, kubernetes.namespace, kubernetes.storage.msgNodeSize"
-	if err.Error() != want {
-		t.Errorf("missing-fields message =\n  %q\nwant\n  %q", err.Error(), want)
+	lines := strings.Split(err.Error(), "\n")
+	want := []string{
+		"the env file has 3 problems in the keys this tool shares with the shared module; fix each one " +
+			"(docs/configuration.md lists every key):",
+		"  image.name: ",
+		"  kubernetes.name: is empty",
+		"  kubernetes.namespace: is empty",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("message has %d lines, want %d:\n%v", len(lines), len(want), err)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(lines[i], w) {
+			t.Errorf("line %d = %q, want it to start %q", i, lines[i], w)
+		}
+	}
+	if strings.Contains(err.Error(), "msgNodeSize") {
+		t.Errorf("an own rule ran before the module's problems were fixed: %v", err)
 	}
 }
 
@@ -736,7 +747,7 @@ func TestValidateK8sBadUpdateStrategy(t *testing.T) {
 
 func validContainerConfig(p Platform, redundancy string) *Config {
 	c := haNodesConfig(redundancy)
-	c.Image.Repo = "solace/broker"
+	c.Image.Name = "solace/broker"
 	c.Image.Tag = "latest"
 	c.SEMP.AdminPass = "s3cret"
 	// Mandatory on containers in HA and optional on Kubernetes: nothing distributes a
@@ -762,7 +773,7 @@ func TestValidateContainerHA(t *testing.T) {
 func TestValidateContainerStandalone(t *testing.T) {
 	base := func() *Config {
 		c := &Config{Redundancy: Redundancy{Enabled: "false"}}
-		c.Image.Repo = "solace/broker"
+		c.Image.Name = "solace/broker"
 		c.Image.Tag = "latest"
 		c.SEMP.AdminPass = "s3cret"
 		return c
@@ -792,10 +803,14 @@ func TestValidateContainerStandalone(t *testing.T) {
 // field nothing else will fill in -- no default, no generator, and a value that has to match
 // on two other machines -- so it needs the openssl command rather than a place in a list.
 // TestPSKIsMandatoryOnContainers is what pins that message.
+//
+// The image is set here: it is a shared key, which the module requires before any rule of
+// this tool runs (TestValidateK8sMissingMandatory shows the module's list).
 func TestValidateContainerMissingMandatory(t *testing.T) {
 	c := &Config{Redundancy: Redundancy{Enabled: "true"}}
+	c.Image.Name, c.Image.Tag = "solace/broker", "10.26.0.8755"
 	c.Redundancy.PSK = "supplied-so-the-bulk-check-is-what-fires"
-	c.ApplyDefaults(Docker) // DataDir defaults, but image/admin/nodes stay empty
+	c.ApplyDefaults(Docker) // DataDir defaults, but admin/nodes stay empty
 	err := c.Validate(Docker)
 	if err == nil {
 		t.Fatal("expected error for missing mandatory container fields")
@@ -804,7 +819,7 @@ func TestValidateContainerMissingMandatory(t *testing.T) {
 	if !strings.HasPrefix(msg, "these fields must not be empty:") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	for _, want := range []string{"image.repo", "image.tag", "semp.adminPass", "redundancy.primary.name",
+	for _, want := range []string{"semp.adminPass", "redundancy.primary.name",
 		"redundancy.primary.addr", "redundancy.backup.name", "redundancy.backup.addr", "redundancy.monitor.name",
 		"redundancy.monitor.addr"} {
 		if !strings.Contains(msg, want) {
@@ -814,15 +829,16 @@ func TestValidateContainerMissingMandatory(t *testing.T) {
 }
 
 // TestBridgePortsArePassThrough: the container port list is never defaulted (nor is
-// kubernetes.ports, where the operator's own default fills in). Which ports a broker exposes, and on which address, is the
-// operator's decision, so the default bridge mode with no list publishes nothing, an
+// kubernetes.service.ports, where the operator's own default fills in). Which ports a
+// broker exposes, and on which address, is the operator's decision, so the default
+// network -- an unfilled mode, written as bridge -- with no list publishes nothing, an
 // explicit list is kept exactly as written, and host mode is left alone too.
 func TestBridgePortsArePassThrough(t *testing.T) {
 	for _, p := range []Platform{Docker, Podman} {
 		c := &Config{}
 		c.ApplyDefaults(p)
-		if n := c.NetworkBlock(p); n.Mode != "bridge" || len(n.Ports) != 0 {
-			t.Errorf("%s default network = %+v, want bridge with nothing published", p, n)
+		if n := c.NetworkBlock(p); n.Mode != "" || len(n.Ports) != 0 || c.HostNetwork(p) {
+			t.Errorf("%s default network = %+v, want an empty mode with nothing published", p, n)
 		}
 
 		listed := []string{"127.0.0.1:18080:8080", "55555:55555/tcp"}
@@ -855,7 +871,7 @@ func TestContainerCoreLimitSpellings(t *testing.T) {
 		{"0", "0", "0"},
 		{"1073741824", "1073741824", "1073741824"},
 	} {
-		b := Container{Ulimits: Ulimits{Core: tc.core}}
+		b := Container{Engine: Engine{Ulimits: Ulimits{Core: tc.core}}}
 		if got := b.CoreLimit(); got != tc.engine {
 			t.Errorf("CoreLimit(%q) = %q, want %q", tc.core, got, tc.engine)
 		}
@@ -885,7 +901,9 @@ func TestImageTagVersion(t *testing.T) {
 		{"stable.build", 0, 0, false},
 	}
 	for _, tc := range cases {
-		major, minor, known := Image{Tag: tc.tag}.TagVersion()
+		var img Image
+		img.Tag = tc.tag
+		major, minor, known := img.TagVersion()
 		if known != tc.known || (known && (major != tc.major || minor != tc.minor)) {
 			t.Errorf("TagVersion(%q) = (%d, %d, %v), want (%d, %d, %v)",
 				tc.tag, major, minor, known, tc.major, tc.minor, tc.known)
@@ -904,7 +922,9 @@ func TestImageTagVersion(t *testing.T) {
 		{"9.99.0.0", false, true},
 		{"latest", false, false},
 	} {
-		ok, known := Image{Tag: tc.tag}.AtLeast(HealthCheckMinMajor, HealthCheckMinMinor)
+		var img Image
+		img.Tag = tc.tag
+		ok, known := img.AtLeast(HealthCheckMinMajor, HealthCheckMinMinor)
 		if ok != tc.ok || known != tc.known {
 			t.Errorf("AtLeast(%q) = (%v, %v), want (%v, %v)", tc.tag, ok, known, tc.ok, tc.known)
 		}
@@ -920,9 +940,9 @@ func TestValidateHealthCheck(t *testing.T) {
 	enabled := func(p Platform, tag string) *Config {
 		c := validContainerConfig(p, "true")
 		c.Image.Tag = tag
-		block := &c.Docker.Container
+		block := &c.Docker.Engine
 		if p == Podman {
-			block = &c.Podman.Container
+			block = &c.Podman.Engine
 		}
 		block.HealthCheck.Enabled = true
 		return c
@@ -960,13 +980,13 @@ func TestValidateHealthCheck(t *testing.T) {
 
 	t.Run("an explicit cmd skips the version gate", func(t *testing.T) {
 		c := enabled(Docker, "9.13.1.4") // far older than the built-in probe needs
-		c.Docker.Container.HealthCheck.Cmd = []string{"curl", "-fs", "http://localhost:8080/SEMP/v2/monitor"}
+		c.Docker.HealthCheck.Cmd = []string{"curl", "-fs", "http://localhost:8080/SEMP/v2/monitor"}
 		if err := c.Validate(Docker); err != nil {
 			t.Errorf("an operator-supplied probe must not be version-gated: %v", err)
 		}
-		// It still reaches exec, so it keeps the boundary check.
-		c.Docker.Container.HealthCheck.Cmd = []string{"curl", "-fs\n"}
-		if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "healthCheck.cmd") {
+		// It still reaches exec, so it keeps the boundary check, which is the module's now.
+		c.Docker.HealthCheck.Cmd = []string{"curl", "-fs\n"}
+		if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "docker.healthCheck.cmd[1]") {
 			t.Errorf("expected a control-character error for the probe argv, got: %v", err)
 		}
 	})
@@ -1002,15 +1022,16 @@ func TestValidateContainerBridge(t *testing.T) {
 // TestValidateContainerIdentifiers covers the format checks on the values that
 // reach the compose/quadlet artifact in structural positions: a container or node
 // name carrying a colon, '=' or newline would produce a broken artifact instead of
-// an error.
+// an error. The container name is the module's docker.name; the node names are this
+// tool's own.
 func TestValidateContainerIdentifiers(t *testing.T) {
 	bad := []string{"sol ace", "sol:ace", "sol=ace", "sol\nace", "sol/ace"}
 	for _, name := range bad {
-		t.Run("container.name "+name, func(t *testing.T) {
+		t.Run("docker.name "+name, func(t *testing.T) {
 			c := validContainerConfig(Docker, "true")
-			c.Docker.Container.Name = name
-			if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "docker.container.name") {
-				t.Errorf("expected a container.name format error for %q, got: %v", name, err)
+			c.Docker.Name = name
+			if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "docker.name") {
+				t.Errorf("expected a docker.name format error for %q, got: %v", name, err)
 			}
 		})
 		t.Run("redundancy.backup.name "+name, func(t *testing.T) {
@@ -1030,21 +1051,26 @@ func TestValidateContainerIdentifiers(t *testing.T) {
 	}
 }
 
-// TestValidateContainerRunUser pins the uid[:gid] form: the default "0:0" carries a
-// colon, so the identifier check cannot be reused verbatim here.
+// TestValidateContainerRunUser pins the module's runAs form: a numeric uid:gid, or the
+// word default for the image's own user. A name, a bare uid or a leading zero is refused,
+// naming the key.
 func TestValidateContainerRunUser(t *testing.T) {
-	for _, ok := range []string{"0:0", "1000", "1000:1000", "solace:solace"} {
-		c := validContainerConfig(Docker, "true")
-		c.Docker.Container.RunUser = ok
-		if err := c.Validate(Docker); err != nil {
-			t.Errorf("runUser %q must be accepted: %v", ok, err)
+	for _, p := range []Platform{Docker, Podman} {
+		key := platformKey(p) + ".runAs"
+		for _, ok := range []string{"0:0", "1000:1000", "1000001:0", "default"} {
+			c := validContainerConfig(p, "true")
+			c.Docker.RunAs, c.Podman.RunAs = ok, ok
+			if err := c.Validate(p); err != nil {
+				t.Errorf("%s %q must be accepted: %v", key, ok, err)
+			}
 		}
-	}
-	for _, bad := range []string{"1000 1000", "1000:", "root:root:root", "root\n"} {
-		c := validContainerConfig(Docker, "true")
-		c.Docker.Container.RunUser = bad
-		if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "runUser") {
-			t.Errorf("expected a runUser format error for %q, got: %v", bad, err)
+		for _, bad := range []string{"1000", "solace:solace", "1000 1000", "1000:", "root:root:root", "root\n",
+			"007:0"} {
+			c := validContainerConfig(p, "true")
+			c.Docker.RunAs, c.Podman.RunAs = bad, bad
+			if err := c.Validate(p); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("expected a %s format error for %q, got: %v", key, bad, err)
+			}
 		}
 	}
 }
@@ -1052,19 +1078,20 @@ func TestValidateContainerRunUser(t *testing.T) {
 // TestValidateK8sKeyValueEntries covers the "key: value" fragments the CR renderer
 // emits as mapping entries. The renderer quotes both halves, so the only
 // unrecoverable shape is an entry with no key -- which used to be pasted into the
-// manifest verbatim and corrupt it.
+// manifest verbatim and corrupt it. The Service annotations are a mapping now
+// (kubernetes.service.annotations), so only the placement labels are fragments.
 func TestValidateK8sKeyValueEntries(t *testing.T) {
 	cases := []struct {
 		name  string
 		apply func(*Config)
 		field string
 	}{
-		{"lb annotation without a colon", func(c *Config) {
-			c.K8s.LoadBalancer.Annotations = []string{"not-a-pair"}
-		}, "kubernetes.loadBalancer.annotations[0]"},
 		{"label with an empty key", func(c *Config) {
 			c.K8s.Placement.LabelsPrimary = []string{" : solace"}
 		}, "kubernetes.placement.labelsPrimary[0]"},
+		{"label without a colon", func(c *Config) {
+			c.K8s.Placement.LabelsMonitor = []string{"not-a-pair"}
+		}, "kubernetes.placement.labelsMonitor[0]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1078,15 +1105,16 @@ func TestValidateK8sKeyValueEntries(t *testing.T) {
 	}
 	// A value carrying a colon is fine: the renderer quotes it.
 	c := validK8sConfig()
-	c.K8s.LoadBalancer.Annotations = []string{"external-dns.alpha.kubernetes.io/target: https://x:8443"}
+	c.K8s.Service.Annotations = map[string]string{"external-dns.alpha.kubernetes.io/target": "https://x:8443"}
 	c.K8s.Placement.LabelsPrimary = []string{"nodetype: solace"}
 	if err := c.Validate(K8s); err != nil {
 		t.Errorf("a quoted-safe value must be accepted: %v", err)
 	}
 }
 
-// TestValidatePullPolicy covers the enum plus the empty case, which must stay
-// legal: unset means the renderer keeps writing the IfNotPresent it always did.
+// TestValidatePullPolicy covers the enum, now the module's, plus the empty case, which
+// must stay legal: ApplyDefaults fills IfNotPresent, and the module takes an empty word as
+// the cluster's own default.
 func TestValidatePullPolicy(t *testing.T) {
 	for _, ok := range []string{"", "Always", "IfNotPresent", "Never"} {
 		c := validK8sConfig()
@@ -1097,85 +1125,80 @@ func TestValidatePullPolicy(t *testing.T) {
 	}
 	c := validK8sConfig()
 	c.K8s.ImagePullPolicy = "always" // k8s is case-sensitive here
-	if err := c.Validate(K8s); err == nil || !strings.Contains(err.Error(), "kubernetes.imagePullPolicy must be") {
+	if err := c.Validate(K8s); err == nil || !strings.Contains(err.Error(), "\n  kubernetes.imagePullPolicy: ") {
 		t.Errorf("expected a pullPolicy enum error, got: %v", err)
 	}
 }
 
 // TestValidateK8sSecurityIDs: the four pod security ids reach the CR unquoted
-// (render.writeSecurity), where kubectl re-reads them as YAML -- so every spelling other
-// than plain decimal digits is refused at load, naming the field and the value, and so is
-// anything above the pod id ceiling Kubernetes enforces. "0" stays legal: the operator
-// reads it as its default.
+// (render.writeSecurity), where kubectl re-reads them as YAML -- so the module refuses at
+// load every stated spelling other than plain decimal digits up to the id ceiling
+// Kubernetes enforces, naming the key and never echoing a refused shape. Each pair is
+// stated whole or not at all, and the word default on both ids of a pair states none. An id
+// of 0 is this tool's own refusal (TestOwnRuleK8sSecurityIDs in validate_test.go).
 func TestValidateK8sSecurityIDs(t *testing.T) {
-	fields := []struct {
-		name string
-		set  func(*Config, string)
+	pairs := []struct {
+		first, second string
+		set           func(c *Config, first, second string)
 	}{
-		{"kubernetes.securityContext.runAsUser", func(c *Config, v string) { c.K8s.SecurityContext.RunAsUser = v }},
-		{"kubernetes.securityContext.fsGroup", func(c *Config, v string) { c.K8s.SecurityContext.FSGroup = v }},
-		{"kubernetes.containerSecurity.runAsUser", func(c *Config, v string) { c.K8s.ContainerSecurity.RunAsUser = v }},
-		{"kubernetes.containerSecurity.runAsGroup", func(c *Config, v string) { c.K8s.ContainerSecurity.RunAsGroup = v }},
+		{"kubernetes.securityContext.runAsUser", "kubernetes.securityContext.fsGroup", func(c *Config, a, b string) {
+			c.K8s.SecurityContext.RunAsUser, c.K8s.SecurityContext.FSGroup = a, b
+		}},
+		{"kubernetes.containerSecurity.runAsUser", "kubernetes.containerSecurity.runAsGroup", func(c *Config, a, b string) {
+			c.K8s.ContainerSecurity.RunAsUser, c.K8s.ContainerSecurity.RunAsGroup = a, b
+		}},
 	}
-	good := []string{"", "0", "1", "1000001", "2147483647"}
-	shape := []string{"abc", "-1", "+5", "1e6", "1000.0", " 1000", "1000 ", "1000\n", "007", "010", "0x3E8",
-		"1_000", "true", "1000001\n  developer: true", "1000001\n---\nkind: Secret"}
-	rangeBad := []string{"2147483648", "9223372036854775808"}
-	for _, f := range fields {
-		for _, v := range good {
-			t.Run("accepts/"+f.name+"/"+v, func(t *testing.T) {
+	good := [][2]string{{"", ""}, {"1", "1"}, {"1000001", "1000002"}, {"2147483647", "2147483647"}, {"default", "default"}}
+	const aboveCeiling = "2147483648"
+	bad := []string{"abc", "-1", "+5", "1e6", "1000.0", " 1000", "1000 ", "1000\n", "007", "010", "0x3E8",
+		"1_000", "true", "1000001\n  developer: true", "1000001\n---\nkind: Secret", "9223372036854775808", aboveCeiling}
+	for _, pr := range pairs {
+		for _, g := range good {
+			t.Run("accepts/"+pr.first+"/"+g[0], func(t *testing.T) {
 				c := validK8sConfig()
-				f.set(c, v)
+				pr.set(c, g[0], g[1])
 				if err := c.Validate(K8s); err != nil {
-					t.Errorf("%s = %q must be accepted: %v", f.name, v, err)
+					t.Errorf("%s = %q and %s = %q must be accepted: %v", pr.first, g[0], pr.second, g[1], err)
 				}
 			})
 		}
-		for kind, bad := range map[string][]string{"shape": shape, "range": rangeBad} {
-			for _, v := range bad {
-				t.Run(kind+"/"+f.name+"/"+v, func(t *testing.T) {
+		for _, v := range bad {
+			for _, side := range []string{pr.first, pr.second} {
+				t.Run("refuses/"+side+"/"+v, func(t *testing.T) {
 					c := validK8sConfig()
-					f.set(c, v)
+					if side == pr.first {
+						pr.set(c, v, "1000")
+					} else {
+						pr.set(c, "1000", v)
+					}
 					err := c.Validate(K8s)
 					if err == nil {
-						t.Fatalf("%s = %q must be refused", f.name, v)
+						t.Fatalf("%s = %q must be refused", side, v)
 					}
-					for _, want := range []string{f.name, strconv.Quote(v), "2147483647"} {
-						if !strings.Contains(err.Error(), want) {
-							t.Errorf("error %q should name %s", err, want)
-						}
+					// The module's line starts with the key, then the number when one is shown.
+					if msg := err.Error(); !strings.Contains(msg, "\n  "+side+": ") &&
+						!strings.Contains(msg, "\n  "+side+" ") {
+						t.Errorf("error %q should name %s", err, side)
+					}
+					// Only a number above the ceiling is shown; a refused shape never is.
+					if v != aboveCeiling && strings.Contains(err.Error(), strconv.Quote(v)) {
+						t.Errorf("error %q echoed the refused value", err)
 					}
 				})
 			}
 		}
-	}
-}
-
-// TestReadOnlyRootFilesystemIsRefusedByName: the key was removed -- this tool does not
-// support a read-only root filesystem -- so it must still DECODE, which keeps the error
-// about the key rather than a bare unknown field, and must then fail Validate naming it
-// and the value. false is refused too: it is as much a decision the operator believes is
-// in effect. The ids beside it are unaffected.
-func TestReadOnlyRootFilesystemIsRefusedByName(t *testing.T) {
-	for _, v := range []string{"true", "false"} {
-		t.Run(v, func(t *testing.T) {
-			path := writeTempYAML(t, minimalK8s("  containerSecurity:\n    runAsUser: \"1000001\"\n"+
-				"    readOnlyRootFilesystem: "+v+"\n"))
-			_, err := Load(path, K8s)
-			if err == nil {
-				t.Fatal("the removed key must fail the load")
+		t.Run("refuses one id of "+pr.first+" without the other", func(t *testing.T) {
+			c := validK8sConfig()
+			pr.set(c, "1000", "")
+			if err := c.Validate(K8s); err == nil || !strings.Contains(err.Error(), "\n  "+pr.second+": is not stated") {
+				t.Errorf("err = %v, want %s refused as not stated", err, pr.second)
 			}
-			for _, want := range []string{"kubernetes.containerSecurity.readOnlyRootFilesystem was removed",
-				"(got: " + v + ")", "drop the key"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q should say %q", err, want)
-				}
+			c = validK8sConfig()
+			pr.set(c, "default", "1000")
+			if err := c.Validate(K8s); err == nil || !strings.Contains(err.Error(), "\n  "+pr.first+": is not stated") {
+				t.Errorf("err = %v, want %s (the word default) refused as not stated", err, pr.first)
 			}
 		})
-	}
-	ok := writeTempYAML(t, minimalK8s("  containerSecurity:\n    runAsUser: \"1000001\"\n    runAsGroup: \"1000002\"\n"))
-	if _, err := Load(ok, K8s); err != nil {
-		t.Errorf("containerSecurity without the removed key must load: %v", err)
 	}
 }
 
@@ -1187,23 +1210,27 @@ func TestLoadSecurityIDsAsWritten(t *testing.T) {
 	if _, err := Load(ok, K8s); err != nil {
 		t.Errorf("unquoted decimal ids must load: %v", err)
 	}
+	// Both ids of the pair are stated, so the refusal is the spelling's and not the pair's.
 	for _, tc := range []struct{ body, field string }{
-		{"  securityContext:\n    runAsUser: 1e6\n", "kubernetes.securityContext.runAsUser"},
-		{"  securityContext:\n    fsGroup: 010\n", "kubernetes.securityContext.fsGroup"},
+		{"  securityContext:\n    runAsUser: 1e6\n    fsGroup: 1000\n", "kubernetes.securityContext.runAsUser"},
+		{"  securityContext:\n    runAsUser: 1000\n    fsGroup: 010\n", "kubernetes.securityContext.fsGroup"},
 	} {
 		_, err := Load(writeTempYAML(t, minimalK8s(tc.body)), K8s)
-		if err == nil || !strings.Contains(err.Error(), tc.field) {
-			t.Errorf("Load(%q) err = %v, want a refusal naming %s", tc.body, err, tc.field)
+		if err == nil || !strings.Contains(err.Error(), "the env file has 1 problem") ||
+			!strings.Contains(err.Error(), "\n  "+tc.field+": ") {
+			t.Errorf("Load(%q) err = %v, want the one refusal naming %s", tc.body, err, tc.field)
 		}
 	}
 }
 
 // TestValidateK8sDNSLabels covers H4: kubernetes.namespace, kubernetes.name, the
-// three secret names, and operator.namespace reach a hand-built Secret/namespace
+// four existing Secret names, and operator.namespace reach a hand-built Secret/namespace
 // manifest by string concatenation (k8s/secrets.go, k8s/prep.go) or the CR
 // (render/render.go), so a malformed value must be rejected as a Kubernetes
-// DNS-1123 label -- naming the field -- rather than splicing an extra document
-// or a broken mapping into the applied YAML.
+// DNS-1123 label or subdomain -- naming the field -- rather than splicing an extra
+// document or a broken mapping into the applied YAML. The module holds the name, the
+// namespace and its two Secret keys; this tool holds operator.namespace and its own two
+// Secret keys to the same rules.
 func TestValidateK8sDNSLabels(t *testing.T) {
 	type field struct {
 		field string
@@ -1219,11 +1246,17 @@ func TestValidateK8sDNSLabels(t *testing.T) {
 	}
 	// Secret names are the looser SUBDOMAIN rule, which is what Kubernetes really
 	// enforces on them. Holding these to the label rule would reject
-	// "prod.solace-admin-secret" -- accepted by kubectl today -- for no benefit.
+	// "prod.solace-admin-secret" -- accepted by kubectl today -- for no benefit. The
+	// credentials name drops semp.adminPass, since a Secret is named or built, never both.
 	subdomainFields := []field{
-		{"kubernetes.adminSecret", func(c *Config, v string) { c.K8s.AdminSecret = v }},
-		{"kubernetes.tlsServerSecret", func(c *Config, v string) { c.K8s.TLSServerSecret = v }},
-		{"kubernetes.imagePullSecret", func(c *Config, v string) { c.K8s.ImagePullSecret = v }},
+		{"kubernetes.secrets.credentials.existing", func(c *Config, v string) {
+			c.SEMP.AdminPass, c.K8s.Secrets.Credentials.Existing = "", v
+		}},
+		{"kubernetes.secrets.imagePull.existing", func(c *Config, v string) { c.K8s.Secrets.ImagePull.Existing = v }},
+		{"kubernetes.secrets.tls.existing", func(c *Config, v string) { c.K8s.Secrets.TLS.Existing = v }},
+		{"kubernetes.secrets.additionalUsers.existing", func(c *Config, v string) {
+			c.K8s.Secrets.AdditionalUsers.Existing = v
+		}},
 	}
 	type badCase struct{ name, value string }
 	// Rejected by BOTH rules -- these are the shapes that would splice an extra
@@ -1270,25 +1303,27 @@ func TestValidateK8sDNSLabels(t *testing.T) {
 			badCase{"leading dot", ".solace"},
 			badCase{"double dot", "sol..ace"},
 			badCase{"254 characters", strings.Repeat("a", 254)},
+			badCase{"a 64-character part", strings.Repeat("a", 64)},
 		))
 		t.Run(f.field+"/63-plus characters are fine for a subdomain", func(t *testing.T) {
 			c := validK8sConfig()
-			f.set(c, strings.Repeat("a", 64))
+			f.set(c, strings.Repeat("a", 40)+"."+strings.Repeat("b", 40))
 			if err := c.Validate(K8s); err != nil {
-				t.Errorf("a 64-character secret name is legal as a subdomain: %v", err)
+				t.Errorf("an 81-character secret name of two parts is legal as a subdomain: %v", err)
 			}
 		})
 	}
 }
 
 // TestValidateK8sOptionalSecretNamesStayOptional pins the rule-8 regression the
-// H4 hardening could have introduced: the three secret names and
+// H4 hardening could have introduced: the existing Secret names and
 // operator.namespace were never mandatory, and adding the DNS-1123 shape check
 // must not start requiring them -- every existing env file that leaves one
 // blank must keep loading.
 func TestValidateK8sOptionalSecretNamesStayOptional(t *testing.T) {
 	c := validK8sConfig()
-	c.K8s.AdminSecret, c.K8s.TLSServerSecret, c.K8s.ImagePullSecret, c.K8s.Operator.Namespace = "", "", "", ""
+	c.K8s.Secrets = KubeSecrets{}
+	c.K8s.Operator.Namespace = ""
 	if err := c.Validate(K8s); err != nil {
 		t.Errorf("empty optional secret-name fields must still validate: %v", err)
 	}
@@ -1305,7 +1340,7 @@ func TestValidatePlacementAffinity(t *testing.T) {
 	}{
 		{"unknown operator", func(c *Config) {
 			c.K8s.Placement.NodeAffinity.Required = []NodeMatchExpr{{Key: "k", Operator: "Contains"}}
-		}, "operator \"Contains\" is invalid"},
+		}, "required[0].operator is invalid"},
 		{"missing key", func(c *Config) {
 			c.K8s.Placement.NodeAffinity.Required = []NodeMatchExpr{{Operator: "Exists"}}
 		}, "required[0].key must be set"},
@@ -1348,81 +1383,35 @@ func TestValidatePlacementAffinity(t *testing.T) {
 	}
 }
 
-// TestValidateK8sPorts covers M11: kubernetes.ports entries reach
-// render.parsePort, which turns "name=container[:service][/proto]" into the
-// CR's unquoted containerPort/servicePort/protocol/name fields. Every shape
-// parsePort accepts must validate here too; the shapes it silently mishandles
-// (no '=', a non-numeric or out-of-range port, a bad protocol, a duplicate name
-// or container port) must be rejected naming the offending entry instead of
-// reaching the CR malformed.
-func TestValidateK8sPorts(t *testing.T) {
-	// Every shape parsePort accepts (render.go's parsePort / cut): name=container
-	// (service defaults to container, proto defaults TCP), name=container/proto,
-	// name=container:service, and name=container:service/proto -- proto matched
-	// case-insensitively, since parsePort never folds case itself.
-	valid := []string{
-		"tcp-web=8008",
-		"tls-web=1443/UDP",
-		"tcp-web=8008:9008",
-		"tcp-web=8008:9008/tcp",
-	}
-	for _, entry := range valid {
-		t.Run("valid/"+entry, func(t *testing.T) {
-			c := validK8sConfig()
-			c.K8s.Ports = []string{entry}
-			if err := c.Validate(K8s); err != nil {
-				t.Errorf("a shape parsePort accepts must validate (%q): %v", entry, err)
-			}
-		})
-	}
-
-	// In order: the "name:port" typo (M11's motivating case, no '='), port 0,
-	// port 65536, a non-numeric port, a bad protocol, a port name over the
-	// 15-character cap, a duplicate port name, a duplicate container port, and a
-	// duplicate SERVICE port -- the last of which the function's own doc comment
-	// promised and the code did not check, so two entries publishing one service
-	// port reached the CR and silently collapsed to one.
-	bad := []struct {
-		entries []string
-		want    string
-	}{
-		{[]string{"tcp-web:8008"}, "must have the form name=port"},
-		{[]string{"tcp-web=0"}, "kubernetes.ports[0]"},
-		{[]string{"tcp-web=65536"}, "kubernetes.ports[0]"},
-		{[]string{"tcp-web=abc"}, "must be numeric"},
-		{[]string{"tcp-web=8008/xyz"}, "must be TCP or UDP"},
-		{[]string{"this-name-is-too-long=8008"}, "at most 15 characters"},
-		{[]string{"tcp-web=8008", "tcp-web=9008"}, "names must be unique"},
-		{[]string{"tcp-web=8008", "tls-web=8008"}, "ports must be unique"},
-		{[]string{"tcp-web=8008:9008", "tls-web=8009:9008"}, "service port 9008 is also used"},
-	}
-	for _, tc := range bad {
-		t.Run(strings.Join(tc.entries, ","), func(t *testing.T) {
-			c := validK8sConfig()
-			c.K8s.Ports = tc.entries
-			err := c.Validate(K8s)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("entries %v: error = %v, want it to mention %q", tc.entries, err, tc.want)
-			}
-		})
-	}
-}
-
 func TestValidateContainerBadNetworkMode(t *testing.T) {
 	c := validContainerConfig(Podman, "true")
 	c.Podman.Network.Mode = "sidecar"
-	if err := c.Validate(Podman); err == nil || !strings.Contains(err.Error(), "network.mode must be") {
+	if err := c.Validate(Podman); err == nil || !strings.Contains(err.Error(), "\n  podman.network.mode: ") {
 		t.Errorf("expected bad network mode error, got: %v", err)
 	}
 }
 
-// TestValidateDockerComposeCommand covers the compose command as an exec-bound
-// Command, the same boundary check kubernetes.command and docker.command get.
+// TestValidateDockerComposeCommand: docker.compose is a word now, not a command line --
+// empty or plugin for `docker compose`, standalone for the docker-compose binary. Any
+// other word is refused naming the key, and standalone has no context flag, so a stated
+// docker.context beside it is refused naming docker.context.
 func TestValidateDockerComposeCommand(t *testing.T) {
+	for _, ok := range []string{"", "plugin", "standalone"} {
+		c := validContainerConfig(Docker, "true")
+		c.Docker.Compose = ok
+		if err := c.Validate(Docker); err != nil {
+			t.Errorf("docker.compose %q must be accepted: %v", ok, err)
+		}
+	}
 	c := validContainerConfig(Docker, "true")
-	c.Docker.Compose = Command{"docker", ""}
-	if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "docker.compose[1]") {
-		t.Errorf("expected an empty-argument error for docker.compose, got: %v", err)
+	c.Docker.Compose = "docker-compose"
+	if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "\n  docker.compose: ") {
+		t.Errorf("expected docker.compose refused, got: %v", err)
+	}
+	c = validContainerConfig(Docker, "true")
+	c.Docker.Compose, c.Docker.Context = "standalone", "remote"
+	if err := c.Validate(Docker); err == nil || !strings.Contains(err.Error(), "\n  docker.context: ") {
+		t.Errorf("expected docker.context refused beside standalone compose, got: %v", err)
 	}
 }
 
@@ -1435,13 +1424,21 @@ func TestValidateUnknownPlatform(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unknown platform") {
 		t.Errorf("expected unknown platform error, got: %v", err)
 	}
+	if err := c.ValidateLight(Platform("nope")); err == nil || !strings.Contains(err.Error(), "unknown platform") {
+		t.Errorf("ValidateLight: expected unknown platform error, got: %v", err)
+	}
 }
 
+// TestValidateBadRedundancy: redundancy.enabled is this tool's own enum, checked by the
+// full check once the module accepts the file, and first among the light check's own rules.
 func TestValidateBadRedundancy(t *testing.T) {
-	c := &Config{Redundancy: Redundancy{Enabled: "sometimes"}}
-	err := c.Validate(K8s)
-	if err == nil || !strings.Contains(err.Error(), "redundancy.enabled must be") {
+	c := validK8sConfig()
+	c.Redundancy.Enabled = "sometimes"
+	if err := c.Validate(K8s); err == nil || !strings.Contains(err.Error(), "redundancy.enabled must be") {
 		t.Errorf("expected redundancy enum error, got: %v", err)
+	}
+	if err := c.ValidateLight(K8s); err == nil || !strings.Contains(err.Error(), "redundancy.enabled must be") {
+		t.Errorf("ValidateLight: expected redundancy enum error, got: %v", err)
 	}
 }
 
@@ -1595,7 +1592,7 @@ func TestLoadSuccess(t *testing.T) {
 	yaml := `redundancy:
   enabled: "false"
 image:
-  repo: solace/broker
+  name: solace/broker
   tag: latest
 semp:
   adminPass: s3cret
@@ -1710,10 +1707,11 @@ func TestLoadUnknownFieldHasNoConvertHint(t *testing.T) {
 }
 
 func TestLoadValidationError(t *testing.T) {
-	// Parses fine, but mandatory fields are missing -> Validate fails.
+	// Parses fine, but the module's mandatory keys are missing -> Validate fails with its
+	// list: image.name, kubernetes.name and kubernetes.namespace.
 	path := writeTempYAML(t, "redundancy:\n  enabled: \"false\"\n")
 	_, err := Load(path, K8s)
-	if err == nil || !strings.Contains(err.Error(), "these fields must not be empty:") {
+	if err == nil || !strings.Contains(err.Error(), "the env file has 3 problems") {
 		t.Errorf("expected validation error, got: %v", err)
 	}
 }
@@ -1725,7 +1723,7 @@ func TestLoadValidationError(t *testing.T) {
 // fields.
 func minimalK8s(body string) string {
 	return "redundancy:\n  enabled: \"false\"\n" +
-		"image:\n  repo: solace/broker\n  tag: \"10.26.0\"\n" +
+		"image:\n  name: solace/broker\n  tag: \"10.26.0\"\n" +
 		"kubernetes:\n  name: b\n  namespace: ns\n  storage:\n    msgNodeSize: 10Gi\n" +
 		body
 }
@@ -1833,27 +1831,41 @@ func TestSecretRefsLeaveLiteralsAlone(t *testing.T) {
 
 // --- additional users --------------------------------------------------------
 
-// TestAdditionalUserNameFollowsTheBrokerRule covers the broker's OWN grammar, which
-// applies wherever the user is created and so is checked on every platform: start with a
-// letter or '_', 1-32 characters. Checked at load because the broker would otherwise reject
-// it at CREATE time -- on a running deployment, after everything else has been applied.
+// TestAdditionalUserNameFollowsTheBrokerRule covers the broker's OWN grammar as this tool
+// holds it, which applies wherever the user is created and so is checked on every platform:
+// start with a lower-case letter, then lower-case letters, digits, '-' or '.', 1-32
+// characters. An underscore is refused because the broker splits its username_<name>_*
+// settings on '_', and an upper-case letter is refused rather than lower-cased. Checked at
+// load because the broker would otherwise reject it at CREATE time -- on a running
+// deployment, after everything else has been applied.
 func TestAdditionalUserNameFollowsTheBrokerRule(t *testing.T) {
 	bad := []struct{ name, why string }{
 		{"1user", "starts with a digit"},
 		{"-user", "starts with a hyphen"},
 		{".user", "starts with a dot"},
+		{"_user", "starts with an underscore"},
+		{"app_user", "carries an underscore"},
+		{"User", "carries an upper-case letter"},
 		{strings.Repeat("u", 33), "33 characters, one over the limit"},
 		{"", "empty"},
 	}
 	for _, tc := range bad {
 		c := validContainerConfig(Docker, "false")
 		c.SEMP.AdditionalUsers = []AdditionalUser{{Username: tc.name, AccessLevel: "read-only", Password: "p"}}
-		if err := c.Validate(Docker); err == nil {
+		err := c.Validate(Docker)
+		if err == nil {
 			t.Errorf("username %q (%s) must be refused", tc.name, tc.why)
+			continue
+		}
+		if !strings.Contains(err.Error(), "semp.additionalUsers[0].username") {
+			t.Errorf("username %q: error %q should name the key", tc.name, err)
+		}
+		if tc.name != "" && strings.Contains(err.Error(), strconv.Quote(tc.name)) {
+			t.Errorf("username %q: the refusal must not show the value: %v", tc.name, err)
 		}
 	}
-	// The boundaries themselves are legal: a leading underscore, and exactly 32 characters.
-	for _, ok := range []string{"_user", strings.Repeat("u", 32)} {
+	// The boundaries themselves are legal: one letter, and exactly 32 characters.
+	for _, ok := range []string{"a", strings.Repeat("u", 32)} {
 		c := validContainerConfig(Docker, "false")
 		c.SEMP.AdditionalUsers = []AdditionalUser{{Username: ok, AccessLevel: "read-only", Password: "p"}}
 		if err := c.Validate(Docker); err != nil {
@@ -1951,42 +1963,51 @@ func TestValidateAdditionalUsers(t *testing.T) {
 
 // TestAdditionalUserNamesCollideOnDocker pins the fold-collision rule where it applies.
 //
-// Two usernames differing only in '.', '_' or '-' are distinct to the broker but fold to
+// Two usernames differing only in '.' or '-' are distinct to the broker but fold to
 // ONE docker host variable name (render's ContainerSecret.EnvVar maps every non-alphanumeric
 // to '_'), which would feed one user's password to both. It is checked here rather than at
 // deploy time so both offending fields can be named.
 //
 // It is docker-specific for a reason worth stating: on Kubernetes the stricter username
 // rule rejects a '-' or '.' outright, so the pair can never be formed there in the first
-// place. This used to live in the shared table and stopped meaning anything on the k8s half.
-// TestAdditionalUserNamesDoNotCollideOnKubernetes is the other half of that.
+// place. TestAdditionalUserNamesDoNotCollideOnKubernetes is the other half of that.
 func TestAdditionalUserNamesCollideOnDocker(t *testing.T) {
 	c := validContainerConfig(Docker, "false")
 	c.SEMP.AdditionalUsers = []AdditionalUser{
 		{Username: "svc-a", AccessLevel: "none", Password: "pw"},
-		{Username: "svc_a", AccessLevel: "none", Password: "pw"},
+		{Username: "svc.a", AccessLevel: "none", Password: "pw"},
 	}
 	err := c.Validate(Docker)
 	if err == nil {
 		t.Fatal("two usernames folding to one host variable must be refused")
 	}
-	if !strings.Contains(err.Error(), "collides with") {
-		t.Errorf("error %q should name the collision and both usernames", err)
+	for _, want := range []string{"semp.additionalUsers[1].username", "collides with", `"svc-a"`, "SVC_A"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should name the collision and both usernames (%s)", err, want)
+		}
 	}
 }
 
-// TestAdditionalUserNamesDoNotCollideOnKubernetes: the fold is a docker concern and the
-// check now says so. Kubernetes projects these as Secret keys one-to-one into the
-// environment with no folding, so `SVC_A` and `svc_a` are two distinct variables there --
-// and the rule, applied unconditionally, refused a configuration that would have worked.
+// TestAdditionalUserNamesDoNotCollideOnKubernetes: the fold is a docker concern. On
+// Kubernetes the pair that folds together can no longer be formed: the broker rule
+// leaves only '.' and '-' to differ in, and the Kubernetes rule refuses either outright,
+// so the pair is refused for the variable Kubernetes would drop and never as a collision.
 func TestAdditionalUserNamesDoNotCollideOnKubernetes(t *testing.T) {
 	c := validK8sConfig()
 	c.SEMP.AdditionalUsers = []AdditionalUser{
-		{Username: "SVC_A", AccessLevel: "none", Password: "pw"},
-		{Username: "svc_a", AccessLevel: "none", Password: "pw"},
+		{Username: "svc-a", AccessLevel: "none", Password: "pw"},
+		{Username: "svc.a", AccessLevel: "none", Password: "pw"},
+	}
+	err := c.Validate(K8s)
+	if err == nil || !strings.Contains(err.Error(), "DROPS") || strings.Contains(err.Error(), "collides with") {
+		t.Errorf("err = %v, want the first name refused for the dropped variable, not as a collision", err)
+	}
+	c.SEMP.AdditionalUsers = []AdditionalUser{
+		{Username: "svca", AccessLevel: "none", Password: "pw"},
+		{Username: "svcb", AccessLevel: "none", Password: "pw"},
 	}
 	if err := c.Validate(K8s); err != nil {
-		t.Errorf("two case-distinct usernames are distinct environment variables on Kubernetes: %v", err)
+		t.Errorf("two distinct plain usernames must load on Kubernetes: %v", err)
 	}
 }
 
@@ -2079,21 +2100,661 @@ func TestValidateAdditionalUserControlChars(t *testing.T) {
 	}
 }
 
-// TestLegacyAdminSectionIsRejectedByName covers the rename's own migration path. An env
-// file still carrying `admin:` would otherwise fail with yaml's bare "field admin not
-// found in type config.Config", which names the problem and nothing else -- so the section
-// is decoded into a map purely to be refused with the new name, the two keys that were
-// also renamed, and the one that was removed.
-func TestLegacyAdminSectionIsRejectedByName(t *testing.T) {
-	c := validK8sConfig()
-	c.LegacyAdmin = map[string]any{"pass": "s3cret"}
-	err := c.Validate(K8s)
-	if err == nil {
-		t.Fatal("an env file still using `admin:` must be told about the rename")
-	}
-	for _, want := range []string{"admin:", "semp:", "adminPass", "adminPassEnv", "user:", "REMOVED"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error must mention %q so a mechanical rename is not left half-done, got:\n%s", want, err)
+// --- shared keys: security ids, defaults, the light check, the strict decode --------
+
+// TestStatedID: a security id is stated when it is set and is not the module's word
+// default, which asks for the operator's own id. The word is matched exactly: Default is
+// an id the module refuses, and 0 is one this tool refuses (validateK8sIDs).
+func TestStatedID(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"", false},
+		{"default", false},
+		{"1000001", true},
+		{"0", true},
+		{"Default", true},
+	} {
+		if got := StatedID(tc.id); got != tc.want {
+			t.Errorf("StatedID(%q) = %v, want %v", tc.id, got, tc.want)
 		}
+	}
+}
+
+// TestSecurityConfiguredWithTheWordDefault: a securityContext or containerSecurity block
+// is configured when any id in it is stated. The word default on every id states none, so
+// the CR carries no block and the operator applies its own ids; one stated id beside it
+// configures the block.
+func TestSecurityConfiguredWithTheWordDefault(t *testing.T) {
+	var pod PodSecurity
+	var ctr ContainerSecurity
+	if pod.Configured() || ctr.Configured() {
+		t.Error("an empty block must not count as configured")
+	}
+	pod.RunAsUser, pod.FSGroup = "default", "default"
+	ctr.RunAsUser, ctr.RunAsGroup = "default", "default"
+	if pod.Configured() || ctr.Configured() {
+		t.Errorf("the word default on every id states none: pod %+v, container %+v", pod, ctr)
+	}
+	for _, tc := range []struct {
+		name string
+		set  func(*PodSecurity, *ContainerSecurity)
+		pod  bool
+		ctr  bool
+	}{
+		{"securityContext.runAsUser", func(p *PodSecurity, _ *ContainerSecurity) { p.RunAsUser = "1000" }, true, false},
+		{"securityContext.fsGroup", func(p *PodSecurity, _ *ContainerSecurity) { p.FSGroup = "1000" }, true, false},
+		{"containerSecurity.runAsUser", func(_ *PodSecurity, c *ContainerSecurity) { c.RunAsUser = "1000" }, false,
+			true},
+		{"containerSecurity.runAsGroup", func(_ *PodSecurity, c *ContainerSecurity) { c.RunAsGroup = "1000" }, false,
+			true},
+	} {
+		p, c := pod, ctr
+		tc.set(&p, &c)
+		if p.Configured() != tc.pod || c.Configured() != tc.ctr {
+			t.Errorf("%s stated beside default: pod configured %v, container configured %v; want %v, %v",
+				tc.name, p.Configured(), c.Configured(), tc.pod, tc.ctr)
+		}
+	}
+}
+
+// loadTestBool writes a *bool key's value as the env file would: true, false, or nil when
+// the key is not stated.
+func loadTestBool(b *bool) string {
+	if b == nil {
+		return "nil"
+	}
+	return strconv.FormatBool(*b)
+}
+
+// TestApplyDefaultsFillsTheSharedKeys: the module fills no default of its own, so each
+// shared key this tool has a default for is filled by ApplyDefaults, one row per default,
+// and a stated value is kept. The rows that want "" are the keys left unfilled on purpose:
+// network.mode, whose empty value is the engine's own network (host is an opt-in
+// widening); the client keys, whose empty values are docker and kubectl; and the security
+// ids, which the operator fills. The operator's image and resources are this tool's own
+// keys, filled in the same pass.
+func TestApplyDefaultsFillsTheSharedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		p      Platform
+		key    string
+		stated string
+		want   string
+		field  func(*Config) *string
+	}{
+		{K8s, "kubernetes.imagePullPolicy", "", "IfNotPresent",
+			func(c *Config) *string { return &c.K8s.ImagePullPolicy }},
+		{K8s, "kubernetes.imagePullPolicy", "Always", "Always",
+			func(c *Config) *string { return &c.K8s.ImagePullPolicy }},
+		{K8s, "kubernetes.service.type", "", "LoadBalancer",
+			func(c *Config) *string { return &c.K8s.Service.Type }},
+		{K8s, "kubernetes.service.type", "ClusterIP", "ClusterIP",
+			func(c *Config) *string { return &c.K8s.Service.Type }},
+		{K8s, "kubernetes.placement.spread", "", "preferred",
+			func(c *Config) *string { return &c.K8s.Placement.Spread }},
+		{K8s, "kubernetes.resources.memory", "", "3410Mi",
+			func(c *Config) *string { return &c.K8s.Resources.Memory }},
+		{K8s, "kubernetes.resources.memory", "8Gi", "8Gi",
+			func(c *Config) *string { return &c.K8s.Resources.Memory }},
+		{K8s, "kubernetes.operator.image.name", "", DefaultOperatorImageName,
+			func(c *Config) *string { return &c.K8s.Operator.Image.Name }},
+		{K8s, "kubernetes.operator.image.tag", "", DefaultOperatorImageTag,
+			func(c *Config) *string { return &c.K8s.Operator.Image.Tag }},
+		{K8s, "kubernetes.operator.resources.cpu", "", "500m",
+			func(c *Config) *string { return &c.K8s.Operator.Resources.CPU }},
+		{K8s, "kubernetes.operator.resources.memory", "", "512Mi",
+			func(c *Config) *string { return &c.K8s.Operator.Resources.Memory }},
+		{K8s, "kubernetes.cli", "", "",
+			func(c *Config) *string { return &c.K8s.CLI }},
+		{K8s, "kubernetes.securityContext.runAsUser", "", "",
+			func(c *Config) *string { return &c.K8s.SecurityContext.RunAsUser }},
+		{K8s, "kubernetes.containerSecurity.runAsGroup", "", "",
+			func(c *Config) *string { return &c.K8s.ContainerSecurity.RunAsGroup }},
+
+		{Docker, "docker.name", "", "solace",
+			func(c *Config) *string { return &c.Docker.Name }},
+		{Docker, "docker.runAs", "", ImageRunUser,
+			func(c *Config) *string { return &c.Docker.RunAs }},
+		{Docker, "docker.runAs", "default", ImageRunUser,
+			func(c *Config) *string { return &c.Docker.RunAs }},
+		{Docker, "docker.runAs", "0:0", "0:0",
+			func(c *Config) *string { return &c.Docker.RunAs }},
+		{Docker, "docker.restart", "", "always",
+			func(c *Config) *string { return &c.Docker.Restart }},
+		{Docker, "docker.restart", "no", "no",
+			func(c *Config) *string { return &c.Docker.Restart }},
+		{Docker, "docker.imagePullPolicy", "", "missing",
+			func(c *Config) *string { return &c.Docker.ImagePullPolicy }},
+		{Docker, "docker.projectName", "", DefaultProjectName,
+			func(c *Config) *string { return &c.Docker.ProjectName }},
+		{Docker, "docker.resources.memory", "", "6898m",
+			func(c *Config) *string { return &c.Docker.Resources.Memory }},
+		{Docker, "docker.resources.cpuset", "", "0-1",
+			func(c *Config) *string { return &c.Docker.Resources.CPUSet }},
+		{Docker, "docker.healthCheck.interval", "", "5s",
+			func(c *Config) *string { return &c.Docker.HealthCheck.Interval }},
+		{Docker, "docker.healthCheck.timeout", "", "5s",
+			func(c *Config) *string { return &c.Docker.HealthCheck.Timeout }},
+		{Docker, "docker.healthCheck.startPeriod", "", "60s",
+			func(c *Config) *string { return &c.Docker.HealthCheck.StartPeriod }},
+		{Docker, "docker.network.mode", "", "",
+			func(c *Config) *string { return &c.Docker.Network.Mode }},
+		{Docker, "docker.cli", "", "",
+			func(c *Config) *string { return &c.Docker.CLI }},
+		{Docker, "docker.compose", "", "",
+			func(c *Config) *string { return &c.Docker.Compose }},
+		{Docker, "docker.context", "", "",
+			func(c *Config) *string { return &c.Docker.Context }},
+
+		{Podman, "podman.name", "", "solace",
+			func(c *Config) *string { return &c.Podman.Name }},
+		{Podman, "podman.runAs", "", RootlessRunUser,
+			func(c *Config) *string { return &c.Podman.RunAs }},
+		{Podman, "podman.runAs", "default", RootlessRunUser,
+			func(c *Config) *string { return &c.Podman.RunAs }},
+		{Podman, "podman.restart", "", "always",
+			func(c *Config) *string { return &c.Podman.Restart }},
+		{Podman, "podman.imagePullPolicy", "", "missing",
+			func(c *Config) *string { return &c.Podman.ImagePullPolicy }},
+		{Podman, "podman.resources.memory", "", "6898m",
+			func(c *Config) *string { return &c.Podman.Resources.Memory }},
+		{Podman, "podman.resources.cpuset", "", "0-1",
+			func(c *Config) *string { return &c.Podman.Resources.CPUSet }},
+		{Podman, "podman.healthCheck.interval", "", "5s",
+			func(c *Config) *string { return &c.Podman.HealthCheck.Interval }},
+		{Podman, "podman.healthCheck.timeout", "", "5s",
+			func(c *Config) *string { return &c.Podman.HealthCheck.Timeout }},
+		{Podman, "podman.healthCheck.startPeriod", "", "60s",
+			func(c *Config) *string { return &c.Podman.HealthCheck.StartPeriod }},
+		{Podman, "podman.network.mode", "", "",
+			func(c *Config) *string { return &c.Podman.Network.Mode }},
+	} {
+		c := &Config{}
+		*tc.field(c) = tc.stated
+		c.ApplyDefaults(tc.p)
+		if got := *tc.field(c); got != tc.want {
+			t.Errorf("%s %s stated as %q: after ApplyDefaults %q, want %q", tc.p, tc.key, tc.stated, got, tc.want)
+		}
+	}
+
+	// The keys that are not text: readOnlyRoot is a stated false unless written, and the
+	// retries a stated count.
+	for _, p := range []Platform{Docker, Podman} {
+		c := &Config{}
+		c.ApplyDefaults(p)
+		b := c.ContainerBlock(p)
+		ro := c.Docker.ReadOnlyRoot
+		if p == Podman {
+			ro = c.Podman.ReadOnlyRoot
+		}
+		if got := loadTestBool(ro); got != "false" {
+			t.Errorf("%s.readOnlyRoot after ApplyDefaults = %s, want false", p, got)
+		}
+		if b.HealthCheck.Retries != 3 {
+			t.Errorf("%s.healthCheck.retries after ApplyDefaults = %d, want 3", p, b.HealthCheck.Retries)
+		}
+		on := true
+		c = &Config{}
+		c.Docker.ReadOnlyRoot, c.Podman.ReadOnlyRoot = &on, &on
+		c.Docker.HealthCheck.Retries, c.Podman.HealthCheck.Retries = 5, 5
+		c.ApplyDefaults(p)
+		if got := loadTestBool(c.Docker.ReadOnlyRoot) + "/" + loadTestBool(c.Podman.ReadOnlyRoot); got != "true/true" {
+			t.Errorf("%s: a stated readOnlyRoot must be kept, got %s", p, got)
+		}
+		if got := c.ContainerBlock(p).HealthCheck.Retries; got != 5 {
+			t.Errorf("%s: stated retries must be kept, got %d", p, got)
+		}
+	}
+	// Rootful podman is a privileged engine, so it takes the image's own user.
+	c := &Config{}
+	c.Podman.Rootful = true
+	c.ApplyDefaults(Podman)
+	if c.Podman.RunAs != ImageRunUser {
+		t.Errorf("rootful podman.runAs after ApplyDefaults = %q, want %q", c.Podman.RunAs, ImageRunUser)
+	}
+}
+
+// TestDefaultsLandBeforeTheSharedCheck: the module requires docker.projectName, the
+// container name and readOnlyRoot stated, yet the docker and podman starters leave all
+// three out. They load because ApplyDefaults runs before the module's check: the same
+// decoded starter is refused with those keys named when the defaults are skipped, and the
+// file loads when they are not.
+func TestDefaultsLandBeforeTheSharedCheck(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	for _, tc := range []struct {
+		p        Platform
+		unstated []string
+	}{
+		{Docker, []string{"docker.projectName", "docker.name", "docker.readOnlyRoot"}},
+		{Podman, []string{"podman.name", "podman.readOnlyRoot"}},
+	} {
+		ex, err := examples.Get(string(tc.p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := DecodeStrict(ex.Body)
+		if err != nil {
+			t.Fatalf("%s starter: %v", tc.p, err)
+		}
+		err = c.Validate(tc.p)
+		if err == nil {
+			t.Fatalf("%s starter without its defaults must be refused by the module", tc.p)
+		}
+		for _, key := range tc.unstated {
+			if !strings.Contains(err.Error(), "\n  "+key+": ") {
+				t.Errorf("%s: err = %v, want %s refused as unstated", tc.p, err, key)
+			}
+		}
+		if _, err := Load(writeTempYAML(t, string(ex.Body)), tc.p); err != nil {
+			t.Errorf("%s starter must load once the defaults land before the check: %v", tc.p, err)
+		}
+	}
+}
+
+// TestLoadIgnoresTheOldSecretNameKeys: kubernetes.adminSecret, tlsServerSecret and
+// imagePullSecret are read and ignored in this release (docs/migration.md), so a file still
+// carrying them loads under both checks, with no rule held to their values. The Secret
+// names come from kubernetes.secrets and the material alone: derived when the file gives
+// the material, the existing name when it names one, none otherwise -- never an old value.
+func TestLoadIgnoresTheOldSecretNameKeys(t *testing.T) {
+	const image = "image:\n  name: solace/broker\n  tag: \"10.26.0\"\n"
+	const kube = "kubernetes:\n  name: b\n  namespace: ns\n  storage:\n    msgNodeSize: 10Gi\n" +
+		"  adminSecret: Old_Admin_Secret\n  tlsServerSecret: Old_Tls_Secret\n  imagePullSecret: Old_Pull_Secret\n"
+	for _, tc := range []struct {
+		name string
+		doc  string
+		want [3]string
+	}{
+		{"no material", image + kube, [3]string{"", "", ""}},
+		{"material", image + "  user: reg-user\n  pass: reg-pass\nsemp:\n  adminPass: s3cret\n" + kube,
+			[3]string{"b-admin", "", "b-image-pull"}},
+		{"existing", image + kube + "  secrets:\n    credentials:\n      existing: new-admin\n" +
+			"    tls:\n      existing: new-tls\n    imagePull:\n      existing: new-pull\n",
+			[3]string{"new-admin", "new-tls", "new-pull"}},
+	} {
+		path := writeTempYAML(t, tc.doc)
+		for _, loader := range []struct {
+			name string
+			fn   func(string, Platform, ...string) (*Config, error)
+		}{{"Load", Load}, {"LoadLight", LoadLight}} {
+			c, err := loader.fn(path, K8s)
+			if err != nil {
+				t.Errorf("%s/%s: the old keys must be ignored, got: %v", tc.name, loader.name, err)
+				continue
+			}
+			got := [3]string{c.AdminSecretName(), c.TLSServerSecretName(), c.ImagePullSecretName()}
+			if got != tc.want {
+				t.Errorf("%s/%s: Secret names (credentials, tls, imagePull) = %q, want %q", tc.name, loader.name, got,
+					tc.want)
+			}
+		}
+	}
+}
+
+// TestLoadResolvesTheImageAccountFromTheEnvironment: image.userEnv is new beside
+// image.passEnv, and both are read at load like every other ...Env key. The module refuses
+// a literal beside its variable, and the resolved account is such a pair by then, so the
+// load passing shows the module is handed the keys as written (sharedImage). An unset
+// variable is refused naming the key and the variable, never a value.
+func TestLoadResolvesTheImageAccountFromTheEnvironment(t *testing.T) {
+	t.Setenv("SOLACE_TEST_REG_USER", "reg-user-from-env")
+	t.Setenv("SOLACE_TEST_REG_PASS", "reg-pass-from-env")
+	doc := func(userEnv string) string {
+		return "image:\n  name: solace/broker\n  tag: \"10.26.0\"\n  userEnv: " + userEnv + "\n" +
+			"  passEnv: SOLACE_TEST_REG_PASS\n" +
+			"kubernetes:\n  name: b\n  namespace: ns\n  storage:\n    msgNodeSize: 10Gi\n"
+	}
+	c, err := Load(writeTempYAML(t, doc("SOLACE_TEST_REG_USER")), K8s)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Image.User != "reg-user-from-env" || c.Image.Pass != "reg-pass-from-env" {
+		t.Errorf("image account = %q/%q, want both read from the environment", c.Image.User, c.Image.Pass)
+	}
+	if got := c.ImagePullSecretName(); got != "b-image-pull" {
+		t.Errorf("ImagePullSecretName = %q, want the Secret built from the account", got)
+	}
+	_, err = Load(writeTempYAML(t, doc("SOLACE_TEST_REG_MISSING")), K8s)
+	if err == nil {
+		t.Fatal("an unset image.userEnv variable must fail the load")
+	}
+	for _, want := range []string{"image.userEnv", "SOLACE_TEST_REG_MISSING", "not set"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "-from-env") {
+		t.Errorf("the error echoed a secret value: %v", err)
+	}
+}
+
+// TestLoadLightTakesAFileWithOnlyTheKeysItUses: a command other than validate, deploy and
+// generate reads only the keys it uses, so a file holding just those loads with the
+// defaults filled: a Kubernetes file naming only the broker, or not even that (the
+// operator commands need neither), and docker and podman files with no image and no
+// password. The full check still refuses each of them.
+func TestLoadLightTakesAFileWithOnlyTheKeysItUses(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, tc := range []struct {
+		p    Platform
+		body string
+	}{
+		{K8s, "kubernetes:\n  name: b\n  namespace: ns\n"},
+		{K8s, "kubernetes:\n  cli: oc\n"},
+		{Docker, "docker:\n  context: remote\n"},
+		{Podman, "podman:\n  name: broker\n"},
+	} {
+		path := writeTempYAML(t, tc.body)
+		c, err := LoadLight(path, tc.p)
+		if err != nil {
+			t.Errorf("%s %q: LoadLight: %v", tc.p, tc.body, err)
+			continue
+		}
+		if c.Redundancy.Enabled != "false" {
+			t.Errorf("%s %q: the defaults were not filled (redundancy.enabled %q)", tc.p, tc.body, c.Redundancy.Enabled)
+		}
+		if _, err := Load(path, tc.p); err == nil {
+			t.Errorf("%s %q: the full check must still refuse a file with no image", tc.p, tc.body)
+		}
+	}
+}
+
+// TestLoadLightHoldsTheClientKeysAndNames: the light check holds the client keys, the
+// names that reach a command line, and every other shared value the file holds to the
+// module's rules, per platform, in the module's counted list. An empty Kubernetes name or
+// namespace is not a problem here: a value left out is asked only by the full check.
+func TestLoadLightHoldsTheClientKeysAndNames(t *testing.T) {
+	for _, tc := range []struct {
+		p    Platform
+		body string
+		key  string
+	}{
+		{K8s, "kubernetes:\n  cli: helm\n", "kubernetes.cli"},
+		{K8s, "kubernetes:\n  contextFile: -kubeconfig\n", "kubernetes.contextFile"},
+		{K8s, "kubernetes:\n  context: two words\n", "kubernetes.context"},
+		{K8s, "kubernetes:\n  name: Bad_Name\n", "kubernetes.name"},
+		{K8s, "kubernetes:\n  namespace: Bad_NS\n", "kubernetes.namespace"},
+		{K8s, "kubernetes:\n  name: \"\"\n  namespace: \"\"\n", ""},
+		{K8s, "kubernetes:\n  imagePullPolicy: always\n", "kubernetes.imagePullPolicy"},
+		{K8s, "image:\n  name: Solace/Broker\n", "image.name"},
+		{Docker, "docker:\n  cli: podman\n", "docker.cli"},
+		{Docker, "docker:\n  compose: v2\n", "docker.compose"},
+		{Docker, "docker:\n  context: -ctx\n", "docker.context"},
+		{Docker, "docker:\n  name: Bad_Name\n", "docker.name"},
+		{Docker, "docker:\n  restart: sometimes\n", "docker.restart"},
+		{Podman, "podman:\n  rootful: true\n  name: Bad_Name\n", "podman.name"},
+		{Podman, "podman:\n  rootful: true\n  restart: unless-stopped\n", "podman.restart"},
+	} {
+		_, err := LoadLight(writeTempYAML(t, tc.body), tc.p)
+		if tc.key == "" {
+			if err != nil {
+				t.Errorf("%s %q: the light check must not hold this file: %v", tc.p, tc.body, err)
+			}
+			continue
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), "the env file has ") ||
+			!strings.Contains(err.Error(), "\n  "+tc.key+": ") {
+			t.Errorf("%s %q: err = %v, want the module's one problem on %s", tc.p, tc.body, err, tc.key)
+		}
+	}
+}
+
+// TestLoadLightRunsTheExecGuards: the light check keeps the execution guard over every
+// command line, the kubernetes one included on docker, since a replication passSecret is
+// read with it. A client key outside the light set still cannot reach os/exec unguarded.
+func TestLoadLightRunsTheExecGuards(t *testing.T) {
+	_, err := LoadLight(writeTempYAML(t, "kubernetes:\n  cli: bogus\n"), Docker)
+	if err == nil {
+		t.Fatal("a kubernetes.cli outside the allowlist must fail the light load on docker too")
+	}
+	for _, want := range []string{"kubernetes.cli", "is not a binary this tool runs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "the env file has") {
+		t.Errorf("the guard refuses this key, not the module: %v", err)
+	}
+}
+
+// TestRequireBrokerTarget: a broker command other than validate, deploy and generate
+// needs kubernetes.name and kubernetes.namespace, which the light check lets a file leave
+// out; each missing one is named, a blank value counts as missing, and docker and podman
+// need nothing here (the container name is defaulted).
+func TestRequireBrokerTarget(t *testing.T) {
+	c := &Config{}
+	if err := c.RequireBrokerTarget(K8s); err == nil ||
+		err.Error() != "these fields must not be empty: kubernetes.name, kubernetes.namespace" {
+		t.Errorf("both missing: err = %v", err)
+	}
+	c.K8s.Name, c.K8s.Namespace = "  ", "ns"
+	if err := c.RequireBrokerTarget(K8s); err == nil ||
+		err.Error() != "these fields must not be empty: kubernetes.name" {
+		t.Errorf("blank name: err = %v", err)
+	}
+	c.K8s.Name = "b"
+	if err := c.RequireBrokerTarget(K8s); err != nil {
+		t.Errorf("both named: %v", err)
+	}
+	for _, p := range []Platform{Docker, Podman} {
+		if err := (&Config{}).RequireBrokerTarget(p); err != nil {
+			t.Errorf("%s needs no broker target: %v", p, err)
+		}
+	}
+}
+
+// TestValidateLightKeepsTheSecretAndReplicationRules: the light check still holds the
+// secrets that reach a curl config to their characters and a replication block to its
+// shape, on a file that needs nothing else, each refused as the full check refuses it and
+// with no secret shown.
+func TestValidateLightKeepsTheSecretAndReplicationRules(t *testing.T) {
+	c := &Config{}
+	c.ApplyDefaults(K8s)
+	c.SEMP.AdminPass = "sec\nret-UNIQUE"
+	err := c.ValidateLight(K8s)
+	if err == nil || !strings.Contains(err.Error(), "semp.adminPass") || strings.Contains(err.Error(), "UNIQUE") {
+		t.Errorf("control character: err = %v, want semp.adminPass refused without its value", err)
+	}
+	c = &Config{}
+	c.ApplyDefaults(K8s)
+	c.Replication.Sites = []ReplSite{{VirtualRouterName: "site-a"}}
+	err = c.ValidateLight(K8s)
+	if err == nil || !strings.Contains(err.Error(), "replication.sites must hold exactly 2 entries") {
+		t.Errorf("one site: err = %v, want the pair rule", err)
+	}
+}
+
+// loadTestUnknownDoc writes a document that sets key to 1 under node, a dotted path of
+// blocks in which a segment ending in [] is a list whose first entry holds the rest. It
+// returns the document, the line of key and the full path a message writes for key.
+func loadTestUnknownDoc(node, key string) (doc string, line int, path string) {
+	var b strings.Builder
+	col, dash := 0, false
+	write := func(text string) {
+		line++
+		pad := strings.Repeat(" ", col)
+		if dash {
+			pad = strings.Repeat(" ", col-2) + "- "
+		}
+		b.WriteString(pad + text + "\n")
+	}
+	if node != "" {
+		for _, seg := range strings.Split(node, ".") {
+			name, entry := strings.CutSuffix(seg, "[]")
+			write(name + ":")
+			path += name
+			if entry {
+				path += "[0]"
+			}
+			path += "."
+			col, dash = col+2, entry
+		}
+	}
+	write(key + ": 1")
+	return b.String(), line, path + key
+}
+
+// loadTestUnknownKeyRefused asserts the strict decode's refusal of the key at path on line:
+// the full path and the line, the two pages that list the keys, and no Go type.
+func loadTestUnknownKeyRefused(t *testing.T, doc string, line int, path string) {
+	t.Helper()
+	_, err := DecodeStrict([]byte(doc))
+	if err == nil {
+		t.Errorf("%s: the unknown key must be refused:\n%s", path, doc)
+		return
+	}
+	msg := err.Error()
+	want := "line " + strconv.Itoa(line) + ": the key " + path + " is not one this tool reads"
+	if !strings.Contains(msg, want) {
+		t.Errorf("%s: error %q does not say %q", path, msg, want)
+	}
+	for _, hint := range []string{"docs/configuration.md", "docs/migration.md"} {
+		if !strings.Contains(msg, hint) {
+			t.Errorf("%s: error %q does not point at %s", path, msg, hint)
+		}
+	}
+	if strings.Contains(msg, "not found in type") || strings.Contains(msg, "config.") {
+		t.Errorf("%s: error %q names a Go type", path, msg)
+	}
+}
+
+// TestDecodeStrictRefusesAnUnknownKeyInEverySection: the strict decode refuses a key this
+// tool does not read in every block of the file, the module's blocks among them, and the
+// message names the key by its full path (a list entry by its index) and its line, with
+// the two pages that list the keys and never a Go type. The scaling block decodes itself
+// and names the key with the settings it takes.
+func TestDecodeStrictRefusesAnUnknownKeyInEverySection(t *testing.T) {
+	for _, node := range []string{
+		"", "image", "redundancy", "redundancy.primary", "semp", "semp.additionalUsers[]", "tls",
+		"replication.sites[]", "broker", "broker.domainCerts", "docker", "docker.network", "docker.resources",
+		"docker.healthCheck", "docker.ulimits", "podman", "podman.network", "podman.resources",
+		"podman.healthCheck", "kubernetes", "kubernetes.resources", "kubernetes.secrets",
+		"kubernetes.secrets.credentials", "kubernetes.secrets.tls", "kubernetes.storage",
+		"kubernetes.securityContext", "kubernetes.containerSecurity", "kubernetes.placement",
+		"kubernetes.service", "kubernetes.service.ports[]", "kubernetes.service.loadBalancer",
+		"kubernetes.operator", "kubernetes.operator.image", "kubernetes.operator.resources", "extraHosts[]",
+	} {
+		doc, line, path := loadTestUnknownDoc(node, "bogusKey")
+		loadTestUnknownKeyRefused(t, doc, line, path)
+	}
+	_, err := DecodeStrict([]byte("scaling:\n  bogusKey: 1\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2: scaling.bogusKey is not a scaling setting") {
+		t.Errorf("scaling: err = %v, want the key named with its line", err)
+	}
+}
+
+// TestDecodeStrictRefusesOldKeysAsUnknown: a key renamed or removed in this release is an
+// unknown key like any other -- none is kept only to be refused by name -- and the message
+// sends the operator to docs/migration.md, which lists each with its replacement. The
+// three old Kubernetes Secret keys are read and ignored instead
+// (TestLoadIgnoresTheOldSecretNameKeys), and scaling.maxPool is refused by the scaling
+// block (TestScalingMaxPoolIsAnUnknownKey in scaling_test.go).
+func TestDecodeStrictRefusesOldKeysAsUnknown(t *testing.T) {
+	for _, tc := range []struct{ node, key string }{
+		{"", "admin"},
+		{"image", "repo"},
+		{"docker", "container"},
+		{"docker", "command"},
+		{"docker", "composeFile"},
+		{"docker", "runtime"},
+		{"docker.ulimits", "nofile"},
+		{"docker.ulimits", "memlock"},
+		{"docker.resources", "cpu"},
+		{"podman", "container"},
+		{"podman", "quadletDir"},
+		{"podman", "baseDir"},
+		{"podman", "rootless"},
+		{"podman", "command"},
+		{"podman", "runtime"},
+		{"podman.resources", "cpu"},
+		{"kubernetes", "command"},
+		{"kubernetes", "runtime"},
+		{"kubernetes", "msgNode"},
+		{"kubernetes", "ports"},
+		{"kubernetes", "loadBalancer"},
+		{"kubernetes.containerSecurity", "readOnlyRootFilesystem"},
+		{"kubernetes.operator", "cpu"},
+		{"kubernetes.operator", "mem"},
+		{"replication.sites[].via.kubernetes", "command"},
+		{"broker", "cliScriptsFolder"},
+		{"broker", "diagDir"},
+		{"broker.domainCerts", "folder"},
+	} {
+		doc, line, path := loadTestUnknownDoc(tc.node, tc.key)
+		loadTestUnknownKeyRefused(t, doc, line, path)
+	}
+}
+
+// TestDecodeStrictNamesTheKindOfAWrongValue: a value of the wrong kind is named by its key
+// path and line with the kind the key takes -- a number, a list, a block, text, or true or
+// false -- and never the value, which may be a secret written under the wrong key, nor a
+// Go type. Two old shapes read this way: a one-string kubernetes.operator.image and a
+// list-form docker.compose.
+func TestDecodeStrictNamesTheKindOfAWrongValue(t *testing.T) {
+	for _, tc := range []struct {
+		doc  string
+		want string
+	}{
+		{"podman:\n  rootful: maybe\n", "line 2: podman.rootful takes true or false"},
+		{"docker:\n  readOnlyRoot: sometimes\n", "line 2: docker.readOnlyRoot takes true or false"},
+		{"kubernetes:\n  service:\n    ports:\n    - port: http\n", "line 4: kubernetes.service.ports[0].port takes a number"},
+		{"docker:\n  healthCheck:\n    retries: three\n", "line 3: docker.healthCheck.retries takes a number"},
+		{"docker:\n  network:\n    ports: 8080\n", "line 3: docker.network.ports takes a list"},
+		{"extraHosts:\n- ip: 10.0.0.5\n  hostnames: mq1.internal\n", "line 3: extraHosts[0].hostnames takes a list"},
+		{"image: solace\n", "line 1: image takes a block"},
+		{"kubernetes:\n  operator:\n    image: solace/op:1.4\n", "line 3: kubernetes.operator.image takes a block"},
+		{"tls: UNIQUE-SECRET-VALUE\n", "line 1: tls takes a block"},
+		{"timezone:\n  zone: UTC\n", "line 2: timezone takes text"},
+		{"docker:\n  compose:\n  - docker\n  - compose\n", "line 3: docker.compose takes text"},
+		{"semp:\n  adminPass:\n    value: UNIQUE-SECRET-VALUE\n", "line 3: semp.adminPass takes text"},
+	} {
+		_, err := DecodeStrict([]byte(tc.doc))
+		if err == nil {
+			t.Errorf("%q: a value of the wrong kind must be refused", tc.doc)
+			continue
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, tc.want) {
+			t.Errorf("%q: error %q does not say %q", tc.doc, msg, tc.want)
+		}
+		for _, leak := range []string{"UNIQUE", "cannot unmarshal", "config.", "envblock."} {
+			if strings.Contains(msg, leak) {
+				t.Errorf("%q: error %q shows %q", tc.doc, msg, leak)
+			}
+		}
+	}
+}
+
+// TestDecodeErrorFallbacks: the rewording never loses the error. A key or a value the
+// parsed document does not hold on the reported line keeps yaml's bare key name or reads
+// "the value"; any other decode error is returned unchanged; and documentRoot takes a node
+// that is not a document, or a document with nothing in it, as the root itself.
+func TestDecodeErrorFallbacks(t *testing.T) {
+	raw := []byte("image:\n  name: solace/broker\n")
+	err := decodeError(errors.New("yaml: unmarshal errors:\n  line 9: field ghost not found in type config.Config"), raw)
+	if err == nil || !strings.Contains(err.Error(), "line 9: the key ghost is not one this tool reads") ||
+		!strings.Contains(err.Error(), "docs/migration.md") {
+		t.Errorf("unknown key off the document: err = %v", err)
+	}
+	err = decodeError(errors.New("yaml: unmarshal errors:\n  line 7: cannot unmarshal !!str `x` into int"), raw)
+	if err == nil || !strings.Contains(err.Error(), "line 7: the value takes a number") ||
+		strings.Contains(err.Error(), "docs/migration.md") {
+		t.Errorf("wrong kind off the document: err = %v", err)
+	}
+	other := errors.New("yaml: line 1: did not find expected key")
+	if got := decodeError(other, raw); got != other {
+		t.Errorf("an error that is neither kind must be returned as it is, got %v", got)
+	}
+	m := &yaml.Node{Kind: yaml.MappingNode}
+	if documentRoot(m) != m {
+		t.Error("documentRoot must take a mapping node as the root")
+	}
+	empty := &yaml.Node{Kind: yaml.DocumentNode}
+	if documentRoot(empty) != empty {
+		t.Error("documentRoot must take an empty document as the root")
 	}
 }

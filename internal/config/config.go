@@ -3,6 +3,11 @@
 // replaces the two bash bootstraps (000-env.sh and docker-podman/000-env.sh):
 // shared identity/image/admin/tls/redundancy live at the top level;
 // platform-specific knobs live under kubernetes/docker/podman, with the HA group under redundancy.
+//
+// The keys both tools share are the shared module's own blocks (package envblock),
+// inlined into the structs below beside this tool's own keys. The module checks those
+// keys (shared.go) and fills no default: this package fills its defaults first
+// (ApplyDefaults) and runs its own rules after the module's check (validate.go).
 package config
 
 import (
@@ -10,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/execguard"
 	"gopkg.in/yaml.v3"
 )
@@ -42,17 +48,19 @@ type Config struct {
 	// value leaves the broker on the image default rather than pinning a region.
 	Timezone string `yaml:"timezone"`
 
-	Image Image `yaml:"image"`
-	SEMP  SEMP  `yaml:"semp"`
-	// LegacyAdmin catches the section's former name so a stale env file gets a message
-	// naming the rename, not a bare unknown-field decode error. Rejected in Validate;
-	// map[string]any rather than SEMP so its CONTENTS never have to decode -- the old
-	// shape had keys this one does not.
-	LegacyAdmin map[string]any `yaml:"admin"`
-	TLS         TLS            `yaml:"tls"`
-	Scaling     Scaling        `yaml:"scaling"`
-	Replication Replication    `yaml:"replication"`
-	Broker      Broker         `yaml:"broker"`
+	// ExtraHosts is the shared module's optional top-level list of host entries,
+	// written to the container's /etc/hosts on docker and podman (from step 2 of the
+	// adoption round; until then it is checked and not yet rendered). On Kubernetes it
+	// is refused at load in every command (refuseUnappliable): the operator's
+	// PubSubPlusEventBroker resource has no field for host entries.
+	ExtraHosts []envblock.ExtraHost `yaml:"extraHosts"`
+
+	Image       Image       `yaml:"image"`
+	SEMP        SEMP        `yaml:"semp"`
+	TLS         TLS         `yaml:"tls"`
+	Scaling     Scaling     `yaml:"scaling"`
+	Replication Replication `yaml:"replication"`
+	Broker      Broker      `yaml:"broker"`
 
 	K8s    K8sConfig    `yaml:"kubernetes"`
 	Docker DockerConfig `yaml:"docker"`
@@ -81,64 +89,85 @@ type Config struct {
 	// depend on the environment the test happens to run in. Unexported for the
 	// same reason baseDir is -- no env file can supply its own answer here.
 	homeDir func() (string, error)
+
+	// unset holds, after a light load, each secret whose ...Env key names a variable
+	// this shell has not set, keyed by the secret field it would have filled. The field
+	// stays empty; a command that uses it asks UnsetSecret and fails naming the key.
+	unset map[*string]error
 }
 
-// AdditionalUsersSecretName is the Secret carrying admin.additionalUsers, which the broker
-// CR names in spec.extraEnvVarsSecret: <kubernetes.name>-additional-users.
+// UnsetSecret reports why the secret field at f is empty after a light load: the error
+// names its ...Env key and the variable that is not set. It is nil when the field was
+// resolved, written literally or never referenced. Only the light load leaves a variable
+// unresolved; the full load refuses it.
+func (c *Config) UnsetSecret(f *string) error { return c.unset[f] }
+
+// The four Secrets the broker CR names follow one rule (the owner's Secrets ruling,
+// 2026-11-27): material in the env file means this tool builds the Secret under its
+// DERIVED name (<kubernetes.name>-admin, -tls, -image-pull, -additional-users); a name in
+// kubernetes.secrets.<kind>.existing means the CR references that Secret and this tool
+// builds, applies and deletes nothing for it; both is a load error (validateK8sSecretRefs,
+// and the module's check for the image-pull Secret); neither builds and names nothing.
 //
-// Derived only, unlike adminSecret/tlsServerSecret/imagePullSecret, which may be configured
-// and are derived only when left unset (AdminSecretName, TLSServerSecretName,
-// ImagePullSecretName). It
-// holds nothing an operator would want to create themselves -- this tool is the only thing
-// that writes it -- and it cannot collide: two brokers in one namespace would already
-// collide on the CR name itself, and different namespaces cannot collide at all.
+// Each name method therefore returns the derived name whenever the material is there,
+// and the existing name otherwise. A file that states both never passes the full load,
+// and on a light command (remove among them) the derived name wins, so a Secret the file
+// only names is never one this tool deletes. The old keys kubernetes.adminSecret,
+// tlsServerSecret and imagePullSecret are read and ignored (K8sConfig): nothing here
+// reads them.
 //
-// It lives here rather than in internal/k8s because internal/render needs it too, to emit
-// the CR field, and render cannot import k8s (k8s imports render). One definition, two
-// callers, in the leaf they share.
+// They live here rather than in internal/k8s because internal/render needs them too, to
+// emit the CR fields, and render cannot import k8s (k8s imports render). One definition,
+// two callers, in the leaf they share.
+
+// ManagesAdditionalUsersSecret reports whether this tool builds the Secret carrying
+// semp.additionalUsers, which is true exactly when the env file lists any.
+func (c *Config) ManagesAdditionalUsersSecret() bool { return len(c.SEMP.AdditionalUsers) > 0 }
+
+// AdditionalUsersSecretName is the Secret the broker CR names in spec.extraEnvVarsSecret:
+// <kubernetes.name>-additional-users when the env file lists additional users,
+// kubernetes.secrets.additionalUsers.existing otherwise, or "" when there is neither.
 func (c *Config) AdditionalUsersSecretName() string {
-	return c.K8s.Name + "-additional-users"
+	if c.ManagesAdditionalUsersSecret() && c.K8s.Name != "" {
+		return c.K8s.Name + "-additional-users"
+	}
+	return c.K8s.Secrets.AdditionalUsers.Existing
 }
 
 // ManagesAdminSecret reports whether this tool builds the broker's credentials Secret on
 // Kubernetes, which is true exactly when the env file supplies the admin password to build
-// it from. The rule ManagesTLSSecret and ManagesImagePullSecret follow, for the same
-// reason: naming the Secret (kubernetes.adminSecret) only says the CR should reference
-// one. With no password this tool builds, applies and deletes nothing for it -- the
-// Secret is the operator's own, or, with no name either, the Solace operator generates
-// one itself (OperatorAdminSecretName). semp.adminPassEnv needs no separate check:
-// resolveSecretRefs has already resolved it into SEMP.AdminPass during Load.
+// it from. With no password this tool builds, applies and deletes nothing for it -- the
+// Secret is the one kubernetes.secrets.credentials.existing names, or, with no name
+// either, the Solace operator generates one itself (OperatorAdminSecretName).
+// semp.adminPassEnv states the material as much as the literal does, whether or not its
+// variable is set: a light load leaves an unset one unresolved, and remove still has to
+// delete the Secret deploy built.
 //
 // The monitor password and the pre-shared key are entries of this same Secret, so they
-// need it: validateK8s refuses either without semp.adminPass.
+// need it: validateK8sSecretRefs refuses either without semp.adminPass.
 func (c *Config) ManagesAdminSecret() bool {
-	return c.SEMP.AdminPass != ""
+	return c.SEMP.AdminPass != "" || c.SEMP.AdminPassEnv != ""
 }
 
 // AdminSecretName is the credentials Secret the broker CR's adminCredentialsSecret names,
-// or "" when the CR omits the field and the operator generates one. ImagePullSecretName's
-// three states: a configured kubernetes.adminSecret always wins, whether this tool builds
-// it (semp.adminPass set) or only references a Secret someone else made; with a password
-// but no name the default <kubernetes.name>-admin is derived; with neither there is
-// nothing to reference. As with TLSServerSecretName, nothing is derived from an empty
-// kubernetes.name, and every reader goes through here rather than K8s.AdminSecret.
+// or "" when the CR omits the field and the operator generates one: <kubernetes.name>-admin
+// when this tool builds it (semp.adminPass set), kubernetes.secrets.credentials.existing
+// otherwise. Nothing is derived from an empty kubernetes.name.
 func (c *Config) AdminSecretName() string {
-	if c.K8s.AdminSecret != "" {
-		return c.K8s.AdminSecret
-	}
 	if c.ManagesAdminSecret() && c.K8s.Name != "" {
 		return c.K8s.Name + "-admin"
 	}
-	return ""
+	return c.K8s.Secrets.Credentials.Existing
 }
 
 // OperatorAdminSecretName is the Secret the Solace operator generates when the CR names
 // no adminCredentialsSecret: <kubernetes.name>-pubsubplus-admin-creds, holding a random
 // username_admin_password. The operator owns it (a controller reference to the CR), so it
 // is deleted with the broker. Spelled here rather than in internal/k8s because
-// validateK8s refuses a kubernetes.adminSecret in the operator's namespace of names, and
-// config must not import k8s; TestOperatorAdminSecretNameMatchesTheBrokerNames in
-// internal/k8s is what stops it drifting from the names that package derives.
+// validateK8sSecretRefs refuses a kubernetes.secrets.credentials.existing in the
+// operator's namespace of names, and config must not import k8s;
+// TestOperatorAdminSecretNameMatchesTheBrokerNames in internal/k8s is what stops it
+// drifting from the names that package derives.
 func (c *Config) OperatorAdminSecretName() string {
 	return c.K8s.Name + operatorObjectInfix + "admin-creds"
 }
@@ -156,68 +185,44 @@ func (c *Config) PSKConfigured() bool {
 
 // ManagesTLSSecret reports whether this tool builds the TLS Secret itself, which is true
 // exactly when the env file supplies the material to build it from. Naming the Secret
-// (kubernetes.tlsServerSecret) only says the broker should USE one: it may already exist,
-// created by hand or by cert-manager, in which case the CR references it by name and
-// nothing here reads, applies or deletes it.
+// (kubernetes.secrets.tls.existing) only says the broker should USE one: it already
+// exists, created by hand or by cert-manager, in which case the CR references it by name
+// and nothing here reads, applies or deletes it.
 func (c *Config) ManagesTLSSecret() bool {
 	return c.TLS.Cert != "" || c.TLS.CertKey != ""
 }
 
 // TLSServerSecretName is the TLS Secret the broker CR's tls block references, or "" when
-// there is none and the CR carries no tls block. ImagePullSecretName's three states, for
-// the same reasons: a configured kubernetes.tlsServerSecret always wins, whether this tool
-// builds the Secret behind it (tls.cert/certKey supplied) or merely points the CR at one
-// that already exists (made by hand, or by cert-manager); with the files but no name the
-// default <kubernetes.name>-tls is derived, so a supplied pair can no longer be silently
-// unused; with neither there is nothing to reference. The default is derived only under
-// ManagesTLSSecret -- never invented for an unnamed Secret with no files behind it -- and
-// only with a kubernetes.name to derive it from, since "-tls" alone is no Secret name.
+// there is none and the CR carries no tls block: <kubernetes.name>-tls when this tool
+// builds it from tls.cert and tls.certKey, kubernetes.secrets.tls.existing otherwise.
 //
-// Every reader of the name goes through here rather than K8s.TLSServerSecret: the CR,
-// the Secret built from the files, the delete set and the server-certs routing have to
-// agree on one name, and a derived default read raw at any one of them is a CR pointing
-// at a Secret nothing built.
+// Every reader of the name goes through here: the CR, the Secret built from the files,
+// the delete set and the server-certs routing have to agree on one name, and a derived
+// default read raw at any one of them is a CR pointing at a Secret nothing built.
 func (c *Config) TLSServerSecretName() string {
-	if c.K8s.TLSServerSecret != "" {
-		return c.K8s.TLSServerSecret
-	}
 	if c.ManagesTLSSecret() && c.K8s.Name != "" {
 		return c.K8s.Name + "-tls"
 	}
-	return ""
+	return c.K8s.Secrets.TLS.Existing
 }
 
 // ManagesImagePullSecret reports whether this tool builds the broker's image-pull Secret
 // itself, which is true exactly when the env file supplies registry credentials to build it
-// from. It is ManagesTLSSecret's rule again, for the same reason: naming the Secret
-// (kubernetes.imagePullSecret) only says the broker should USE one -- it may already exist,
-// created by hand or by a cluster admin, in which case the CR references it by name and
-// nothing here builds, applies or deletes it. "Or equivalent" (image.passEnv) needs no
-// separate check here: resolveSecretRefs (secretref.go) resolves it into Image.Pass during
-// Load, so testing Image.Pass alone already covers it.
+// from. "Or equivalent" (image.userEnv, image.passEnv) states the material too, whether
+// or not its variable is set, for the reason ManagesAdminSecret gives.
 func (c *Config) ManagesImagePullSecret() bool {
-	return c.Image.User != "" && c.Image.Pass != ""
+	return (c.Image.User != "" || c.Image.UserEnv != "") && (c.Image.Pass != "" || c.Image.PassEnv != "")
 }
 
-// ImagePullSecretName is the name the broker CR should reference, or "" when there is
-// nothing to reference. Three states, and the middle one is the one a future reader will
-// otherwise "fix" into an error: kubernetes.imagePullSecret set names a Secret this tool
-// either builds (credentials present, below) or merely points the CR at (credentials
-// absent -- the same bring-your-own case ManagesTLSSecret documents, and NOT an invention:
-// mirroring it is the consistent choice, where refusing it would reject a pull secret a
-// cluster admin or external-secrets legitimately pre-created); neither a configured name
-// nor credentials means no pullSecrets block anywhere. The default is derived only under
-// ManagesImagePullSecret -- never invented for an unnamed Secret with no credentials behind
-// it -- which is what keeps every reference site an `if n := c.ImagePullSecretName(); n !=
-// ""` rename rather than a restructure.
+// ImagePullSecretName is the name the broker CR's pullSecrets entry references, or ""
+// when there is nothing to reference: <kubernetes.name>-image-pull when this tool builds
+// it from the registry account, kubernetes.secrets.imagePull.existing otherwise. The
+// module's check refuses the existing name beside a registry account.
 func (c *Config) ImagePullSecretName() string {
-	if c.K8s.ImagePullSecret != "" {
-		return c.K8s.ImagePullSecret
-	}
-	if c.ManagesImagePullSecret() {
+	if c.ManagesImagePullSecret() && c.K8s.Name != "" {
 		return c.K8s.Name + "-image-pull"
 	}
-	return ""
+	return c.K8s.Secrets.ImagePull.Existing
 }
 
 // RedundancyEnabled reports HA mode (redundancy.enabled: true). Container HA and k8s HA
@@ -225,40 +230,13 @@ func (c *Config) ImagePullSecretName() string {
 func (c *Config) RedundancyEnabled() bool { return c.Redundancy.Enabled == "true" }
 
 // Command is an external command line: argv[0] plus any leading arguments that
-// precede every call's own. It exists so the platform CLI can be more than a
-// binary name -- `oc`, `microk8s kubectl`, or a profile like
-// `kubectl --kubeconfig /path/.kubeconfig-cluster` (bash/env/customer-sample:7).
-//
-// The bash bootstraps got this for free by expanding ${KUBE} and
-// ${CONTAINER_RUNTIME} unquoted, which word-splits. Go's exec never splits and
-// never involves a shell, so the split happens here instead.
+// precede every call's own. It is no longer read from the env file: the structured
+// client keys (kubernetes.cli, contextFile and context; docker.cli, compose and context;
+// a replication site's via.kubernetes keys) are turned into one by execguard.go's
+// builders, until the shared module's clients take those keys over (step 3 of the
+// adoption round). Each key's value stays one argv entry, so nothing is ever split on
+// whitespace.
 type Command []string
-
-// UnmarshalYAML accepts either a scalar, split on whitespace exactly as the
-// bash bootstraps' unquoted expansion did, or an explicit sequence, which is the
-// only way to express a token that itself contains a space (a binary path under
-// "C:\Program Files\..."). Whitespace splitting deliberately does not honour
-// embedded quotes -- neither did bash's word splitting.
-func (c *Command) UnmarshalYAML(value *yaml.Node) error {
-	switch value.Kind {
-	case yaml.ScalarNode:
-		var s string
-		if err := value.Decode(&s); err != nil {
-			return err
-		}
-		*c = strings.Fields(s)
-	case yaml.SequenceNode:
-		var parts []string
-		if err := value.Decode(&parts); err != nil {
-			return err
-		}
-		*c = parts
-	default:
-		return fmt.Errorf("line %d: a command must be a string (split on whitespace) "+
-			"or a list of exact arguments", value.Line)
-	}
-	return nil
-}
 
 // Name is argv[0] -- the executable actually run.
 func (c Command) Name() string {
@@ -295,24 +273,22 @@ func (c Command) Argv(extra ...string) []string {
 func (c Command) String() string { return strings.Join(c, " ") }
 
 // Image is the broker image reference and registry credentials, shared by every
-// platform (k8s builds the regcred Secret from user/pass; docker and podman feed
-// them to `<runtime> login`). The k8s-only pull knobs -- the pull-secret NAME and
-// the pull policy -- live under kubernetes.* instead.
+// platform: the shared module's image block (registry, name, tag, user, userEnv, pass,
+// passEnv), which the module checks. Kubernetes builds the image-pull Secret from the
+// account; the pull policy and the name of an existing pull Secret live under
+// kubernetes.* instead. This tool refuses a digest in image.tag (validateOwn): the CR
+// writes the repository and the tag apart, and the health-check gate reads a version
+// from the tag.
 type Image struct {
-	Repo     string `yaml:"repo"`     // SOLBK_IMAGE
-	Tag      string `yaml:"tag"`      // SOLBK_IMG_TAG
-	Registry string `yaml:"registry"` // IMAGEREPO_HOST (optional prefix)
-	User     string `yaml:"user"`     // IMAGEREPO_USER
-	Pass     string `yaml:"pass"`     // IMAGEREPO_PASS (secret)
-	PassEnv  string `yaml:"passEnv"`  // env var holding pass instead
+	envblock.Image `yaml:",inline"`
 }
 
 // Ref is the fully-qualified image reference, with the optional registry prefix.
 func (i Image) Ref() string {
 	if i.Registry != "" {
-		return fmt.Sprintf("%s/%s:%s", i.Registry, i.Repo, i.Tag)
+		return fmt.Sprintf("%s/%s:%s", i.Registry, i.Name, i.Tag)
 	}
-	return fmt.Sprintf("%s:%s", i.Repo, i.Tag)
+	return fmt.Sprintf("%s:%s", i.Name, i.Tag)
 }
 
 // TagVersion parses the leading major.minor of the image tag ("10.26.1.5" -> 10,
@@ -403,8 +379,8 @@ type AdditionalUser struct {
 }
 
 // TLS is the broker server certificate + trusted CAs, shared by every platform.
-// The k8s Secret built from these files is named by Config.TLSServerSecretName:
-// kubernetes.tlsServerSecret, or <kubernetes.name>-tls when that is unset.
+// The k8s Secret built from these files is <kubernetes.name>-tls
+// (Config.TLSServerSecretName).
 type TLS struct {
 	Cert    string   `yaml:"cert"`    // SOLBK_TLS_CERT
 	CertKey string   `yaml:"certKey"` // SOLBK_TLS_CERTKEY
@@ -444,21 +420,10 @@ type Scaling struct {
 	MaxSubscriptions    int `yaml:"maxSubscriptions"`    // system_scaling_maxsubscriptioncount
 	MaxGuaranteedMsgMB  int `yaml:"maxGuaranteedMsgMB"`  // system_scaling_maxguaranteedmessagesize
 
-	// MaxPool is retained so an env file carrying the removed maxPool fails with
-	// an actionable error instead of a bare unknown-field decode error. It named
-	// the same broker setting as MaxSpoolUsageMB -- one concept under two keys,
-	// one per platform -- which is exactly what this block no longer has. It is
-	// NOT an alias like the pairs above: nothing decides which of maxPool and
-	// maxSpoolUsageMB would win if both were set, where every alias pair above
-	// has a defined answer (an error naming both). That undefined-winner problem
-	// is why it was removed rather than folded in as a third spelling.
-	MaxPool int `yaml:"maxPool"`
-
 	// CPU is the broker CPU the MaxConnections tier fixes, derived in
 	// ApplyDefaults once MaxConnections resolves (scaling.go). Not read from
 	// YAML, so no env file can set it: k8s renders it as messagingNodeCpu,
-	// docker and podman as their own CPU cap. It replaces the independently
-	// settable kubernetes.msgNode.cpu, which could contradict the tier.
+	// docker and podman as their own CPU cap; no key could contradict the tier.
 	// Scaling.UnmarshalYAML refuses both `cpu` and `messagingNodeCpu` as
 	// scaling: keys by name (scalingDenylist), for the same reason: neither
 	// spelling of a derived value belongs in this schema.
@@ -551,14 +516,17 @@ type ReplVia struct {
 // Set reports whether this site declares any mechanism.
 func (v ReplVia) Set() bool { return v.Kubernetes != nil || v.SEMP != nil }
 
-// ReplViaKube reaches the mate with its own cluster CLI. Command carries the cluster
-// rather than a --context flag of this tool's: it then passes the same execution guard
-// as kubernetes.command, so `kubectl --context dr` is checked by the machinery already
-// in place and --allow-command stays the only door to widen the allowlist.
+// ReplViaKube reaches the mate with its own cluster CLI, named by the same three keys
+// as kubernetes.cli, contextFile and context: the client binary (kubectl or oc), the
+// kubeconfig file and the context in it. SiteCommand builds the command line from them,
+// which passes the same execution guard as the kubernetes section's, so --allow-command
+// stays the only door to widen the allowlist.
 type ReplViaKube struct {
-	Command   Command `yaml:"command"`   // THIS FIELD RUNS A BINARY (SiteCommand)
-	Namespace string  `yaml:"namespace"` // the mate's namespace
-	Name      string  `yaml:"name"`      // the mate's PubSubPlusEventBroker name
+	CLI         string `yaml:"cli"`         // kubectl (default) or oc
+	ContextFile string `yaml:"contextFile"` // the mate's kubeconfig file; ~ expanded at load
+	Context     string `yaml:"context"`     // a context of that file
+	Namespace   string `yaml:"namespace"`   // the mate's namespace
+	Name        string `yaml:"name"`        // the mate's PubSubPlusEventBroker name
 }
 
 // ReplViaSEMP reaches the mate over SEMP, with curl exec'd inside THIS host's broker
@@ -584,8 +552,8 @@ type ReplViaSEMP struct {
 }
 
 // ReplPassSecret names a Kubernetes Secret holding the mate's admin password. It is read
-// with that site's via.kubernetes.command when it has one, and this file's
-// kubernetes.command otherwise -- so a site reached over SEMP can still keep its password
+// with that site's via.kubernetes command line when it has one, and this file's
+// kubernetes one otherwise -- so a site reached over SEMP can still keep its password
 // in a cluster this machine can read.
 type ReplPassSecret struct {
 	Namespace string `yaml:"namespace"`
@@ -656,50 +624,57 @@ type Broker struct {
 	HostDiagnosticDir string      `yaml:"hostDiagnosticDir"` // SOLBK_DIAG_DIR
 	ProductKeys       []string    `yaml:"productKeys"`       // SOLBK_PRODUCTKEYS
 	DomainCerts       DomainCerts `yaml:"domainCerts"`
-
-	// CLIScriptsFolder and DiagDir are retained, unused for anything but the
-	// rename error validateRenamedKeys (validate.go) prints, following the
-	// maxPool pattern (scaling.go): a plain unknown-field decode error would not
-	// say what to rename a key to. NEVER defaulted -- ApplyDefaults fills only
-	// CLIScriptsDir/HostDiagnosticDir above, so a non-empty value here means the
-	// operator's own file still uses the old key.
-	CLIScriptsFolder string `yaml:"cliScriptsFolder"`
-	DiagDir          string `yaml:"diagDir"`
 }
 
-// K8sConfig holds everything specific to the operator-based Kubernetes deployment.
+// K8sConfig holds everything specific to the operator-based Kubernetes deployment. The
+// shared module's kubernetes block (cli, contextFile, context, name, namespace,
+// imagePullPolicy) is inlined; the rest of the shared keys sit in the nodes below, each a
+// module block or a struct inlining one beside this tool's own keys.
 type K8sConfig struct {
-	Command         Command `yaml:"command"`         // KUBE (default: kubectl)
-	Name            string  `yaml:"name"`            // SOLBK_NAME
-	Namespace       string  `yaml:"namespace"`       // SOLBK_NS
-	AdminSecret     string  `yaml:"adminSecret"`     // SOLBK_USR_SECRET: optional; see AdminSecretName
-	TLSServerSecret string  `yaml:"tlsServerSecret"` // SOLBK_SVR_SECRET: optional; see TLSServerSecretName
-	ImagePullSecret string  `yaml:"imagePullSecret"` // IMAGEREPO_SECRET: dockerconfigjson Secret; enables imagePullSecrets
-	// ImagePullPolicy is the k8s image pull policy: Always for a moving tag, Never
-	// for an air-gapped cluster with the image preloaded. Empty keeps the CR's own
-	// IfNotPresent, so an unset value renders exactly as before.
-	ImagePullPolicy   string            `yaml:"imagePullPolicy"`
-	UpdateStrategy    string            `yaml:"updateStrategy"` // automatedRolling|manualPodRestart
-	ServiceAccount    string            `yaml:"serviceAccount"` // SOLBK_SVC_ACCOUNT (optional)
-	Storage           Storage           `yaml:"storage"`
-	MsgNode           Resources         `yaml:"msgNode"` // SOLBK_MSGNODE_CPU/MEM
-	Operator          Operator          `yaml:"operator"`
-	SecurityContext   PodSecurity       `yaml:"securityContext"`   // -> spec.securityContext
-	ContainerSecurity ContainerSecurity `yaml:"containerSecurity"` // -> spec.brokerContainerSecurity
-	PodAnnotations    map[string]string `yaml:"podAnnotations"`    // -> spec.podAnnotations
-	PodLabels         map[string]string `yaml:"podLabels"`         // -> spec.podLabels
-	Placement         Placement         `yaml:"placement"`
-	LoadBalancer      LoadBalancer      `yaml:"loadBalancer"`
-	Ports             []string          `yaml:"ports"` // SOLBK_PORTS "name=containerPort[:servicePort][/proto]"; empty -> no spec.service.ports, the operator's default applies
+	envblock.Kubernetes `yaml:",inline"`
 
-	// Runtime is retained so an env file carrying the removed kubernetes.runtime
-	// fails with an actionable rename error (validateRenamedKeys) instead of a
-	// bare unknown-field decode error -- the maxPool pattern (scaling.go). NEVER
-	// defaulted: ApplyDefaults fills only Command above, so a non-empty value
-	// here means the operator's own file still uses the old key. This also
-	// makes the top-level platform CLI agree with replication's own
-	// via.kubernetes.command (ReplViaKube), which always used that name.
-	Runtime Command `yaml:"runtime"`
+	// AdminSecret, TLSServerSecret and ImagePullSecret are the old Secret-name keys
+	// kubernetes.adminSecret, tlsServerSecret and imagePullSecret. Every command reads
+	// them and ignores them, with no warning (the adoption round's step 1): an env file
+	// written before kubernetes.secrets still loads. Nothing reads these fields; the
+	// Secret names come from the material in the file or from kubernetes.secrets.
+	AdminSecret     string `yaml:"adminSecret"`
+	TLSServerSecret string `yaml:"tlsServerSecret"`
+	ImagePullSecret string `yaml:"imagePullSecret"`
+
+	Secrets           KubeSecrets            `yaml:"secrets"`
+	Resources         envblock.KubeResources `yaml:"resources"`      // messagingNodeMemory, from the tier when unset
+	UpdateStrategy    string                 `yaml:"updateStrategy"` // automatedRolling|manualPodRestart
+	ServiceAccount    string                 `yaml:"serviceAccount"` // SOLBK_SVC_ACCOUNT (optional)
+	Storage           Storage                `yaml:"storage"`
+	Operator          Operator               `yaml:"operator"`
+	SecurityContext   PodSecurity            `yaml:"securityContext"`   // -> spec.securityContext
+	ContainerSecurity ContainerSecurity      `yaml:"containerSecurity"` // -> spec.brokerContainerSecurity
+	PodAnnotations    map[string]string      `yaml:"podAnnotations"`    // -> spec.podAnnotations
+	PodLabels         map[string]string      `yaml:"podLabels"`         // -> spec.podLabels
+	Placement         Placement              `yaml:"placement"`
+	Service           KubeService            `yaml:"service"` // -> spec.service
+}
+
+// KubeSecrets names Secrets that already exist, one node per kind: the module's
+// credentials and imagePull, and this tool's own tls and additionalUsers. A name here
+// means the CR references that Secret and this tool builds, applies and deletes nothing
+// for it; stating material for the same kind as well is a load error.
+type KubeSecrets struct {
+	envblock.Secrets `yaml:",inline"`
+
+	TLS             envblock.Existing `yaml:"tls"`             // the server certificate Secret
+	AdditionalUsers envblock.Existing `yaml:"additionalUsers"` // projected into the broker's environment
+}
+
+// KubeService is spec.service of the CR: the module's type and ports, plus this tool's
+// MetalLB keys and free annotations. The loadBalancer keys are refused unless the type is
+// LoadBalancer (validateOwn).
+type KubeService struct {
+	envblock.Service `yaml:",inline"`
+
+	LoadBalancer LoadBalancer      `yaml:"loadBalancer"`
+	Annotations  map[string]string `yaml:"annotations"` // -> spec.service.annotations, in key order
 }
 
 // Storage is how each broker node gets its data volume: provisioned from a StorageClass,
@@ -710,10 +685,8 @@ type K8sConfig struct {
 // A file that says both is describing two different storage stories, and which one wins
 // would come down to which field the operator happened to read -- so validate refuses it.
 //
-// MsgNodeSize/MonNodeSize are the sizes the operator requests when it provisions. They are
-// named "...Size" to separate them from kubernetes.msgNode, the resources block: the two
-// were both spelled `msgNode` and read as the same word while meaning a volume size and a
-// memory limit.
+// MsgNodeSize/MonNodeSize are the sizes the operator requests when it provisions: volume
+// sizes, not the memory limit kubernetes.resources.memory sets.
 type Storage struct {
 	Class       string `yaml:"class"`       // SOLBK_STORAGECLASS
 	MsgNodeSize string `yaml:"msgNodeSize"` // SOLBK_STORAGE_MSGNODE
@@ -749,24 +722,23 @@ func (s Storage) UsesCustomMounts() bool {
 	return false
 }
 
-// Resources is the message-node resource block.
-type Resources struct {
-	// CPU is retained so an env file carrying the removed kubernetes.msgNode.cpu fails
-	// with an actionable error instead of a bare unknown-field decode error. It
-	// is never defaulted and never rendered: broker CPU is fixed by the scaling
-	// tier (scaling.go, Scaling.CPU). validateK8s rejects any value here.
-	CPU string `yaml:"cpu"`
-	Mem string `yaml:"mem"` // SOLBK_MSGNODE_MEM (defaults to the scaling tier's memory)
-}
-
 // Operator is the cluster-scoped EventBroker Operator configuration.
 type Operator struct {
-	Image           string `yaml:"image"`           // SOLOP_IMAGE
-	Namespace       string `yaml:"namespace"`       // SOLOP_NS (blank -> defaultOperatorNS)
-	WatchNamespaces string `yaml:"watchNamespaces"` // SOLOP_WATCH_NS
-	WatchBrokerNS   *bool  `yaml:"watchBrokerNs"`   // SOLOP_WATCH_SOLBK_NS (nil -> default true)
-	CPU             string `yaml:"cpu"`             // SOLOP_CPU
-	Mem             string `yaml:"mem"`             // SOLOP_MEM
+	// Image is the operator image as the module's image reference (registry, name, tag),
+	// defaulted to solace/pubsubplus-eventbroker-operator:1.4.2. An empty registry keeps
+	// the broker's image.registry in front of it (OperatorImage), as before.
+	Image           envblock.ImageRef `yaml:"image"`
+	Namespace       string            `yaml:"namespace"`       // SOLOP_NS (blank -> defaultOperatorNS)
+	WatchNamespaces string            `yaml:"watchNamespaces"` // SOLOP_WATCH_NS
+	WatchBrokerNS   *bool             `yaml:"watchBrokerNs"`   // SOLOP_WATCH_SOLBK_NS (nil -> default true)
+	Resources       OperatorResources `yaml:"resources"`
+}
+
+// OperatorResources is the operator Deployment's CPU and memory, both Kubernetes
+// quantities.
+type OperatorResources struct {
+	CPU    string `yaml:"cpu"`    // SOLOP_CPU
+	Memory string `yaml:"memory"` // SOLOP_MEM
 }
 
 // WatchBrokerNSEnabled reports whether the operator should also watch the
@@ -776,44 +748,65 @@ func (o Operator) WatchBrokerNSEnabled() bool {
 	return o.WatchBrokerNS == nil || *o.WatchBrokerNS
 }
 
-// PodSecurity is the broker pod's securityContext. The ids are strings, not
-// ints, so an explicit "0" stays distinguishable from an unset field -- the whole
-// block is optional and is omitted from the CR when nothing is set. Operator 1.4.2
-// reads "0" as "use the default" (1000001 for users, 1000002 for groups), or on
-// OpenShift outside the default namespace as "let the SCC assign one" -- never as
-// root. validateK8s holds every id to plain decimal digits (validK8sID).
+// OperatorImage is the operator image reference the operator Deployment runs:
+// kubernetes.operator.image, with image.registry in front when the operator's own
+// registry is empty and the broker image names one -- the prefix the operator image has
+// always taken. Which credentials pull an operator image with a registry of its own is
+// decided in step 2 of the adoption round.
+func (c *Config) OperatorImage() string {
+	img := c.K8s.Operator.Image
+	sep := ":"
+	if strings.HasPrefix(img.Tag, "sha256:") {
+		// The module reads a tag that starts with sha256: as a digest.
+		sep = "@"
+	}
+	ref := img.Name + sep + img.Tag
+	switch {
+	case img.Registry != "":
+		return img.Registry + "/" + ref
+	case c.Image.Registry != "":
+		return c.Image.Registry + "/" + ref
+	}
+	return ref
+}
+
+// PodSecurity is the broker pod's securityContext: the module's runAsUser and fsGroup,
+// strings so an unset id stays distinguishable from a stated one. The module refuses one
+// id of the pair without the other; this tool refuses an id of 0 (validateOwn), which
+// operator 1.4.2 would read as "use the default" rather than as root. The block is
+// omitted from the CR when nothing is set, and so is an id written as the module's word
+// default (StatedID), which leaves the operator's own.
 type PodSecurity struct {
-	RunAsUser string `yaml:"runAsUser"`
-	FSGroup   string `yaml:"fsGroup"`
+	envblock.SecurityContext `yaml:",inline"`
 }
 
-// Configured reports whether any field was set, which is what decides if the
+// Configured reports whether any id is stated, which is what decides if the
 // block reaches the CR at all.
-func (s PodSecurity) Configured() bool { return s.RunAsUser != "" || s.FSGroup != "" }
+func (s PodSecurity) Configured() bool { return StatedID(s.RunAsUser) || StatedID(s.FSGroup) }
 
-// ContainerSecurity is the broker container's own security settings. Same
-// optional-block rule as PodSecurity.
+// StatedID reports whether a security id is one the CR carries: set, and not the
+// module's word default, which asks for the operator's own id.
+func StatedID(id string) bool { return id != "" && id != "default" }
+
+// ContainerSecurity is the broker container's own security settings: the module's
+// runAsUser and runAsGroup, under the same rules as PodSecurity. This tool takes no
+// readOnlyRootFilesystem key: it supports no read-only root on any platform, so the key
+// is an unknown one.
 type ContainerSecurity struct {
-	RunAsUser  string `yaml:"runAsUser"`
-	RunAsGroup string `yaml:"runAsGroup"`
-
-	// ReadOnlyRootFilesystem is retained only so an env file carrying the removed
-	// kubernetes.containerSecurity.readOnlyRootFilesystem is refused by name
-	// (validateK8s) rather than hitting a bare unknown-key error. This tool does not
-	// support a read-only root filesystem on any platform, so the field is never
-	// rendered and never defaulted -- a pointer, so an explicit false is refused too.
-	ReadOnlyRootFilesystem *bool `yaml:"readOnlyRootFilesystem"`
+	envblock.ContainerSecurity `yaml:",inline"`
 }
 
-// Configured reports whether any field was set. The retired ReadOnlyRootFilesystem
-// does not count: it never reaches the CR, so on its own it must not open an empty
-// brokerContainerSecurity block.
+// Configured reports whether any id is stated (StatedID).
 func (s ContainerSecurity) Configured() bool {
-	return s.RunAsUser != "" || s.RunAsGroup != ""
+	return StatedID(s.RunAsUser) || StatedID(s.RunAsGroup)
 }
 
-// Placement controls broker pod scheduling (tolerations, node labels, anti-affinity).
+// Placement controls broker pod scheduling (tolerations, node labels, anti-affinity),
+// with the module's spread key inlined (none, preferred or required; preferred when
+// unset). The spread is checked now and reaches the CR from step 2 of the adoption round.
 type Placement struct {
+	envblock.Placement `yaml:",inline"`
+
 	TolerationsPrimary []string `yaml:"tolerationsPrimary"`     // SOLBK_NODETOL_PRI
 	TolerationsBackup  []string `yaml:"tolerationsBackup"`      // SOLBK_NODETOL_BKP
 	TolerationsMonitor []string `yaml:"tolerationsMonitor"`     // SOLBK_NODETOL_MON
@@ -868,11 +861,11 @@ type PodAffinityTerm struct {
 	Namespaces  []string          `yaml:"namespaces"`
 }
 
-// LoadBalancer holds MetalLB / service-LB options.
+// LoadBalancer holds the MetalLB options of kubernetes.service.loadBalancer, written as
+// annotations of the Service. Free annotations are kubernetes.service.annotations.
 type LoadBalancer struct {
-	IP          string   `yaml:"ip"`          // SOLBK_LOADBALANCER_IP
-	Annotations []string `yaml:"annotations"` // SOLBK_LOADBALANCER_ANOTN "key: value"
-	IPPool      string   `yaml:"ipPool"`      // SOLBK_IPPOOL
+	IP     string `yaml:"ip"`     // SOLBK_LOADBALANCER_IP
+	IPPool string `yaml:"ipPool"` // SOLBK_IPPOOL
 }
 
 // DomainCerts are trusted domain CA certificates loaded post-deploy.
@@ -887,16 +880,6 @@ type LoadBalancer struct {
 type DomainCerts struct {
 	Dirs  []CertDir         `yaml:"dirs"`
 	Files map[string]string `yaml:"files"` // CA-NAME -> full host path
-
-	// Folder is retained so an env file carrying the removed
-	// broker.domainCerts.folder fails with an actionable rename error
-	// (validateRenamedKeys) instead of a bare unknown-field decode error --
-	// the maxPool pattern (scaling.go). It is NOT a drop-in rename: the
-	// replacement is broker.domainCerts.dirs, a LIST, and it is never
-	// defaulted (unlike the retired folder default -- see load.go). It stays
-	// here rather than in the retired-field group in Broker because it is
-	// this block's own key, not a top-level one.
-	Folder string `yaml:"folder"`
 }
 
 // CertDir is one directory broker.domainCerts.dirs walks: every file directly
@@ -912,8 +895,7 @@ type CertDir struct {
 }
 
 // UnmarshalYAML accepts either a scalar (a plain path, taking the default
-// extensions) or a mapping with `path` and an optional `fileExt` -- the same
-// two-shape precedent Command.UnmarshalYAML sets above (a scalar or an
+// extensions) or a mapping with `path` and an optional `fileExt` (a scalar or an
 // explicit structure). The mapping form is decoded by hand against a CLOSED
 // key set for the reason Scaling's own UnmarshalYAML is (scaling.go): a custom
 // UnmarshalYAML takes over decoding for the node it is declared on, so
@@ -961,162 +943,115 @@ func (d *CertDir) UnmarshalYAML(value *yaml.Node) error {
 	}
 }
 
-// DockerConfig holds docker-only deployment options plus the shared container block.
+// DockerConfig holds the docker platform: the module's docker block inlined (cli,
+// compose, context, projectName, name, restart, imagePullPolicy, runAs, readOnlyRoot),
+// then the node keys docker and podman share (Engine).
+//
+// cli, compose and context make the command lines this tool runs (execguard.go) until
+// the module's client takes them over in step 3 of the adoption round. projectName,
+// restart, imagePullPolicy, readOnlyRoot and network.mode are checked now and reach the
+// compose file from step 2; until then the file keeps the project name it has always
+// derived from docker.name (render.ComposeProject).
 type DockerConfig struct {
-	Command Command `yaml:"command"` // CONTAINER_RUNTIME override (default: docker)
-	// Compose is the compose invocation, whose form differs per host: the modern
-	// plugin is a runtime subcommand (`docker compose`), the standalone v1 binary
-	// is its own executable (`docker-compose`). Unset defaults to the configured
-	// runtime plus `compose`; this tool appends every argument after it.
-	Compose   Command   `yaml:"compose"`
-	Network   Network   `yaml:"network"`
-	Container Container `yaml:"container"`
-
-	// ComposeFile is retained so an env file carrying the retired docker.composeFile
-	// fails with an actionable message (validateRenamedKeys) instead of a bare
-	// unknown-field decode error. The compose file is no longer a file at all: it goes
-	// to compose on stdin, so there is no path to choose. NEVER defaulted, expanded or
-	// rebased.
-	ComposeFile string `yaml:"composeFile"`
-
-	// Runtime is retained so an env file carrying the removed docker.runtime
-	// fails with an actionable rename error (validateRenamedKeys) instead of a
-	// bare unknown-field decode error. NEVER defaulted: ApplyDefaults fills only
-	// Command above.
-	Runtime Command `yaml:"runtime"`
+	envblock.Docker `yaml:",inline"`
+	Engine          `yaml:",inline"`
 }
 
-// PodmanConfig holds podman-only deployment options plus the shared container block.
+// PodmanConfig holds the podman platform: the module's podman block inlined (rootful,
+// name, restart, imagePullPolicy, runAs, readOnlyRoot), then the node keys docker and
+// podman share (Engine). The podman binary is always podman; the quadlet directory
+// follows from rootful.
 type PodmanConfig struct {
-	Command Command `yaml:"command"` // CONTAINER_RUNTIME override (default: podman)
+	// Rootful (the module's podman.rootful) is DECLARED, never detected from the
+	// invoking euid, and false (rootless) is the default: rootful podman is deployed only
+	// when asked for. It decides where the unit is installed, which systemd instance
+	// loads it, which uid:gid the container runs as and where the private key lands --
+	// so one env file must render one artifact from any account and any OS, which is
+	// what `generate` promises. The euid is then checked AGAINST it before any podman
+	// command runs (container.GuardPodmanEUID, called by cli.prepare), rather than being
+	// allowed to pick the other mode silently: `sudo` is a refusal, not a second
+	// deployment.
+	envblock.Podman `yaml:",inline"`
+	Engine          `yaml:",inline"`
 
-	// Rootful is DECLARED, never detected from the invoking euid, and false (rootless)
-	// is the default: rootful podman is deployed only when asked for. It decides where
-	// the unit is installed, which systemd instance loads it, which uid:gid the
-	// container runs as and where the private key lands -- so one env file must
-	// render one artifact from any account and any OS, which is what `generate`
-	// promises. The euid is then checked AGAINST it before any podman command runs
-	// (container.GuardPodmanEUID, called by cli.prepare), rather than being allowed
-	// to pick the other mode silently: `sudo` is a refusal, not a second deployment.
-	// It replaces the retired podman.rootless (Rootless below), whose default was
-	// rootful.
-	Rootful    bool   `yaml:"rootful"`
-	QuadletDir string `yaml:"quadletDir"` // QUADLET_DIR override
-	// BaseDir is OPTIONAL and UNUSED, bar one legacy clean-up. It is not
-	// Config.BaseDir(), which is the directory the env FILE was loaded from.
-	//
-	// It was the mandatory host directory for the server-certificate bundle, a
-	// PRIVATE KEY file the quadlet unit bind-mounted. The certificate now rides
-	// podman's secret store like every other credential, so nothing is written
-	// here. What is left: when set, deploy and remove delete
-	// <baseDir>/<container.name>-tls-servercertificate.pem, the file an earlier build
-	// wrote (container.removeLegacyCertBundle), so an upgraded host is not left
-	// holding a key.
-	//
-	// PLACEHOLDER -- re-check with a deep scan before retiring this key. At the time
-	// of writing its references are: validate.go (held absolute when set, and in the
-	// validateHostPaths list), hostpath.go (expandHomePaths), container/manager.go
-	// (CheckEnv's podman row and removeLegacyCertBundle), render.ServerCertBundlePath,
-	// the tests of each, docs/configuration.md, docs/operations.md and
-	// internal/examples/assets/full.yaml. Once no deployed host can still carry the
-	// legacy file, retire it the way .runtime was: keep the field parsing and refuse
-	// it by name.
-	BaseDir   string    `yaml:"baseDir"`
-	Network   Network   `yaml:"network"`
-	Container Container `yaml:"container"`
-
-	// Derived from Rootful in ApplyDefaults (not read from YAML).
+	// Derived from Rootful at load (not read from YAML): the quadlet directory
+	// (resolveQuadletDir), the systemctl scope and the unit's WantedBy target.
+	QuadletDir    string `yaml:"-"`
 	SystemctlUser string `yaml:"-"`
 	WantedBy      string `yaml:"-"`
-
-	// Rootless is retained so an env file carrying the retired podman.rootless fails
-	// with an actionable message (validateRenamedKeys) instead of a bare
-	// unknown-field decode error. A pointer, because the old key's false was a real
-	// answer (rootful) that must be refused too. NEVER defaulted, and never read
-	// anywhere else: the mode is Rootful alone.
-	Rootless *bool `yaml:"rootless"`
-
-	// Runtime is retained so an env file carrying the removed podman.runtime
-	// fails with an actionable rename error (validateRenamedKeys) instead of a
-	// bare unknown-field decode error. NEVER defaulted: ApplyDefaults fills only
-	// Command above.
-	Runtime Command `yaml:"runtime"`
 }
 
-// Network is the container networking mode + published ports.
-type Network struct {
-	Mode  string   `yaml:"mode"`  // bridge|host (SOLBK_NETWORK_MODE); defaults to bridge
-	Ports []string `yaml:"ports"` // SOLBK_PORTS host:container; bridge publishes exactly these, and none when empty
+// Engine is the node keys docker and podman share beside the module's engine block: the
+// module's network and health-check blocks, the resources with this tool's monitor cpuset
+// beside the module's memory and cpuset, and this tool's dataDir and core ulimit.
+type Engine struct {
+	Network     envblock.Network `yaml:"network"`
+	Resources   EngineResources  `yaml:"resources"`
+	HealthCheck HealthCheck      `yaml:"healthCheck"`
+	DataDir     string           `yaml:"dataDir"` // SOLBK_DATA_DIR (host bind mount)
+
+	// Ulimits holds the one limit an env file sets, core (see the Ulimits type).
+	Ulimits Ulimits `yaml:"ulimits"`
 }
 
-// Container is the shared docker/podman container runtime settings.
-type Container struct {
-	Name    string `yaml:"name"`    // CONTAINER_NAME
-	RunUser string `yaml:"runUser"` // SOLBK_RUN_USER uid:gid
-
-	// ShmSize is retained only so an env file carrying the removed
-	// <docker|podman>.container.shmSize is refused by name rather than hitting a
-	// bare unknown-key error (validateRetiredContainerKeys). NEVER defaulted,
-	// which is what makes a non-empty value here the operator's own.
-	ShmSize string `yaml:"shmSize"`
-
-	// CPUSet pins the container to specific host cpus -- docker's `cpuset:`,
-	// podman's --cpuset-cpus. A cpu LIST or RANGE ("0-3", "0,2,4"), not a core
-	// count. Defaults to the tier's cores as 0-(cores-1) (cpuSetRange, scaling.go);
-	// an explicit value wins, because which cpus are free is a host fact the tier
-	// cannot know. HOW MANY is the tier's, so validateContainer refuses a set of
-	// the wrong size -- that would silently resize the broker.
-	//
-	// Rootless podman carries it too: the user@<uid>.service drop-in its rlimits
-	// already need also delegates the cpuset controller, and
-	// container.checkLimits refuses a host where it is absent.
-	CPUSet string `yaml:"cpuset"`
+// EngineResources is <docker|podman>.resources: the module's memory and cpuset, and this
+// tool's monitorCpuset.
+//
+// Memory is the container memory limit in docker's and podman's own b|k|m|g suffix,
+// NOT the Mi/Gi Kubernetes quantity kubernetes.resources.memory takes. It defaults to the
+// scaling tier's memory (scaling.go).
+//
+// CPUSet pins the container to specific host cpus -- docker's `cpuset:`, podman's
+// --cpuset-cpus. A cpu LIST or RANGE ("0-3", "0,2,4"), not a core count. Defaults to the
+// tier's cores as 0-(cores-1) (cpuSetRange, scaling.go); an explicit value wins, because
+// which cpus are free is a host fact the tier cannot know. HOW MANY is the tier's, so
+// validateOwn refuses a set of the wrong size -- that would silently resize the broker.
+// Rootless podman carries it too: the user@<uid>.service drop-in its rlimits already need
+// also delegates the cpuset controller, and container.checkLimits refuses a host where it
+// is absent.
+type EngineResources struct {
+	envblock.Resources `yaml:",inline"`
 
 	// MonitorCPUSet is the same key for the HA monitor, whose footprint is
-	// MonitorCPUs/MonitorMem rather than the tier's. Only WHICH cpu is settable:
-	// the count is fixed at one, so validateContainer refuses a set naming more.
-	// Defaults to "0" (applyContainerBlockDefaults, load.go) rather than from the
-	// tier, since the monitor's size does not vary with it.
+	// MonitorCPUs/MonitorMem rather than the tier's. Only WHICH cpu is settable: the
+	// count is fixed at one, so validateOwn refuses a set naming more. Defaults to "0"
+	// rather than from the tier, since the monitor's size does not vary with it.
 	MonitorCPUSet string `yaml:"monitorCpuset"`
-
-	// Mem is the container memory limit in docker's and podman's own b|k|m|g
-	// suffix, NOT the Mi/Gi Kubernetes quantity kubernetes.msgNode.mem takes -- the
-	// engines reject that spelling, so validateContainer catches it here rather
-	// than letting compose fail at deploy. Defaults to the scaling tier's memory
-	// (scaling.go). CPUSet above is the cpu counterpart, defaulted from the same
-	// tier.
-	Mem     string `yaml:"mem"`
-	DataDir string `yaml:"dataDir"` // SOLBK_DATA_DIR (host bind mount)
-
-	// Ulimits holds the one live limit, core, and retains the two removed ones for
-	// the reason ShmSize is retained (see the Ulimits type).
-	Ulimits     Ulimits     `yaml:"ulimits"`
-	HealthCheck HealthCheck `yaml:"healthCheck"`
 }
 
-// HealthCheck is the container engine's own probe against the broker, which
-// upgrades `docker ps`/`compose ps` and podman's auto-restart from "the process is
-// up" to "the broker is ready". It is opt-in; leaving the whole block out renders
-// the artifacts unchanged.
+// Container is the one platform's container settings as the renderers and executors
+// read them, whichever of docker and podman it is: the name and user of the module's
+// block and the shared Engine keys. ContainerBlock returns it; it is a view, never
+// decoded.
+type Container struct {
+	Name  string // <platform>.name
+	RunAs string // <platform>.runAs, uid:gid
+	Engine
+}
+
+// HealthCheck is the container engine's own probe against the broker (the module's
+// healthCheck block), which upgrades `docker ps`/`compose ps` and podman's auto-restart
+// from "the process is up" to "the broker is ready". It is opt-in; leaving the whole
+// block out renders the artifacts unchanged.
 //
-// Enabled with no Cmd uses the built-in readiness probe (the broker's own
-// /health-check/readiness endpoint). That endpoint only exists from
-// HealthCheckMinMajor.HealthCheckMinMinor onward, so Validate refuses to enable it
-// against an older -- or an unidentifiable -- image tag: an always-failing probe
-// would mark the container permanently unhealthy, which under podman's
-// auto-restart becomes a restart loop. Setting Cmd explicitly is the escape hatch
-// and skips the version gate, since the probe is then the operator's own choice.
-type HealthCheck struct {
-	Enabled bool `yaml:"enabled"`
-	// Cmd is the probe argv, run inside the container. Empty means the built-in
-	// readiness probe. The quadlet form is a command line rather than an argv, so a
-	// token containing a space is not representable there -- wrap such a probe in a
-	// script instead.
-	Cmd         []string `yaml:"cmd"`
-	Interval    string   `yaml:"interval"`
-	Timeout     string   `yaml:"timeout"`
-	Retries     int      `yaml:"retries"`
-	StartPeriod string   `yaml:"startPeriod"`
+// Enabled with no cmd uses the built-in readiness probe (the broker's own
+// /health-check/readiness endpoint, BuiltinHealthCmd), which is what the module's check
+// is handed. That endpoint only exists from HealthCheckMinMajor.HealthCheckMinMinor
+// onward, so validateOwn refuses to enable it against an older -- or an unidentifiable
+// -- image tag: an always-failing probe would mark the container permanently unhealthy,
+// which under podman's auto-restart becomes a restart loop. Setting cmd explicitly is the
+// escape hatch and skips the version gate, since the probe is then the operator's own
+// choice. The quadlet form is a command line rather than an argv, so the module refuses a
+// podman token holding whitespace or a shell character -- wrap such a probe in a script.
+type HealthCheck = envblock.HealthCheck
+
+// HealthPort is where the broker serves its own health-check endpoints.
+const HealthPort = "5550"
+
+// BuiltinHealthCmd is the built-in readiness probe, run inside the container when the
+// health check is enabled with no cmd.
+func BuiltinHealthCmd() []string {
+	return []string{"curl", "-fs", "http://localhost:" + HealthPort + "/health-check/readiness"}
 }
 
 // The first broker release exposing /health-check/readiness, which the built-in
@@ -1129,17 +1064,17 @@ const (
 // The container limits the broker needs. Fixed rather than configurable -- bar
 // core -- because there is no value an env file could carry that would be right
 // for one deployment and wrong for another, so the renderers emit these and
-// validateRetiredContainerKeys refuses the keys they replaced.
+// an env file has no key for them.
 //
 // ContainerCore is the exception: it is the DEFAULT of the live
-// <docker|podman>.container.ulimits.core. Solace recommends unlimited core dumps,
+// <docker|podman>.ulimits.core. Solace recommends unlimited core dumps,
 // which is what a crash report needs, but a dump is a copy of the broker's memory,
 // so an operator who would rather none lands on disk can lower it (Container.CoreLimit).
 //
-// They live here rather than in internal/render because validate.go's refusals
-// have to name the value each retired key is now fixed at, and config must never
-// import render. internal/container reads the nofile pair too, to check it
-// against what this host will allow (limits.go).
+// They live here rather than in internal/render because internal/convert names the
+// value each old variable is now fixed at, and config must never import render.
+// internal/container reads the nofile pair too, to check it against what this host
+// will allow (limits.go).
 //
 // Two spellings of the same limit: the engines take -1 for unlimited, systemd
 // takes infinity, and a quadlet unit now carries both -- Ulimit= in [Container]
@@ -1175,21 +1110,12 @@ func ContainerNoFile() string {
 	return fmt.Sprintf("%d:%d", ContainerNoFileSoft, ContainerNoFileHard)
 }
 
-// Ulimits is <docker|podman>.container.ulimits.
-//
-// NoFile and MemLock are retained ONLY so the two removed keys still decode and
-// can be refused by name (validateRetiredContainerKeys). Their values are the
-// constants above, and SOLBK_ULIMIT_NOFILE/SOLBK_ULIMIT_MEMLOCK no longer map to
-// anything. NEVER defaulted, which is what makes a non-empty value the operator's.
-//
-// Core is live: the core-dump limit, "-1" for unlimited or a byte count. It
-// defaults to ContainerCore (applyContainerBlockDefaults) and is held to that
-// grammar at load (validCoreLimit), since it is written into the quadlet unit and
-// the compose file as-is. SOLBK_ULIMIT_CORE converts to it.
+// Ulimits is <docker|podman>.ulimits. Core is the core-dump limit, "-1" for unlimited
+// or a byte count. It defaults to ContainerCore and is held to that grammar at load
+// (validCoreLimit), since it is written into the quadlet unit and the compose file
+// as-is. SOLBK_ULIMIT_CORE converts to it. nofile and memlock are the constants above.
 type Ulimits struct {
-	NoFile  string `yaml:"nofile"`
-	MemLock string `yaml:"memlock"`
-	Core    string `yaml:"core"`
+	Core string `yaml:"core"`
 }
 
 // CoreLimit is the core-dump limit the engines are asked for: ulimits.core, or
@@ -1247,6 +1173,13 @@ type Redundancy struct {
 	// name, so it is not ours to choose.
 	PSK    string `yaml:"psk"`    // SOLBK_REDUNDANCY_PSK (secret)
 	PSKEnv string `yaml:"pskEnv"` // env var holding psk instead
+
+	// SameHost states that the three brokers of an HA group run on one host, so each
+	// container is named after its role: <name>-primary, <name>-backup and
+	// <name>-monitor, where <name> is <platform>.name. Checked now (validateOwn holds
+	// <name>-monitor to 63 characters) and read by the renderers from step 2 of the
+	// adoption round; until then every role keeps the one container name.
+	SameHost bool `yaml:"sameHost"`
 }
 
 // Node is one redundancy-group member.

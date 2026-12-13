@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/envblock"
 
 	"solace/internal/config"
 )
@@ -23,17 +27,41 @@ import (
 // which is the point: an env file without it gets plaintext.
 var serverCert = config.TLS{Cert: "server.crt", CertKey: "server.key"}
 
+// dockerNet and podmanNet are a platform section carrying only its network block, the
+// one input sempPort reads beside the server certificate.
+func dockerNet(n envblock.Network) config.DockerConfig {
+	return config.DockerConfig{Engine: config.Engine{Network: n}}
+}
+
+func podmanNet(n envblock.Network) config.PodmanConfig {
+	return config.PodmanConfig{Engine: config.Engine{Network: n}}
+}
+
 // TestSempPortHostMode pins that host networking exposes the broker's own ports
 // directly on the mate host's interface, so unlike bridge mode there is no
 // mapping to be missing -- the only question is whether the broker has a TLS
 // listener to reach.
 func TestSempPortHostMode(t *testing.T) {
-	for _, mode := range []string{"", "host"} {
-		cfg := &config.Config{TLS: serverCert, Docker: config.DockerConfig{Network: config.Network{Mode: mode}}}
-		got, tls, err := sempPort(cfg, config.Docker)
-		if err != nil || got != 1943 || !tls {
-			t.Errorf("sempPort(mode=%q, cert set) = %d,%v,%v want 1943,true", mode, got, tls, err)
-		}
+	cfg := &config.Config{TLS: serverCert, Docker: dockerNet(envblock.Network{Mode: "host"})}
+	got, tls, err := sempPort(cfg, config.Docker)
+	if err != nil || got != 1943 || !tls {
+		t.Errorf("sempPort(mode=host, cert set) = %d,%v,%v want 1943,true", got, tls, err)
+	}
+}
+
+// TestSempPortEmptyModeIsBridge: network.mode is not defaulted, and an empty one is the
+// engine's bridge network (config.Config.HostNetwork), so a hand-built Config with no
+// mode publishes only network.ports -- the mapped port when one maps SEMP, and the
+// bridge refusal when none does, never the broker's own ports as host networking would.
+func TestSempPortEmptyModeIsBridge(t *testing.T) {
+	cfg := &config.Config{TLS: serverCert, Docker: dockerNet(envblock.Network{Ports: []string{"18943:1943"}})}
+	got, tls, err := sempPort(cfg, config.Docker)
+	if err != nil || got != 18943 || !tls {
+		t.Errorf("sempPort(mode empty, 1943 mapped) = %d,%v,%v want 18943,true", got, tls, err)
+	}
+	cfg.Docker.Network.Ports = nil
+	if _, _, err := sempPort(cfg, config.Docker); err == nil || !strings.Contains(err.Error(), "network.ports") {
+		t.Errorf("sempPort(mode empty, no ports) err = %v, want the bridge refusal naming network.ports", err)
 	}
 }
 
@@ -44,15 +72,15 @@ func TestSempPortHostMode(t *testing.T) {
 // step on a plaintext deployment that was working fine.
 func TestSempPortWithoutCertificateStaysPlaintext(t *testing.T) {
 	t.Run("host mode", func(t *testing.T) {
-		cfg := &config.Config{Docker: config.DockerConfig{Network: config.Network{Mode: "host"}}}
+		cfg := &config.Config{Docker: dockerNet(envblock.Network{Mode: "host"})}
 		got, tls, err := sempPort(cfg, config.Docker)
 		if err != nil || got != 8080 || tls {
 			t.Errorf("sempPort(host, no cert) = %d,%v,%v want 8080,false", got, tls, err)
 		}
 	})
 	t.Run("bridge mapping both ports", func(t *testing.T) {
-		cfg := &config.Config{Podman: config.PodmanConfig{Network: config.Network{
-			Mode: "bridge", Ports: []string{"18080:8080", "18943:1943"}}}}
+		cfg := &config.Config{Podman: podmanNet(envblock.Network{
+			Mode: "bridge", Ports: []string{"18080:8080", "18943:1943"}})}
 		got, tls, err := sempPort(cfg, config.Podman)
 		if err != nil || got != 18080 || tls {
 			t.Errorf("sempPort(bridge, no cert) = %d,%v,%v want 18080,false -- 1943 is mapped but nothing "+
@@ -60,8 +88,8 @@ func TestSempPortWithoutCertificateStaysPlaintext(t *testing.T) {
 		}
 	})
 	t.Run("bridge mapping only the TLS port says what is missing", func(t *testing.T) {
-		cfg := &config.Config{Podman: config.PodmanConfig{Network: config.Network{
-			Mode: "bridge", Ports: []string{"18943:1943"}}}}
+		cfg := &config.Config{Podman: podmanNet(envblock.Network{
+			Mode: "bridge", Ports: []string{"18943:1943"}})}
 		_, _, err := sempPort(cfg, config.Podman)
 		if err == nil {
 			t.Fatal("mapping only 1943 with no certificate leaves no reachable SEMP port")
@@ -85,11 +113,57 @@ func TestSempPortBridgePrefersTLS(t *testing.T) {
 		{[]string{"18080:8080", "18943:1943"}, 18943},
 	}
 	for _, tc := range cases {
-		cfg := &config.Config{TLS: serverCert, Podman: config.PodmanConfig{Network: config.Network{Mode: "bridge", Ports: tc.ports}}}
+		cfg := &config.Config{TLS: serverCert, Podman: podmanNet(envblock.Network{Mode: "bridge", Ports: tc.ports})}
 		got, tls, err := sempPort(cfg, config.Podman)
 		if err != nil || got != tc.want || !tls {
 			t.Errorf("sempPort(ports=%v) = %d,%v,%v want %d,true", tc.ports, got, tls, err, tc.want)
 		}
+	}
+}
+
+// TestSempPortFindsABarePort: a bare entry is the same port on both sides, which the
+// artifacts publish as 8080:8080, so the mate's SEMP port is found in it; a bare udp
+// entry is not the tcp listener and is passed over.
+func TestSempPortFindsABarePort(t *testing.T) {
+	cfg := &config.Config{Podman: podmanNet(envblock.Network{Mode: "bridge", Ports: []string{"8080/udp", "8080"}})}
+	got, tls, err := sempPort(cfg, config.Podman)
+	if err != nil || got != 8080 || tls {
+		t.Errorf("sempPort(bare 8080) = %d,%v,%v want 8080,false", got, tls, err)
+	}
+	cfg = &config.Config{Podman: podmanNet(envblock.Network{Mode: "bridge", Ports: []string{"8080/udp"}})}
+	if _, _, err := sempPort(cfg, config.Podman); err == nil {
+		t.Error("a bare udp entry is not the SEMP listener, so the bridge refusal must stand")
+	}
+}
+
+// TestBackupSEMPPreflightRefusesAnUnsetAdminPassEnv: a light load leaves semp.adminPass
+// empty when semp.adminPassEnv names a variable this shell has not set. The mate is never
+// sent an empty password: the preflight fails naming the key, and no curl runs.
+func TestBackupSEMPPreflightRefusesAnUnsetAdminPassEnv(t *testing.T) {
+	const name = "SOLACE_UTIL_TEST_UNSET_ADMIN_PASS"
+	t.Setenv(name, "")
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "env.yaml")
+	body := "redundancy:\n  enabled: \"true\"\n  backup:\n    addr: 10.0.0.12\nsemp:\n  adminPassEnv: " + name +
+		"\ndocker:\n  network:\n    mode: host\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadLight(path, config.Docker)
+	if err != nil {
+		t.Fatalf("a light load must take an unset variable: %v", err)
+	}
+	ft := &fakeTransport{}
+	o, _ := newTestOps(t, cfg, ft)
+	o.Platform = config.Docker
+	err = o.BackupSEMPPreflight(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "semp.adminPassEnv") {
+		t.Errorf("err = %v, want a refusal naming semp.adminPassEnv", err)
+	}
+	if len(ft.outputs) != 0 {
+		t.Errorf("nothing may be sent with an empty password, but %d requests were", len(ft.outputs))
 	}
 }
 
@@ -105,7 +179,7 @@ func TestSempPortBridgeFallsBackToPlaintext(t *testing.T) {
 		{[]string{"127.0.0.1:18080:8080"}, 18080}, // host-IP-qualified publish
 	}
 	for _, tc := range cases {
-		cfg := &config.Config{TLS: serverCert, Podman: config.PodmanConfig{Network: config.Network{Mode: "bridge", Ports: tc.ports}}}
+		cfg := &config.Config{TLS: serverCert, Podman: podmanNet(envblock.Network{Mode: "bridge", Ports: tc.ports})}
 		got, tls, err := sempPort(cfg, config.Podman)
 		if err != nil || got != tc.want || tls {
 			t.Errorf("sempPort(ports=%v) = %d,%v,%v want %d,false", tc.ports, got, tls, err, tc.want)
@@ -117,10 +191,10 @@ func TestSempPortBridgeFallsBackToPlaintext(t *testing.T) {
 // network.ports lists, so an HA member that never listed its SEMP port lands here --
 // the refusal names both ways out: map the port, or opt into host networking.
 func TestSempPortBridgeRefusesNoMapping(t *testing.T) {
-	cfg := &config.Config{Docker: config.DockerConfig{Network: config.Network{
+	cfg := &config.Config{Docker: dockerNet(envblock.Network{
 		Mode:  "bridge",
 		Ports: []string{"55555:55555", "8080:8080/udp"}, // no tcp SEMP mapping either way
-	}}}
+	})}
 	_, _, err := sempPort(cfg, config.Docker)
 	if err == nil || !strings.Contains(err.Error(), "network.ports") || !strings.Contains(err.Error(), "docker.network.mode: host") {
 		t.Errorf("sempPort err = %v, want a loud refusal naming network.ports and the host-networking opt-in", err)
@@ -457,7 +531,7 @@ func TestBackupRevertActivityBridgePlaintextOnly(t *testing.T) {
 	o, _ := newTestOps(t, localCfg("true"), ft)
 	o.Platform = config.Docker
 	o.Cfg.TLS = serverCert
-	o.Cfg.Docker.Network = config.Network{Mode: "bridge", Ports: []string{"18080:8080"}}
+	o.Cfg.Docker.Network = envblock.Network{Mode: "bridge", Ports: []string{"18080:8080"}}
 	var logs []string
 	o.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	if err := o.BackupRevertActivity(context.Background()); err != nil {
@@ -489,7 +563,7 @@ func TestBackupRevertActivityBridgeTLSNoCA(t *testing.T) {
 	o, _ := newTestOps(t, localCfg("true"), ft)
 	o.Platform = config.Docker
 	o.Cfg.TLS = serverCert
-	o.Cfg.Docker.Network = config.Network{Mode: "bridge", Ports: []string{"18080:8080", "18943:1943"}}
+	o.Cfg.Docker.Network = envblock.Network{Mode: "bridge", Ports: []string{"18080:8080", "18943:1943"}}
 	var logs []string
 	o.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	if err := o.BackupRevertActivity(context.Background()); err != nil {
@@ -529,7 +603,7 @@ func TestBackupRevertActivityTLSIgnoresTLSCAs(t *testing.T) {
 	o, _ := newTestOps(t, localCfg("true"), ft)
 	o.Platform = config.Docker
 	o.Cfg.TLS = serverCert
-	o.Cfg.Docker.Network = config.Network{Mode: "bridge", Ports: []string{"18943:1943"}}
+	o.Cfg.Docker.Network = envblock.Network{Mode: "bridge", Ports: []string{"18943:1943"}}
 	o.Cfg.TLS.CAs = []string{"/etc/solace/ca.pem"}
 	var logs []string
 	o.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }

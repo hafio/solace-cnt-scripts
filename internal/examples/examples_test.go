@@ -211,3 +211,53 @@ func TestListNamesEveryExample(t *testing.T) {
 		t.Errorf("List() = %q, want the trailing %q form", got, " or ")
 	}
 }
+
+// significant returns the lines of an example that carry YAML: no blank line, no comment
+// line, and no trailing comment (a comment may hold brackets, such as "[ip:]").
+func significant(body []byte) []string {
+	var out []string
+	for _, line := range strings.Split(string(body), "\n") {
+		if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if i := strings.Index(line, " #"); i >= 0 {
+			line = line[:i]
+		}
+		out = append(out, strings.TrimRight(line, " "))
+	}
+	return out
+}
+
+// TestExamplesAreBlockStyle pins the house YAML style of every shipped template: no flow
+// list and no flow map -- the one `{` allowed is the empty map `key: {}` -- and a list's
+// dash sits at the same indent as the key that owns it.
+func TestExamplesAreBlockStyle(t *testing.T) {
+	for _, e := range All() {
+		t.Run(e.Name, func(t *testing.T) {
+			prevKey, prevIndent := false, 0
+			for _, line := range significant(e.Body) {
+				if strings.Contains(line, "[") || (strings.Contains(line, "{") && !strings.HasSuffix(line, ": {}")) {
+					t.Errorf("flow style in %s: %q", e.Name, line)
+				}
+				indent := len(line) - len(strings.TrimLeft(line, " "))
+				if strings.HasPrefix(strings.TrimSpace(line), "- ") && prevKey && indent != prevIndent {
+					t.Errorf("the dash of %q is at indent %d, want the parent key's %d", line, indent, prevIndent)
+				}
+				prevKey, prevIndent = strings.HasSuffix(line, ":"), indent
+			}
+		})
+	}
+}
+
+// TestExamplesUseTheCurrentKeys: every template decodes with unknown keys refused, so a
+// retired key (kubernetes.command, docker.container, msgNode, image.repo ...) left in an
+// asset fails here with the loader's own wording, whichever command would have read it.
+func TestExamplesUseTheCurrentKeys(t *testing.T) {
+	for _, e := range All() {
+		t.Run(e.Name, func(t *testing.T) {
+			if _, err := config.DecodeStrict(e.Body); err != nil {
+				t.Errorf("%s does not decode against the schema: %v", e.Name, err)
+			}
+		})
+	}
+}
