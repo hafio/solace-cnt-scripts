@@ -53,7 +53,7 @@ func TestExitCodeContract(t *testing.T) {
 			[]string{"broker", "status", "--env", "no/such/file.yaml"}, exitcode.Usage},
 		{"env file declaring no platform section",
 			[]string{"broker", "status", "--env", writeNoPlatformEnv(t)}, exitcode.Usage},
-		{"--allow-command where nothing executes",
+		{"--allow-command, which no command takes any more",
 			k8sEnv("broker", "generate", "--allow-command", "kubectl"), exitcode.Usage},
 		{"kubernetes-only command on a container platform",
 			[]string{"operator", "status", "--env", writeCtrStandaloneEnv(t), "--platform", "docker"}, exitcode.Usage},

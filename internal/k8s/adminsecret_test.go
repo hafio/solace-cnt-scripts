@@ -68,7 +68,7 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 			if got != "s3cret" {
 				t.Errorf("password = %q, want the decoded value", got)
 			}
-			want := []string{"get", "secret", tc.reads, "-n", "solace", "-o", "jsonpath={.data.username_admin_password}"}
+			want := []string{"get", "secret", tc.reads, "-n", "solace", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
 			if len(r.calls) != 1 || r.calls[0].name != "kubectl" || !eqArgs(r.calls[0].args, want) {
 				t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.calls, strings.Join(want, " "))
 			}
@@ -139,7 +139,7 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 	if strings.Contains(err.Error(), "credentials.existing") {
 		t.Errorf("the file names no existing Secret, so the hint must not send the reader there: %v", err)
 	}
-	want := []string{"get", "secret", "b-admin", "-n", "ns", "-o", "jsonpath={.data.username_admin_password}"}
+	want := []string{"get", "secret", "b-admin", "-n", "ns", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
 	if len(r.calls) != 1 || !eqArgs(r.calls[0].args, want) {
 		t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.calls, strings.Join(want, " "))
 	}
@@ -158,14 +158,14 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 // every other command, and a refused command is refused before anything runs.
 func TestReadAdminPasswordGuardsTheCommand(t *testing.T) {
 	cfg := operatorManagedCfg()
-	cfg.K8s.CLI = "curl"
+	cfg.K8s.CLI = "sudo"
 	r := &recRunner{out: []byte("czNjcmV0Cg==")}
 	_, err := ReadAdminPassword(r, cfg)
 	if err == nil {
-		t.Fatal("a kubernetes.cli outside the allowlist must be refused before the read")
+		t.Fatal("a privilege-escalation kubernetes.cli must be refused before the read")
 	}
-	if !strings.Contains(err.Error(), "kubernetes.cli") {
-		t.Errorf("the refusal should name the key kubernetes.cli, got: %v", err)
+	if !strings.Contains(err.Error(), "privilege-escalation wrapper") {
+		t.Errorf("the refusal should be the client's of a privilege-escalation wrapper, got: %v", err)
 	}
 	if len(r.calls) != 0 {
 		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
@@ -305,7 +305,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		// since the deploy's own apply is what needs the grant. The claims decide, so with
 		// nothing of this broker's data there is nothing to lose and it passes ...
 		r := &recRunner{
-			outErrQueue: []error{errors.New("exit status 1")},
+			outErrQueue: []error{exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{nil, []byte(`{"items":[]}`)},
 			stderrQueue: []string{forbiddenGet},
 		}
@@ -319,7 +319,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		}
 		// ... and with kept data it still refuses, naming why the CR was not read.
 		r = &recRunner{
-			outErrQueue: []error{errors.New("exit status 1")},
+			outErrQueue: []error{exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{nil, []byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)},
 			stderrQueue: []string{forbiddenGet},
 		}
@@ -353,7 +353,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 	})
 	t.Run("a refused claims read warns and lets the deploy proceed", func(t *testing.T) {
 		r := &recRunner{
-			outErrQueue: []error{nil, errors.New("exit status 1")},
+			outErrQueue: []error{nil, exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{[]byte(`{"items":[]}`), nil},
 			stderrQueue: []string{strings.Replace(forbiddenGet, "pubsubpluseventbrokers", "persistentvolumeclaims", -1)},
 		}

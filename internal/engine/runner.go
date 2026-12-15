@@ -6,7 +6,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -39,12 +38,17 @@ type noEnv struct{ runner.Runner }
 // NoEnv narrows a Runner to one that refuses a Cmd carrying Env.
 //
 // Env is how a secret reaches a child without passing through an argv, and exactly ONE
-// caller in the tool needs it -- container.Manager's compose deploy, which is how docker's
-// environment-sourced secrets arrive. Every other holder of a runner (k8s.Cluster, both
+// kind of caller in the tool needs it -- container.Manager, for docker's environment-sourced
+// compose secrets and the rootless podman session variables, which it hands to the clients'
+// own Env. Every other holder of a runner (k8s.Cluster, both
 // transports, the replication mate channel) has no business passing environment to a
 // child, so each wraps what it is given in NoEnv and a builder that starts putting a value
 // there fails loudly instead of quietly widening what the child inherits.
 func NoEnv(r runner.Runner) runner.Runner { return noEnv{r} }
+
+// Unwrap names the Runner n narrows, so the shared module's clients see an Echo through it:
+// an answer read under a previewing runner is ErrUnanswered, not an empty answer.
+func (n noEnv) Unwrap() runner.Runner { return n.Runner }
 
 // Run refuses a Cmd with Env, naming the program but never the entries: they are secret
 // values as often as not.
@@ -82,8 +86,11 @@ type redirect struct {
 	out, errOut io.Writer
 }
 
-// Redirect makes r's children write what Run, Output, RunTee and OutputTee would send to
-// this process's stdout and stderr to out and errOut instead. A `--watch` refresh uses it
+// Unwrap names the Runner r redirects, as noEnv.Unwrap does.
+func (r redirect) Unwrap() runner.Runner { return r.Runner }
+
+// Redirect makes r's children write what Run and Output (and, through Setup, every client
+// of the shared module) would send to this process's stdout and stderr to out and errOut instead. A `--watch` refresh uses it
 // to collect a report into the frame it draws in one write, so a command's own output
 // and kubectl's complaints land under the header with the rest of the report rather
 // than on a screen the next frame clears. A buffer a helper captures into is unaffected.
@@ -144,36 +151,29 @@ func Output(ctx context.Context, r runner.Runner, c runner.Cmd) ([]byte, error) 
 	return runner.Output(ctx, r, c, errOut)
 }
 
-// RunTee is Run that also returns what the child wrote to stderr, which still reaches
-// this process's stderr (or a Redirect's) as it arrives. It is for a step whose refusal
-// must be told from its other failures by the shared kube.Forbidden: the operator sees
-// kubectl's own words and the tool reads them too.
-func RunTee(ctx context.Context, r runner.Runner, c runner.Cmd) (string, error) {
-	var errBuf bytes.Buffer
+// Setup is the runner.Setup every client of the shared module is built from: r as it is
+// (so a NoEnv wrapper keeps refusing environment) and the writers a child's stdout and
+// stderr reach, which are this process's own or the ones of a Redirect. Where a command
+// streams today, the client streams to the same place, and a `--watch` frame still collects
+// the whole report.
+func Setup(r runner.Runner) runner.Setup {
 	out, errOut := streams(r)
-	err := r.Run(ctx, c, out, io.MultiWriter(errOut, &errBuf))
-	return errBuf.String(), err
+	return runner.Setup{Runner: r, Stdout: out, Stderr: errOut}
 }
 
-// OutputTee is Output that also returns what the child wrote to stderr, streamed to this
-// process's stderr (or a Redirect's) as well, for a read whose refusal must be told from
-// its other failures (kube.Forbidden).
-func OutputTee(ctx context.Context, r runner.Runner, c runner.Cmd) ([]byte, string, error) {
-	var out, errBuf bytes.Buffer
-	_, errOut := streams(r)
-	err := r.Run(ctx, c, &out, io.MultiWriter(errOut, &errBuf))
-	return out.Bytes(), errBuf.String(), err
+// Terminal is how an interactive session (`exec -it`, a Solace CLI, a shell) is wired to
+// this process's own terminal: input kept open, a pseudo-terminal, and the three files
+// handed to the child as they are.
+func Terminal() runner.AttachOptions {
+	return runner.AttachOptions{Stdin: true, TTY: true, In: os.Stdin, Out: os.Stdout, Err: os.Stderr}
 }
 
-// Interactive wires this process's own terminal through to the child, for interactive
-// sessions (`exec -it`, a Solace CLI, a shell). A non-zero session status comes back as
-// exitcode.Exited, which is a plain failure until the CLI marks it with
-// exitcode.ChildExit; an error from Attach means the session never ran and is returned
-// as it is.
-func Interactive(r runner.Runner, c runner.Cmd) error {
-	code, err := r.Attach(c, os.Stdin, os.Stdout, os.Stderr)
+// Attached turns what a client's Attach returned into the error the command returns. A
+// session that never ran is the error as it is; a non-zero session status is
+// exitcode.Exited, which is a plain failure until the CLI marks it with exitcode.ChildExit.
+func Attached(program string, res runner.Result, err error) error {
 	if err != nil {
 		return err
 	}
-	return exitcode.Exited(c.Argv[0], code)
+	return exitcode.Exited(program, res.ExitCode)
 }

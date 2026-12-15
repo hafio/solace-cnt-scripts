@@ -1,8 +1,8 @@
 package k8s
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -19,10 +19,12 @@ import (
 // else's".
 //
 // The gate is the shared one (kube/nsgate, the same in solmq-conn-util): the protected
-// namespaces, one JSON listing of a fixed set of kinds, the occupants left once Kubernetes'
-// own objects and this deployment's are discounted, the `delete namespaces` probe, then
-// the question. removeNamespaceIfEmpty (internal/cli) runs it in that order, and every
-// step short of a confirmed delete keeps the namespace without failing the removal.
+// namespaces, Decide's table over the two flags and the terminal, the listing of what is
+// in the namespace (nsgate.Read, metadata only, no label and no Secret value), the
+// occupants left once Kubernetes' own objects and this deployment's are discounted, the
+// `delete namespaces` probe, then a yes and the typed namespace name. removeNamespaceIfEmpty
+// (internal/cli) runs it in that order, and every step short of a confirmed delete keeps the
+// namespace without failing the removal.
 //
 // It also makes one hazard structurally impossible rather than merely documented. When a
 // removal KEEPS the persistent data (no --delete-data), the PVCs are still there, and no
@@ -44,31 +46,41 @@ func (c *Cluster) namespaceOwned() []nsgate.Object {
 }
 
 // NamespaceOccupants reports what still occupies the broker namespace, as sorted
-// "<kind>/<name>" refs (kind in lower case), having discounted what nsgate.Occupants does
+// "<kind>/<name>" refs (kind in lower case), having discounted what nsgate's Listing does
 // and what namespaceOwned names.
 //
 // answered is false, with no error, when the runner gave no answer at all (the preview and
 // test seams): a row says the check was skipped and the caller keeps the namespace quietly.
 // An error means the question could not be answered, which every caller must treat as
-// OCCUPIED. That direction is the whole safety property: a namespace wrongly reported empty
-// gets cascade-deleted, while one wrongly reported occupied merely stays.
+// OCCUPIED -- including a listing that came back partial because one kind was refused.
+// That direction is the whole safety property: a namespace wrongly reported empty gets
+// cascade-deleted, while one wrongly reported occupied merely stays.
 func (c *Cluster) NamespaceOccupants(ctx context.Context) (occupants []string, answered bool, err error) {
 	ns := c.ns()
-	out, err := c.outKube(ctx, func(b []string) runner.Cmd { return nsgate.List(b, ns) })
+	kc, err := c.Kube()
 	if err != nil {
-		return nil, false, fmt.Errorf("could not list what is left in namespace %q: %w\n"+
-			"  The namespace is kept. Check it with `kubectl get all,pvc,secrets,configmaps -n %s`",
-			ns, err, ns)
+		return nil, false, c.couldNotList(ns, err)
 	}
-	if len(bytes.TrimSpace(out)) == 0 {
-		c.report().KVRow(reportKeyWidth, "namespace", "check skipped (no answer from the runner)")
-		return nil, false, nil
-	}
-	occupants, err = nsgate.Occupants(string(out), c.namespaceOwned())
+	listing, _, err := nsgate.Read(ctx, kc, ns)
 	if err != nil {
-		return nil, true, fmt.Errorf("namespace %q: %w", ns, err)
+		if c.isEcho() && errors.Is(err, runner.ErrUnanswered) {
+			c.report().KVRow(reportKeyWidth, "namespace", "check skipped (no answer from the runner)")
+			return nil, false, nil
+		}
+		return nil, false, c.couldNotList(ns, err)
+	}
+	for _, o := range listing.Occupants(c.namespaceOwned()) {
+		occupants = append(occupants, o.String())
 	}
 	return occupants, true, nil
+}
+
+// couldNotList is the error of a listing that could not be made or read: what failed, and
+// that the namespace is kept, with the command that shows what is in it.
+func (c *Cluster) couldNotList(ns string, err error) error {
+	return fmt.Errorf("could not list what is left in namespace %q: %w\n"+
+		"  The namespace is kept. Check it with `kubectl get all,pvc,secrets,configmaps -n %s`",
+		ns, err, ns)
 }
 
 // ReportNamespaceOccupied prints what is keeping the namespace and why it is being left

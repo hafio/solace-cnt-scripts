@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/kube"
 )
 
 // validReplication is a complete, well-formed DR pair: one site reached over its own
@@ -363,8 +365,7 @@ func TestReplicationLocate(t *testing.T) {
 // client rules, as kube.Config.Check applies them, and names the site's own key
 // (replication.sites[i].via.kubernetes.<key>) in the refusal, never the Config field the
 // module's error names and never the value. It calls validateReplVia itself, so the
-// execution guard that Validate runs first (and whose messages quote a token) is not in
-// the way. The accepted rows are the shapes a real site has: oc, a kubeconfig file, a
+// client check of the rest of Validate is not in the way. The accepted rows are the shapes a real site has: oc, a kubeconfig file, a
 // context.
 func TestValidateReplViaKubernetesClientKeys(t *testing.T) {
 	for _, tc := range []struct {
@@ -377,8 +378,9 @@ func TestValidateReplViaKubernetesClientKeys(t *testing.T) {
 			k.CLI, k.ContextFile, k.Context = "oc", "/home/ops/.kube/site-a", "site-a"
 		}, "", ""},
 		{"the default cli", func(k *ReplViaKube) { k.CLI = "" }, "", ""},
-		{"a program that is not kubectl or oc", func(k *ReplViaKube) { k.CLI = "curl" },
-			"replication.sites[0].via.kubernetes.cli", "curl"},
+		{"any single program is accepted", func(k *ReplViaKube) { k.CLI = "/opt/bin/kubectl" }, "", ""},
+		{"a program that is two words", func(k *ReplViaKube) { k.CLI = "microk8s kubectl" },
+			"replication.sites[0].via.kubernetes.cli", "microk8s"},
 		{"a context file that starts with a dash", func(k *ReplViaKube) { k.ContextFile = "-x.yaml" },
 			"replication.sites[0].via.kubernetes.contextFile", "-x.yaml"},
 		{"a context file with whitespace", func(k *ReplViaKube) { k.ContextFile = "/home/ops/my kube" },
@@ -437,55 +439,36 @@ func TestSiteClientErrorNamesTheSiteKey(t *testing.T) {
 	}
 }
 
-// TestSiteCommandGuarded proves the second enforcement point: a site's cluster CLI is
-// re-checked when the command is fetched, not only at load, because the mate channel is
-// built straight from a *Config and must not assume Validate ran. The command line is
-// built from the site's three client keys.
-func TestSiteCommandGuarded(t *testing.T) {
+// TestSiteKubeConfig: a site's cluster client is built from the site's own three client keys
+// and nothing else, found by its virtualRouterName, and a site that is not reached over
+// kubernetes or does not exist is refused naming what it does declare.
+func TestSiteKubeConfig(t *testing.T) {
 	c := replConfig(validReplication())
 
-	got, err := c.SiteCommand("v:sol-a")
+	got, err := c.SiteKubeConfig("v:sol-a")
 	if err != nil {
-		t.Fatalf("SiteCommand: %v", err)
+		t.Fatalf("SiteKubeConfig: %v", err)
 	}
-	if got.String() != (Command{"kubectl", "--context", "site-a"}).String() {
-		t.Errorf("SiteCommand = %v", got)
+	if want := (kube.Config{CLI: "kubectl", Context: "site-a"}); got != want {
+		t.Errorf("SiteKubeConfig = %+v, want %+v", got, want)
 	}
 
-	t.Run("builds the kubeconfig and context flags from the keys", func(t *testing.T) {
+	t.Run("carries the program, the file and the context from the keys", func(t *testing.T) {
 		r := validReplication()
 		r.Sites[0].Via.Kubernetes.CLI = "oc"
 		r.Sites[0].Via.Kubernetes.ContextFile = "/home/ops/.kube/a"
-		got, err := replConfig(r).SiteCommand("v:sol-a")
+		got, err := replConfig(r).SiteKubeConfig("v:sol-a")
 		if err != nil {
-			t.Fatalf("SiteCommand: %v", err)
+			t.Fatalf("SiteKubeConfig: %v", err)
 		}
-		if want := "oc --kubeconfig /home/ops/.kube/a --context site-a"; got.String() != want {
-			t.Errorf("SiteCommand = %q, want %q", got.String(), want)
-		}
-	})
-
-	t.Run("rejects a binary off the allowlist", func(t *testing.T) {
-		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.CLI = "curl"
-		if _, err := replConfig(bad).SiteCommand("v:sol-a"); err == nil {
-			t.Error("a site command outside the kubernetes allowlist must be refused")
+		if want := (kube.Config{CLI: "oc", ContextFile: "/home/ops/.kube/a", Context: "site-a"}); got != want {
+			t.Errorf("SiteKubeConfig = %+v, want %+v", got, want)
 		}
 	})
 
-	t.Run("rejects a shell metacharacter", func(t *testing.T) {
+	t.Run("a bad key is the module's refusal at Validate, naming the site's own key", func(t *testing.T) {
 		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.Context = "site;rm"
-		if _, err := replConfig(bad).SiteCommand("v:sol-a"); err == nil {
-			t.Error("a site command carrying a metacharacter must be refused")
-		}
-	})
-
-	// The guard names the key a token came from: the site's own cli key, not the
-	// kubernetes section's and not a position in a list the file never wrote.
-	t.Run("names the site's own key, not kubernetes.cli", func(t *testing.T) {
-		bad := validReplication()
-		bad.Sites[0].Via.Kubernetes.CLI = "curl"
+		bad.Sites[0].Via.Kubernetes.CLI = "microk8s kubectl"
 		err := replConfig(bad).Validate(K8s)
 		if err == nil || !strings.Contains(err.Error(), "replication.sites[0].via.kubernetes.cli") {
 			t.Errorf("Validate must name the site's own key, got: %v", err)
@@ -493,14 +476,14 @@ func TestSiteCommandGuarded(t *testing.T) {
 	})
 
 	t.Run("wrong mechanism says which one the site declares", func(t *testing.T) {
-		_, err := c.SiteCommand("v:sol-b")
+		_, err := c.SiteKubeConfig("v:sol-b")
 		if err == nil || !strings.Contains(err.Error(), "via.semp") {
 			t.Errorf("expected an error naming via.semp, got: %v", err)
 		}
 	})
 
 	t.Run("unknown site", func(t *testing.T) {
-		if _, err := c.SiteCommand("v:nowhere"); err == nil {
+		if _, err := c.SiteKubeConfig("v:nowhere"); err == nil {
 			t.Error("an unknown virtualRouterName must be refused")
 		}
 	})

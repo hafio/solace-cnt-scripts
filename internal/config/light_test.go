@@ -15,7 +15,7 @@ import (
 // has no problems.
 func TestPresentProblemsKeepTheValuesPresent(t *testing.T) {
 	c := &Config{}
-	c.K8s.CLI, c.K8s.Name = "helm", "Bad_Name"
+	c.K8s.CLI, c.K8s.Name = "sudo", "Bad_Name"
 	c.Docker.Compose, c.Docker.Name, c.Docker.Restart = "v2", "Bad_Name", "sometimes"
 	c.Podman.Name, c.Podman.Restart = "Bad_Name", "sometimes"
 	for _, tc := range []struct {

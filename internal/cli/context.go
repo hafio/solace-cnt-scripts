@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/confirm"
+	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
@@ -24,12 +26,6 @@ type App struct {
 	EnvName string // -e/--env value: an env file name, or a path
 	BaseDir string // dir searched for the env file, and holding env/ (defaults to CWD)
 	Verbose bool   // -v/--verbose: announce every external command as it runs
-
-	// AllowCommand is the repeatable --allow-command escape hatch: binaries the
-	// OPERATOR approved for the config's platform command, for this invocation
-	// only. It reaches config through Load's argument list, never through the
-	// schema, so an env file has no way to extend its own allowlist.
-	AllowCommand []string
 
 	// PlatformFlag is the raw --platform value, still in whatever spelling was
 	// typed (canonical or the kube/dk/pm abbreviations). Platform below is the
@@ -67,6 +63,7 @@ type App struct {
 	// so sharing these on the app context is safe.
 	deleteLayer bool     // remove --delete-data / --delete-crd (take the retained layer too)
 	noPrompt    bool     // --no-prompt: ask nothing, and take the safe answer to each question
+	delNS       bool     // broker remove --delete-namespace (with --no-prompt: delete it unasked)
 	all         bool     // status broker --all (every broker in the cluster)
 	detail      bool     // status --detail (static artifacts, not just running ones)
 	pod         string   // --pod role selector for cli/shell/copy/cli-script
@@ -119,6 +116,10 @@ type App struct {
 	// which account it runs as than rename the machine, so a podman command driven
 	// through a NON-Echo runner would otherwise pass or fail on who ran `go test`.
 	Geteuid func() int
+	// ProgramResolver resolves a program to its real file for the podman.cli check at deploy
+	// (podman.CheckSameProgram). Unset it is podman.OSResolver(), which reads the host; a test
+	// gives a fake so the comparison needs no files.
+	ProgramResolver podman.Resolver
 
 	// Sleep and Terminal are --watch's seams (watch.go), in the spirit of
 	// Interactive/PromptIn. Sleep waits one interval, or ends the watch by returning an
@@ -160,15 +161,12 @@ func (a *App) load(cmd *cobra.Command) error {
 	// Echo the winner: a file in the base dir shadows the env/ copy of the same
 	// name, and that has to be visible rather than silent.
 	step("env file: %s", path)
-	// The operator's --allow-command approvals go in here, before Validate runs
-	// inside Load, so the execution guard sees the same allowlist the executors
-	// will. Passing them as an argument is what keeps them out of the schema.
 	full := needsFullEnv(cmd)
 	loadEnv := config.LoadLight
 	if full {
 		loadEnv = config.Load
 	}
-	cfg, err := loadEnv(path, a.Platform, a.AllowCommand...)
+	cfg, err := loadEnv(path, a.Platform)
 	if err != nil {
 		return err
 	}
@@ -270,72 +268,94 @@ func (a *App) hostname() (string, error) {
 // operator BEFORE any prompt, which is also why a.kubeContext is kept for the
 // destructive prompts to repeat (k8sWhat) rather than looked up again there.
 //
-// `config current-context` reads the kubeconfig file and contacts nothing, so
-// this costs no round trip and works against an unreachable cluster.
+// The client's Pin reads `config current-context`, which reads the kubeconfig file and
+// contacts nothing, so this costs no round trip and works against an unreachable
+// cluster. With kubernetes.context set the context is that one and nothing runs.
 //
 // Like announceCommands it never fails: a kubeconfig with no current context is
-// a real state (a fresh install, or --kubeconfig pointing somewhere bare) and
+// a real state (a fresh install, or kubernetes.contextFile pointing somewhere bare) and
 // the first real call reports it far better than a preamble could. kubectl's own
-// stderr still reaches the operator when that happens -- runner.Exec wires the
-// child's stderr straight through -- which is left alone deliberately: this tool
-// has no --context of its own, so a kubeconfig with no current context is about
-// to fail every call, and saying so once here is a head start, not noise.
+// stderr still reaches the operator when that happens, which is left alone deliberately:
+// a kubeconfig with no current context is about to fail every call, and saying so once
+// here is a head start, not noise.
 func (a *App) announceKubeContext() {
 	if a.Platform != config.K8s {
 		return
 	}
-	kc, err := a.Cfg.ClusterCommand()
+	kc, err := kube.New(engine.Setup(engine.NoEnv(a.Runner)), a.Cfg.KubeConfig())
 	if err != nil {
 		return
 	}
-	out, err := engine.Output(bg(), a.Runner, runner.Cmd{Argv: kc.Argv("config", "current-context")})
-	if ctx := strings.TrimSpace(string(out)); err == nil && ctx != "" {
+	pinned, _, err := kc.Pin(bg())
+	if ctx := pinned.Context(); err == nil && ctx != "" {
 		a.kubeContext = ctx
 		step("kube-context: %q", ctx) // engine output, so quoted before it reaches a terminal
 	}
 }
 
-// announceCommands names the binaries this env file chose, resolved, before any of them
+// clusterCLILine is the cluster command as an operator types it: the program, then
+// --kubeconfig and --context when the kubernetes block sets them, so a command shown in a
+// warning reaches the same cluster. A backslash in the context file reads as '/'.
+func clusterCLILine(cfg *config.Config) string {
+	line := cfg.K8s.CLI
+	if line == "" {
+		line = "kubectl"
+	}
+	if cfg.K8s.ContextFile != "" {
+		line += " --kubeconfig " + strings.ReplaceAll(cfg.K8s.ContextFile, `\`, "/")
+	}
+	if cfg.K8s.Context != "" {
+		line += " --context " + cfg.K8s.Context
+	}
+	return line
+}
+
+// announceCommands names the programs this env file chose, resolved, before any of them
 // runs -- so the information sits with `==> env file:` in the preamble instead of
-// repeating itself between report lines on every call.
+// repeating itself between report lines on every call -- and, when a cli key names a
+// program other than the platform's own, says so as one info line the clients word
+// (kube.Config.Notice, containercli.Config.Notice).
 //
-// The set is exactly the command lines the execution guard exists for (the cluster CLI
-// of kubernetes.cli, the engine of docker.cli or podman, and docker.compose), read
-// through their guarded accessors: those are the binaries CONFIG TEXT chose, which is
-// the whole reason their location is worth showing. The tool's own fixed helpers (mkdir, chown, rm, sh, systemctl) were
-// chosen here, not by an env file, so they are announced only under --verbose.
+// The set is the programs CONFIG TEXT chose: the cluster CLI of kubernetes.cli, the engine
+// of docker.cli or podman.cli, and docker.compose. The tool's own fixed helpers (mkdir,
+// chown, rm, sh, systemctl) were chosen here, not by an env file, so they are not announced.
 //
 // It never fails. A name that resolves nowhere is skipped silently: this is a report,
 // and the first real execution already fails with runner.Resolve's own actionable
 // message (not found on PATH, or the current-directory refusal).
 func (a *App) announceCommands() {
-	var cmds []config.Command
+	var names []string
 	switch a.Platform {
 	case config.K8s:
-		if c, err := a.Cfg.ClusterCommand(); err == nil {
-			cmds = append(cmds, c)
-		}
+		names = append(names, firstOf(a.Cfg.K8s.CLI, "kubectl"))
 	case config.Docker, config.Podman:
-		if c, err := a.Cfg.RuntimeCommand(a.Platform); err == nil {
-			cmds = append(cmds, c)
-		}
-		if a.Platform == config.Docker {
-			if c, err := a.Cfg.ComposeCommand(); err == nil {
-				cmds = append(cmds, c)
-			}
+		names = append(names, a.Cfg.ContainerProgram(a.Platform))
+		if a.Platform == config.Docker && a.Cfg.Docker.Compose == "standalone" {
+			names = append(names, "docker-compose")
 		}
 	}
-	// Keyed by resolved path, not by name: `docker` and a derived `docker compose` are
-	// one binary and deserve one line, while a standalone docker-compose gets its own.
-	seen := make(map[string]bool, len(cmds))
-	for _, c := range cmds {
-		path, err := runner.Resolve(c.Name())
+	// Keyed by resolved path, not by name: two names for one binary deserve one line,
+	// while a standalone docker-compose gets its own.
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		path, err := runner.Resolve(name)
 		if err != nil || seen[path] {
 			continue
 		}
 		seen[path] = true
-		step("using %s: %s", c.Name(), path)
+		step("using %s: %s", name, path)
 	}
+	for _, notice := range a.Cfg.CLINotices(a.Platform) {
+		progress().Info("%s", notice)
+	}
+}
+
+// firstOf is v, or def when v is empty.
+func firstOf(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
 }
 
 // progress is the stderr sink every line this package narrates goes through, so

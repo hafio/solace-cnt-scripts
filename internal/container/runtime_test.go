@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/broker"
@@ -23,28 +22,28 @@ func contextCtrCfg() *config.Config {
 	return cfg
 }
 
-// unapprovedCtrCfg is the docker ctrCfg naming an engine program this tool does not run
-// in docker.cli, with no --allow-command approval: an env file that tried to choose its
-// own binary. The module's check refuses such a docker.cli at load; this Config never went
-// through it, which is the executor half of the guard these tests exercise. podman has no
-// such key -- its program is always podman.
-func unapprovedCtrCfg() *config.Config {
+// badCLICtrCfg is the docker ctrCfg with a docker.cli the module's client refuses (two
+// words: a program is one token), as an env file that tried to choose its own command line
+// would write it. This Config never went through config.Load, which is the executor half of
+// the module's check that these tests exercise: every client checks its Config when it is
+// built. Which programs are refused is the module's own tests' (containercli, kube).
+func badCLICtrCfg() *config.Config {
 	cfg := ctrCfg(config.Docker, "true")
-	cfg.Docker.CLI = "lima"
+	cfg.Docker.CLI = "two words"
 	return cfg
 }
 
-// TestCtrExecutorRefusesUnapprovedRuntime is the container half of layer 5: the
+// TestCtrExecutorRefusesAClientKeyTheModuleRefuses is the container half of layer 5: the
 // Manager and the transport are built straight from a *config.Config that never
 // went through config.Load, so nothing validated it -- and every path that could
 // reach exec must still refuse, handing nothing to the runner.
-func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
+func TestCtrExecutorRefusesAClientKeyTheModuleRefuses(t *testing.T) {
 	calls := []struct {
 		name string
 		call func(*config.Config, *capRunner) error
 	}{
 		{"run", func(cfg *config.Config, rr *capRunner) error {
-			return mgrOver(rr, cfg).Logs(context.Background(), containercli.LogOptions{}, false)
+			return mgrOver(rr, cfg).Logs(context.Background(), runner.LogOptions{})
 		}},
 		{"output", func(cfg *config.Config, rr *capRunner) error {
 			return mgrOver(rr, cfg).Reachable(context.Background())
@@ -53,16 +52,17 @@ func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
 			return mgrOver(rr, cfg).deleteDocker(context.Background())
 		}},
 		{"lifecycle", func(cfg *config.Config, rr *capRunner) error {
-			return mgrOver(rr, cfg).runCmd(context.Background(), func(base []string) runner.Cmd {
-				return containercli.Start(base, "solace")
-			})
+			return mgrOver(rr, cfg).Start(context.Background())
 		}},
 		{"podman deploy", func(cfg *config.Config, rr *capRunner) error {
 			// The unit is rendered before anything runs, and the module refuses an empty
 			// podman block, so the block is filled as a load would fill it: the refusal
 			// under test is the runtime's, not the renderer's.
 			cfg.Podman = ctrCfg(config.Podman, "true").Podman
-			return mgrOver(rr, cfg).deployPodman(context.Background(), cfg.ResolveNode(config.Primary), nil)
+			cfg.Podman.CLI = cfg.Docker.CLI
+			m := NewManager(rr, cfg, config.Podman, nil, io.Discard)
+			m.Resolve = func(string) bool { return true }
+			return m.deployPodman(context.Background(), cfg.ResolveNode(config.Primary), nil)
 		}},
 		{"listing", func(cfg *config.Config, rr *capRunner) error {
 			_, err := mgrOver(rr, cfg).listContainers(context.Background())
@@ -89,38 +89,35 @@ func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
 			return mgrOver(rr, cfg).Preflight(context.Background())
 		}},
 		{"transport exec", func(cfg *config.Config, rr *capRunner) error {
-			return NewTransport(rr, cfg, config.Docker).Run(context.Background(), config.Primary, "ls")
+			return quietTransport(rr, cfg, config.Docker).Run(context.Background(), config.Primary, "ls")
 		}},
 		{"transport output", func(cfg *config.Config, rr *capRunner) error {
-			_, err := NewTransport(rr, cfg, config.Docker).Output(context.Background(), config.Primary, "ls")
+			_, err := quietTransport(rr, cfg, config.Docker).Output(context.Background(), config.Primary, "ls")
 			return err
 		}},
 		{"transport outputInput", func(cfg *config.Config, rr *capRunner) error {
-			_, err := NewTransport(rr, cfg, config.Docker).OutputInput(context.Background(), config.Primary, []byte("i"), "cat")
+			_, err := quietTransport(rr, cfg, config.Docker).OutputInput(context.Background(), config.Primary, []byte("i"), "cat")
 			return err
 		}},
 		{"transport upload", func(cfg *config.Config, rr *capRunner) error {
-			return NewTransport(rr, cfg, config.Docker).Upload(context.Background(), config.Primary, []byte("b"), "/tmp/f")
+			return quietTransport(rr, cfg, config.Docker).Upload(context.Background(), config.Primary, []byte("b"), "/tmp/f")
 		}},
 		{"transport uploadFile", func(cfg *config.Config, rr *capRunner) error {
-			return NewTransport(rr, cfg, config.Docker).UploadFile(context.Background(), config.Primary, "l", "/tmp/d")
+			return quietTransport(rr, cfg, config.Docker).UploadFile(context.Background(), config.Primary, "l", "/tmp/d")
 		}},
 		{"transport download", func(cfg *config.Config, rr *capRunner) error {
-			return NewTransport(rr, cfg, config.Docker).Download(context.Background(), config.Primary, "/tmp/r", "l")
+			return quietTransport(rr, cfg, config.Docker).Download(context.Background(), config.Primary, "/tmp/r", "l")
 		}},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &capRunner{}
-			err := tc.call(unapprovedCtrCfg(), rr)
+			err := tc.call(badCLICtrCfg(), rr)
 			if err == nil {
-				t.Fatal("an unapproved runtime reached the runner")
+				t.Fatal("a refused client key reached the runner")
 			}
-			if !strings.Contains(err.Error(), "--allow-command lima") {
-				t.Errorf("error = %v, want it to name the escape hatch", err)
-			}
-			if !strings.Contains(err.Error(), "docker.cli") {
-				t.Errorf("error = %v, want it to name the key the binary came from", err)
+			if strings.Contains(err.Error(), "two words") {
+				t.Errorf("error = %v, must not show the value", err)
 			}
 			if len(rr.calls) != 0 {
 				t.Errorf("%d call(s) reached the runner before the refusal: %+v", len(rr.calls), rr.calls)
@@ -140,7 +137,7 @@ func mgrOver(rr *capRunner, cfg *config.Config) *Manager {
 // withContext is the argv contextCtrCfg contributes ahead of every subcommand, after
 // argv[0].
 func withContext(rest ...string) []string {
-	return append([]string{"--context", "lima-vm"}, rest...)
+	return append([]string{"--context=lima-vm"}, rest...)
 }
 
 // TestManagerReachableProbesRuntimeThenCompose: on docker both the engine and the
@@ -172,7 +169,7 @@ func TestManagerHonoursRuntime(t *testing.T) {
 	}{
 		{
 			name:       "run",
-			call:       func(m *Manager) error { return m.Logs(context.Background(), containercli.LogOptions{}, false) },
+			call:       func(m *Manager) error { return m.Logs(context.Background(), runner.LogOptions{}) },
 			wantMethod: "Run",
 			wantArgs:   withContext("logs", "solace"),
 		},
@@ -241,7 +238,7 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 				return tr.Upload(context.Background(), config.Primary, []byte("body"), "/tmp/f")
 			},
 			wantMethod: "RunInput",
-			wantArgs:   withContext("exec", "-i", "solace", "sh", "-c", "cat > '/tmp/f'"),
+			wantArgs:   withContext("exec", "-i", "solace", "sh", "-c"),
 		},
 		{
 			name: "cp out",
@@ -255,7 +252,7 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &capRunner{}
-			tr := NewTransport(rr, contextCtrCfg(), config.Docker)
+			tr := quietTransport(rr, contextCtrCfg(), config.Docker)
 			if err := tc.call(tr); err != nil {
 				t.Fatalf("call: %v", err)
 			}
@@ -266,7 +263,11 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 			if got.name != "docker" {
 				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.name)
 			}
-			if !eqArgs(got.args, tc.wantArgs) {
+			args := got.args
+			if tc.name == "upload rides stdin" && len(args) > len(tc.wantArgs) {
+				args = args[:len(tc.wantArgs)] // the script after -c is the module's
+			}
+			if !eqArgs(args, tc.wantArgs) {
 				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
 			}
 		})
@@ -279,7 +280,7 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 func TestCtrRuntimeDefaultArgvUnchanged(t *testing.T) {
 	for _, p := range []config.Platform{config.Docker, config.Podman} {
 		m, rr, _ := newCapMgr(ctrCfg(p, "true"), p)
-		if err := m.Logs(context.Background(), containercli.LogOptions{}, false); err != nil {
+		if err := m.Logs(context.Background(), runner.LogOptions{}); err != nil {
 			t.Fatalf("%s Logs: %v", p, err)
 		}
 		got := rr.last()

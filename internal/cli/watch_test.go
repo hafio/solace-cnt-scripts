@@ -115,8 +115,10 @@ func TestWatchKeepsGoingAfterAFailedRefresh(t *testing.T) {
 	if !strings.Contains(errOut, "engine unreachable") || !strings.Contains(errOut, "trying again in 2s") {
 		t.Errorf("stderr = %q, want the failure shown with the retry", errOut)
 	}
-	if ps != 2 {
-		t.Errorf("the listing ran %d times, want 2 -- the refresh after the failure must still run", ps)
+	// The first refresh fails at its first listing; the second runs the find's two (the name and
+	// image listing, then the label listing), so the refresh after the failure did run.
+	if ps != 3 {
+		t.Errorf("the listing ran %d times, want 3 -- the refresh after the failure must still run", ps)
 	}
 }
 

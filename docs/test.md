@@ -66,7 +66,7 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-98 test files, 1791 test functions. One of those is not a test: `TestMain` in
+98 test files, 1790 test functions. One of those is not a test: `TestMain` in
 `internal/cli`, which points `os.Stdin` at an already-closed pipe for the whole package.
 That pipe is not a terminal under `confirm.StdinIsTerminal`, so a test that reaches a confirm
 helper without injecting `App.Interactive` gets the "pass --no-prompt instead" error at once
@@ -76,18 +76,18 @@ own tests carry the os/exec helper-process shim.
 
 | Package | Files | Tests |
 | --- | --- | --- |
-| internal/k8s | 20 | 316 |
+| internal/k8s | 19 | 322 |
 | internal/broker | 24 | 510 |
-| internal/cli | 14 | 278 |
-| internal/config | 20 | 298 |
-| internal/container | 9 | 214 |
+| internal/cli | 14 | 275 |
+| internal/config | 19 | 276 |
+| internal/container | 11 | 230 |
 | internal/convert | 1 | 51 |
 | internal/render | 5 | 77 |
-| internal/engine | 2 | 10 |
+| internal/engine | 2 | 12 |
 | internal/output | 1 | 16 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **98** | **1791** |
+| **Total** | **98** | **1790** |
 
 
 ## Coverage
@@ -95,6 +95,16 @@ own tests carry the os/exec helper-process shim.
 Last recorded run, from `scripts/logs/cov.log` (2026-11-11), total **97.7%**. Re-run `cov`
 after any change; these figures go stale the moment tests move, and the previous total is
 the floor the next run has to hold.
+
+**Step 3 of the adoption round, measured at 98.0%, the new floor: the shared clients.** Every
+engine, podman, systemd and kubectl call goes through the module's clients built from
+`engine.Setup`; `internal/config/execguard.go` and `--allow-command` left with their tests,
+and the podman session rides the clients' `Env` in place of `os.Setenv`. The new paths are
+tested: the namespace gate on `nsgate`, the three-key `status --all` find on docker and podman
+and the forbidden fallback on Kubernetes, podman remove from the deployed unit's `Secret=`
+lines, and the `podman.cli` program check before any secret is written. Lines left uncovered
+on purpose: about twelve `c.Kube()` error branches in `internal/k8s` that follow a preflight
+which already built the same client.
 
 **Step 2 of the adoption round, measured at 97.8%, unchanged: the artifacts on the shared
 module's renderers.** The compose file, the quadlet unit, the broker resource and the Secrets
@@ -179,7 +189,7 @@ refusals on each path, `docker.composeFile` refused at load, `DOCKER_COMPOSE_FIL
 `convert`. Two small branches have no test because they cannot be reached: the error from
 `composeSecretEnv(true)` in `deleteDocker` (a preview resolve never fails) and the guarded
 `m.base()` errors in `changedSecrets`/`inspectContainer` after a preflight that already resolved
-the runtime -- the latter are reached directly through the unapproved-runtime table. The goldens and
+the runtime -- the latter are reached directly through the refused-client-key table. The goldens and
 `docs/commands.md` moved too (`./scripts/dev.sh regen`).
 
 **S6, not yet re-measured: podman, systemd and rootless adopted from the shared module.** The
@@ -488,60 +498,24 @@ exactly why the classification lives in the shared `exitcode` package, which tes
 
 Config loading, defaults, validation, and env-file resolution, plus the shared module's
 check of the keys both tools share, the client keys that make each command line and the
-execution guard that decides what one may run, the scaling block that sizes the broker on
+client rules that decide what one may run, the scaling block that sizes the broker on
 every platform, the platform vocabulary the CLI resolves against, the host-path rules every
 file-valued key is held to, the grammar every value written as-is into an artifact is held
 to, this tool's own rules, and the two storage stories a Kubernetes deployment may tell.
-296 tests across 20 files.
+276 tests across 19 files.
 
-### command_test.go
+### clients_test.go
 
-| Test | What it covers |
-| --- | --- |
-| `TestKubeCommandBuildsFromTheClientKeys` | `kubeCommand` builds the cluster command line from the three client keys: `kubectl` when `cli` is empty, then `--kubeconfig` and the context file with each backslash turned to '/', then `--context`. Each value is one argv entry and nothing is split on whitespace, and each token carries the key it came from, a replication site's own keys included |
-| `TestDockerCommandBuildsFromTheClientKeys` | `dockerCommand`: `docker` when `docker.cli` is empty, then `--context` and `docker.context` when set, each token keyed |
-| `TestComposeCommandBuildsFromTheClientKeys` | `composeCommand`: the plugin (empty or `plugin`) is the docker command line plus `compose`, `--context` included; `standalone` is `docker-compose` alone and ignores the context |
-| `TestCommandIsNoLongerAKey` | `kubernetes.command`, `docker.command`, `podman.command`, a list under `docker.compose` and a site's `via.kubernetes.command` are refused by `DecodeStrict`, each named by its full key path |
-| `TestValidateRejectsBadClientKeys` | A bad `cli`, `contextFile`, `context` or `compose` fails `Validate` naming the key -- the shared module's verdict, before this tool's own rules |
-| `TestCommandNameAndArgs` | `Name`/`Args` split a command into argv[0] and the leading arguments that precede each call's own, including the unset and bare-binary cases |
-| `TestCommandArgv` | The whole line for one call is the command followed by the call's own arguments (an unset command contributes nothing), in a slice of its own, so a later call cannot rewrite an earlier one's argv -- the same aliasing trap `TestCommandArgsDoesNotAliasCommand` guards for `Args` |
-| `TestCommandArgsDoesNotAliasCommand` | `Args` allocates: with spare capacity in the backing array, a naive `append(cmd[1:], ...)` would corrupt the previous call's argv. Two successive calls must stay independent and the `Command` itself unchanged |
-| `TestCommandString` | Display rendering, used by the check reports and error messages |
-| `TestRuntimeDefaults` | The client keys are not defaulted; an empty one still runs `kubectl`, `docker`, `podman` and `docker compose`, one token each, so argv is what it was |
-| `TestRuntimeExplicitValueSurvivesDefaults` | `ClusterCommand` and `RuntimeCommand` keep the configured client keys through `ApplyDefaults` |
-| `TestRetiredRuntimeKeysAreUnknown` | The three old `.runtime` keys are plain unknown keys: refused by key path with the `docs/migration.md` hint and no Go type in the message |
-
-### execguard_test.go
-
-The execution guard's wiring: which fields are guarded, which binaries each platform may run,
-and the proof that the validator and every executor enforce it from one definition. The token
-rules, the escalation ban and the `--allow-command` approvals live in the shared
-`github.com/hafio/go-deploy-utility/execguard` package, which tests them there: eleven tests
-that used to be in this file moved with them (`TestCheckCommandAccepts`,
-`TestCheckCommandRejects`, `TestEscalationFloorFoldsCaseBothWays`,
-`TestFlagValuePositionIsNotGuaranteed`, `TestCharsetAgreesAcrossBothYAMLForms`,
-`TestGuardErrorsAreActionable`, `TestAllowCommandsAccepts`, `TestAllowCommandsRejects`,
-`TestAllowCommandsRejectsEscalation`, `TestEscalationCannotBeAllowedByAnyRoute` and
-`TestAllowedBinaryIsNotGloballyAllowed`).
+The client keys (`cli`, `contextFile`, `context`, `compose`) and the clients built from them: the module holds them to its rules and every client checks them again when built.
 
 | Test | What it covers |
 | --- | --- |
-| `TestGuardConfigIsValid` | Guards the fixture the rest of the file rests on: the untouched `guardConfig` validates cleanly on all three platforms, so a `Validate` failure below can only have come from the guard |
-| `TestExecBinariesCoversEveryPlatform` | The allowlist is pinned against `Platforms()`. A missing key is neither a compile error nor an obvious runtime one: `rulesFor` would hand the shared guard an empty `Allowed`, so every command that platform names would be refused with a wiring error and the error would offer an empty "allowed" list -- a confusing refusal rather than a loud wiring failure |
-| `TestValidatorAndExecutorAgree` | The shared-definition test, over the client keys. Every case is driven through BOTH enforcement points -- `Validate`, and the accessor each executor calls before building argv. The validator never accepts what the executor refuses, and where the shared module's check and the guard coincide the two verdicts are the same; the rows where the guard alone is looser than the module (`kubectl.exe`, an approved `lima`, `docker-compose` as `docker.cli`, a context starting with `-`) are named as such |
-| `TestExecutorRejectsWithoutValidate` | The reason the check runs twice: a `Config` built in code, which never went through `config.Load`, is still refused by `ClusterCommand`, `RuntimeCommand` and `ComposeCommand` |
-| `TestNewEscalatorsAreNeverApproved` | The eight wrappers the shared guard added to the escalation ban (`runuser`, `sg`, `chroot`, `gosu`, `su-exec`, `setuidgid`, `s6-setuidgid`, `chpst`) are refused as `kubernetes.cli` and `docker.cli` by the accessors with the privilege-escalation message, and refused as an `--allow-command` value |
-| `TestAllowCommandWidensOnlyTheClientPrograms` | An approved `lima` is accepted by `ClusterCommand`, `RuntimeCommand(Docker)`, `ComposeCommand` and `SiteCommand` and refused without the approval; it never widens the path form `./lima` or podman, and `Validate` still refuses it by key through the shared module's check of `cli` |
-| `TestPodmanRuntimeCommandIsFixed` | Podman's command line is always `podman`, whatever the docker keys hold |
-| `TestRuntimeCommandRefusesAPlatformWithoutARuntime` | `RuntimeCommand` on kubernetes or an unknown platform fails with "has no container runtime" |
-| `TestClientKeysAreGuardedByKey` | A guard refusal names the key the token came from -- `kubernetes.cli`, `kubernetes.contextFile`, `kubernetes.context`, `docker.cli`, `docker.context` or a site's key -- never a position such as `kubernetes[2]` |
-| `TestKeyedGuardErrorRewritesOnlyItsOwnPositions` | `keyedGuardError` turns `<field>[i]` into the key of token i; an index past the keys is left as written, a lookalike field is untouched, and a field name with brackets matches literally |
-| `TestValidateExecCommandsPerPlatform` | The cluster command is guarded on every platform, the runtime and compose command lines only on their container platform, and another platform's keys are not guarded; a site's cluster command is guarded on every platform, and semp and no-via sites are skipped |
-| `TestSiteCommandSelectsBySiteName` | `SiteCommand` builds argv from the named site's keys, and reports an unknown name, a site reached over semp, a site with no via, and a refused site named by its index |
-| `TestComposeCommandDerivation` | The compose command line is derived from `docker.compose` and the docker keys in one place (`composeCommand`), which `ComposeCommand` runs and `Validate` checked |
-| `TestComposeDerivationInheritsRejection` | An unlisted runtime cannot become an approved compose command by way of the derivation |
-| `TestAllowCommandIsNotASchemaKey` | The structural half of "the config author has no say": every plausible spelling of an allowlist key fails strict decoding, and none reaches the unexported field backing it (checked by running `lima podman` through `execguard.Check` with the decoded approvals, which must still refuse) |
-| `TestExpandedContextFileReachesTheGuard` | A `~` left unexpanded in `kubernetes.contextFile` or a site's context file is refused naming the key; an expanded one reaches argv; an 8.3 short name and backslashes pass |
+| `TestGuardConfigIsValid` | Guards the fixture itself: every case below reads a Validate failure as "a client key was refused", which is only sound while the untouched fixture validates cleanly on every platform. It walks Platforms() rather than a literal, so a fourth platform is covered the day it is declared instead of the day someone remembers this loop. |
+| `TestClientConfigsBuildFromTheClientKeys` | Pins what the accessors hand the shared module's clients: the kubernetes section's three keys, docker's cli, compose and context, and podman's cli with Rootless following podman.rootful. An empty key stays empty, which each client reads as the standard program. |
+| `TestContainerProgramNamesTheProgramInReports` | The program a report names is the cli key as written, else the engine's own name. |
+| `TestCLINoticesSayNothingForTheStandardPrograms` | A file that leaves every client key empty has nothing to say aloud, on every platform. |
+| `TestCLINoticesNameEveryNonStandardProgram` | Each client key that names a program other than the standard one adds one sentence -- the kubernetes section's on every platform, the container platform's own, and each replication site's -- and a program that is a standard name (oc) says nothing. |
+| `TestContainerRuntimeShowsTheProgramAndTheDockerContext` | The runtime line a report shows is the program, with docker's --context when set; podman has no context and another platform has no line. |
 
 ### config_test.go
 
@@ -628,7 +602,7 @@ that used to be in this file moved with them (`TestCheckCommandAccepts`,
 | `TestLoadResolvesTheImageAccountFromTheEnvironment` | `image.userEnv` and `image.passEnv` are resolved at load |
 | `TestLoadLightTakesAFileWithOnlyTheKeysItUses` | `LoadLight` accepts a file holding only the keys a command uses and fills the defaults, while `Load` refuses the same file |
 | `TestLoadLightHoldsTheClientKeysAndNames` | The light check holds each platform's client keys, names and every other shared value the file holds to the shared module's rules, in the counted list (`kubernetes.imagePullPolicy`, `image.name`, `docker.restart`, `podman.restart` included); an empty `kubernetes.name` or `namespace` is skipped, since a value left out is asked only by the full check |
-| `TestLoadLightRunsTheExecGuards` | The light check runs the execution guard, the cluster command on every platform included, naming the key |
+| `TestLoadLightHoldsTheClientKeys` | The light check holds every client key to the module's client rules, the kubernetes one included on docker, since a replication passSecret is read with it. A program is one token: two words are refused on every platform, and any one token is accepted. |
 | `TestRequireBrokerTarget` | A kubernetes file missing `kubernetes.name` or `kubernetes.namespace` is refused with both keys named; docker and podman pass |
 | `TestValidateLightKeepsTheSecretAndReplicationRules` | The light check refuses a control character in `semp.adminPass` without showing the value, and a one-site replication block |
 | `TestDecodeStrictRefusesAnUnknownKeyInEverySection` | An unknown key under every section (35 places, and scaling) is refused with its full path, its line and the two docs pages, docs/configuration.md and docs/migration.md |
@@ -717,6 +691,8 @@ minimal `os.DirEntry` that lets it.
 | `TestDomainCertsNamesAreCheckedAtLoadNotAtUpload` | The TIMING, which is the whole point of it. `ResolveDomainCerts` runs at the OP rather than at load because it READS DIRECTORIES -- a certificate directory that does not exist on this machine must not fail a `deploy` or `generate` that never touches domain certificates. The cost was that everything else about the block waited too, so a `files` key that was never a legal CA name survived generate, deploy and verify and surfaced only at the one command that uploads. A key and an empty value are pure string facts about the env file, needing no filesystem, so they moved to `validateDomainCerts` at load; this is what stops them drifting back. Checked through both `Validate` (on `validK8sConfig`) and `ValidateLight` |
 | `TestDomainCertsFolderIsAnUnknownKey` | The retired `broker.domainCerts.folder` is refused by `DecodeStrict` as an unknown key, before the new block is checked at all |
 | `TestResolveDomainCertsSameFileReachedTwice` | The case the general duplicate-name message described badly. When one file is reached by two entries -- a `dirs` path listed twice, or a `files` entry naming a certificate a `dirs` entry already walks -- `prev` and `path` are the SAME string, so that message printed one path twice and sent an operator hunting for a second certificate that does not exist. Asserts the entry-duplication message fires and the two-certificate one does not |
+| `TestValidExplicitCANameRejects` | See the test. |
+| `TestCertDirUnmarshalScalar` | See the test. |
 
 ### scaling_test.go
 
@@ -910,7 +886,7 @@ generates one. `adminCfg(name, pass)` is the shared fixture.
 | `TestValidateReplicationPassSecretGrammar` | `passSecret`'s three values become kubectl argv and a jsonpath, so each is held to its Kubernetes grammar at load: a dash-led, flag-shaped, uppercase, slashed, brace or control-character value is refused (a dotted namespace too, since a namespace is one label), as are a key of `.`, one starting with `..` and one over 253 characters, each message naming the field path, the value and the rule. The legal edges load -- a dotted name, a dash-led mixed-case key, a 253-character key |
 | `TestValidateReplicationEmptyViaAccepted` | A site with no `via` still loads. The block says how to reach a site when it is the MATE and only the switch command needs it, so requiring it at load would refuse a file that configures replication perfectly well for the local-only command |
 | `TestReplicationLocate` | A broker finds itself by ANY of its site's router names -- the HA backup node reports its own name, not the primary's -- and both non-happy paths are errors: no match prints what was read beside every declared name, and an overlap refuses rather than resolving to whichever site came first |
-| `TestSiteCommandGuarded` | A replication site's cluster command line is built from its `cli`, `contextFile` and `context` and re-checked when it is fetched, not only at load: a bad `cli` and a metacharacter in `context` are both refused, and `Validate` names `replication.sites[0].via.kubernetes.cli` |
+| `TestSiteKubeConfig` | A site's cluster client is built from the site's own three client keys and nothing else, found by its virtualRouterName, and a site that is not reached over kubernetes or does not exist is refused naming what it does declare. |
 | `TestReplicationPassEnvResolves` | The mate's admin password resolves through the one `secretRefs` list. Without an entry there a `passEnv` would stay an unexpanded variable NAME and be sent to the mate as the password |
 | `TestReplicationCredentialChars` | The mate password gets the same charset check as every other credential -- it reaches a curl config on stdin where a newline breaks out of its line -- and the error never echoes the value |
 | `TestValidateReplViaKubernetesClientKeys` | `validateReplVia` maps `kube.Config.Check`'s refusals of `cli`, `contextFile` and `context` to `replication.sites[0].via.kubernetes.<key>`, never `Config.` and never the value; `oc`, a kubeconfig and a context pass |
@@ -982,7 +958,7 @@ scaling_test.go.
 Command-tree wiring, global flags, confirm prompts, and end-to-end passes over the
 sample env, plus command aliases, platform resolution, the generated command and
 abbreviation references, shell completion, and the end-to-end behaviour of the
-execution guard.
+`cli` keys.
 
 `echoRunner`, a test-only helper (`cli_test.go`) that installs `runner.Echo` via the
 `App.NewRunner` seam (`internal/cli/context.go`), is how a test asserts the exact argv a
@@ -998,7 +974,7 @@ without a live broker;
 fixtures stand in for a captured `show current-config` transcript; and
 `exportconfigReadCounter` wraps `App.PromptIn` to prove a confirmation prompt was never
 actually read, not merely that the command did not block.
-277 tests across 14 files.
+275 tests across 14 files.
 
 Because the platform is a flag rather than the first word of a command, the
 invocations here name it explicitly (`--platform docker`) rather than relying on
@@ -1013,13 +989,13 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestEnvFileLookup` | `-e`/`--env` as the CLI wires it: `env/` fallback, base dir shadowing, no extension inference, the `==> env file:` echo, and long/short flag parity |
 | `TestEmit` | `emit` writes bytes to stdout unchanged |
 | `TestWarnAndStep` | `warn` and `step` write `[WARN]` / `==>` lines to stderr, now by delegating to the shared `internal/output` Sink rather than formatting the prefixes themselves |
-| `TestAnnounceCommandsNamesResolvedBinaries` | The preamble that replaced the per-call `exec:` line: each binary the env file names is resolved and printed once as `==> using <name>: <path>`. k8s announces the cluster CLI; docker announces one line when `compose` is the runtime's own subcommand and two when `docker.compose: standalone` is configured; a name that resolves nowhere is skipped in silence, since a report must not invent a failure the first real execution already reports. Hermetic -- a stub binary is written into a temp dir put at the front of `PATH`, so the expected path is exact and no test host needs kubectl or docker |
-| `TestBinaryAnnouncementWiring` | The same through the real command tree, with the stub named `kubectl` so it is the schema default and needs no `--allow-command` (which is itself refused where nothing executes). A real run (`validate`) announces before it works; the render-only `broker generate` and `operator generate` announce nothing, since neither one ever runs a binary |
+| `TestAnnounceCommandsNamesResolvedBinaries` | The preamble that replaced the per-call `exec:` line: each program the env file names is resolved and printed once as `==> using <name>: <path>`, and a `cli` key that names a program other than the platform's own adds the clients' one info line `running <program> in place of <standard>`. k8s announces the cluster CLI and its notice; docker announces one line when `compose` is the runtime's own subcommand and two when `docker.compose: standalone` is configured; podman announces `podman.cli` and its notice; the standard program draws no notice; a name that resolves nowhere is skipped in silence, since a report must not invent a failure the first real execution already reports. Hermetic -- a stub binary is written into a temp dir put at the front of `PATH`, so the expected path is exact and no test host needs kubectl, docker or podman |
+| `TestBinaryAnnouncementWiring` | The same through the real command tree, with the stub named `kubectl` so it is the schema default and no notice is drawn. A real run (`validate`) announces before it works; the render-only `broker generate` and `operator generate` announce nothing, since neither one ever runs a binary |
 | `TestVerboseFlagTracesEveryCommand` | `-v` prints `==> exec: <path> <args>` per call, a run without it prints none, and pairing `-v` with the test-only echo seam still works rather than fighting it, since Echo already echoes every command |
 | `TestTreeStructure` | A representative set of command paths exists in the one unified tree, covering a top-level leaf, a group's child, and each applicability class |
-| `TestEveryRunnableCommandIsWired` | The wiring that replaced the two `PersistentPreRunE` hooks: every command with a `RunE` (bar `convert`, `examples`, `version`, `completion`) carries the shared pre-run and the `--allow-command` flag. Missing either is invisible until that one command is run, so it is checked structurally |
+| `TestEveryRunnableCommandIsWired` | The wiring that replaced the two `PersistentPreRunE` hooks: every command with a `RunE` (bar `convert`, `examples`, `version`, `completion`) carries the shared pre-run. Missing it is invisible until that one command is run, so it is checked structurally |
 | `TestGroupCommandsPrintHelpAndDoNothing` | The no-implicit-actions rule: a verb that owns objects (`check`, `smoke`, `prepare`, `deploy`, `config`, `start`, `stop`, `restart`, `status`, `logs`, `copy`, `generate`, `remove`, and `config`'s own `apply`/`delete`/`disable`) carries no `RunE`, so running it bare prints its own help and touches nothing -- proven by succeeding with no `--env` at all, since a runnable leaf would instead fail resolving the missing default env file |
-| `TestFlagsRegistered` | Per-command flags are registered where expected: `--restart`, `--no-prompt` and `--pod` on `broker deploy` (`--no-prompt` answers the docker/podman redeploy question); `--delete-data`/`--no-prompt` on `broker remove`; `--delete-crd`/`--no-prompt` on `operator remove`; `--days`/`--encrypt` on `broker perform gather-diagnostics`; `--pod`/`--no-prompt` on `broker perform assert-leader` (the silencer for the backup-host question); `--pod` on `broker cli`, `broker perform cli-script` and `broker perform shell-script`; `--pod` on `broker copy from`; `--pod`/`--dir` on `broker copy into`; `--all`/`--detail`/`--pod`/`--watch`/`--interval` on `broker status`; `--detail`/`--watch`/`--interval` on `operator status`; `--out`/`--no-prompt` on `examples`, `broker generate`, `operator generate` and `convert` -- every command whose output is an artifact you keep takes the same pair; `--apply`/`--remove`/`--no-prompt` on `broker configure server-certs` and `broker configure product-keys`, the two `configure` leaves with an outage on the other side of their removal (TLS down, and an unlicensed broker) and therefore the two that ask |
+| `TestFlagsRegistered` | Per-command flags are registered where expected: `--restart`, `--no-prompt` and `--pod` on `broker deploy` (`--no-prompt` answers the docker/podman redeploy question); `--delete-data`/`--delete-namespace`/`--no-prompt` on `broker remove`; `--delete-crd`/`--no-prompt` on `operator remove`; `--days`/`--encrypt` on `broker perform gather-diagnostics`; `--pod`/`--no-prompt` on `broker perform assert-leader` (the silencer for the backup-host question); `--pod` on `broker cli`, `broker perform cli-script` and `broker perform shell-script`; `--pod` on `broker copy from`; `--pod`/`--dir` on `broker copy into`; `--all`/`--detail`/`--pod`/`--watch`/`--interval` on `broker status`; `--detail`/`--watch`/`--interval` on `operator status`; `--out`/`--no-prompt` on `examples`, `broker generate`, `operator generate` and `convert` -- every command whose output is an artifact you keep takes the same pair; `--apply`/`--remove`/`--no-prompt` on `broker configure server-certs` and `broker configure product-keys`, the two `configure` leaves with an outage on the other side of their removal (TLS down, and an unlicensed broker) and therefore the two that ask |
 | `TestOpsGatherDiagnosticsRefusesDaysBelowOne` | `--days` 0 or -1 is a usage error naming the value on both platforms, before anything runs and before the diagnostics dir is created -- the broker's own refusal is invisible, since `cli -Apes` exits 0 over it |
 | `TestHelpNoConfig` | `--help` short-circuits before config load, so no env file is needed |
 | `TestGenerateWired` | `generate`'s leaves, none of which contact the cluster or the container engine: `broker generate` renders what `broker deploy` would apply on EITHER family (the CR's `apiVersion:` on kubernetes, `services:`/`[Unit]` on docker/podman), plus `broker generate` on both and `operator generate` on kubernetes. A plain `runRoot` with no echo seam is enough since nothing here executes |
@@ -1054,7 +1030,7 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestConfirmLayerMatrix` | The whole removal-confirmation contract, which INVERTED with the tree. The `--delete-*` flag no longer answers the question, it RAISES it: without it the layer is kept and nothing is asked; with it, a terminal needs an exact `yes`, `--no-prompt` answers yes, no terminal without `--no-prompt` is an error naming the flag (`pass --no-prompt instead`), and end of input at a terminal is an error with "reading input: EOF" -- both before anything is deleted. Every cell, because the dangerous one is only dangerous in combination and a matrix with a hole in it is how the wrong cell ships |
 | `TestConfirmDeleteShortcut` | The half that did NOT change: `--no-prompt` confirms the removal itself, the question every destructive command asks before it does anything |
 | `TestConfirmNonTTY` | On the production path, with stdin a closed pipe (not a terminal): `confirmDelete` and `confirmLayer` (with `--delete-*` set) both fail at once with an error naming `--no-prompt`, with nothing read |
-| `TestConfirmDowngradeNoPromptApprovesOnlyTheDowngrade` | The decided policy for `operator deploy`: `confirmDowngrade` with no terminal and no flag fails with the Gate error for "the operator downgrade" naming `--no-prompt`; `--no-prompt` approves it without asking; an interactive `yes` proceeds and `no` declines with no error. Beside it `confirmScope` ignores `--no-prompt`: with no terminal it is an error saying it needs a terminal and naming `kubernetes.operator.watchNamespaces`, the terminal's own `n` stands under `--no-prompt`, a `y` approves, and end of input is the same refusal with "reading input: EOF" |
+| `TestConfirmDowngradeNoPromptApprovesOnlyTheDowngrade` | The decided policy for `operator deploy`: `confirmDowngrade` with no terminal and no flag fails with the Gate error for "the operator downgrade" naming `--no-prompt`; `--no-prompt` approves it without asking; an interactive `yes` proceeds and `no` declines with no error. Beside it `confirmScope` ignores `--no-prompt`: with no terminal it is an error saying `--no-prompt does not answer it` and ending `name the namespaces to watch in kubernetes.operator.watchNamespaces in the env file instead`, the terminal's own `n` stands under `--no-prompt`, a `y` approves, and end of input is the same refusal with "reading input: EOF" |
 | `TestDeployOperatorNoPromptApprovesOnlyTheDowngrade` | `--no-prompt` is a registered flag on `operator deploy` (it was an unknown flag), its usage says it approves a downgrade and never approves widening the watch to every namespace, and passing it is not refused as unknown |
 | `TestErrorPaths` | Global rejections: unresolvable env file, an invalid role via `--pod` on both container and k8s leaves (`broker deploy`, `broker generate`, `broker logs`), and an unknown verb under a noun |
 | `TestK8sGenSecretsWired` | The Secret manifests render through `broker generate`, on the standalone env rather than the HA sample whose `tls.cert`/`tls.certKey` point at cert files absent from a checkout |
@@ -1097,8 +1073,8 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestOpK8sDeployAborts` | `opK8sDeploy`'s error-return arms (CreateNamespace, CreateSecrets, DeployBroker), each failed in its own sub-test with no later step's command issued afterward. Two arms the `deploy all` version had are gone: no Check step, since a deploy runs the per-operation preflight rather than the whole validate report, and no operator-apply step, since the operator has its own noun |
 | `TestK8sDeployRestartsForARenewedCertificate` | A renewed certificate changes only the TLS Secret, which a running pod does not re-read and the operator does not roll out, so a Kubernetes deploy takes the container deploy's consent. The live Secret's digest decides whether anything changed and the primary pod whether anything runs: renewed and running restarts all three pods in `RestartOrder` (monitor first) on `--restart` or a yes, and not on a no or with no terminal; nothing running, or an unchanged digest, restarts nothing even under `--restart` |
 | `TestConfigureServerCertsHotSwapsWithoutARestart` | On Kubernetes the TLS Secret is rewritten FIRST -- what a pod mounts when it next starts -- and then the certificate is loaded over the CLI into all three pods, which is what the running broker serves; no pod is deleted and nothing is rolled out |
-| `TestOpK8sRemoveAborts` | `opK8sRemoveBroker`'s two error-return arms (DeleteBroker, DeleteSecrets): a failed broker- or secrets-deletion stops before the namespace is even inspected. The failure is injected on the n-th REAL delete and only real deletes are counted -- the removal's up-front `auth can-i delete` probes delete nothing. That question is only meaningful once everything this env file owns is gone -- getting it wrong would offer to cascade-delete a namespace still holding a broker whose deletion had failed |
-| `TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain` | The command-level half of `TestRetainedPVCsKeepTheNamespace`: `broker remove --no-prompt` without `--delete-data`, with the namespace listing (JSON) returning a kept PVC, which carries no ownerReference to the broker,, issues no `delete namespace` and no PVC delete, and the report names the PVC. `--no-prompt` answers the namespace question yes, so the listing is the only thing standing between kept data and a cascade. The empty-listing arm DOES delete the namespace, which proves the assertion can fail |
+| `TestOpK8sRemoveAborts` | `opK8sRemoveBroker`'s two error-return arms (DeleteBroker, DeleteSecrets): a failed broker- or secrets-deletion stops before the namespace is even inspected (run under both namespace flags, so the gate would otherwise reach the listing). The failure is injected on the n-th REAL delete and only real deletes are counted -- the removal's up-front `auth can-i delete` probes delete nothing. That question is only meaningful once everything this env file owns is gone -- getting it wrong would offer to cascade-delete a namespace still holding a broker whose deletion had failed |
+| `TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain` | The command-level half of `TestRetainedPVCsKeepTheNamespace`: `broker remove --no-prompt --delete-namespace` without `--delete-data`, with the namespace listing (`nsgate.Read`'s two calls) returning a kept PVC, which carries no ownerReference to the broker, issues no `delete namespace` and no PVC delete, and the report names the PVC. Both flags answer every question, so the listing is the only thing standing between kept data and a cascade. The empty-listing arm DOES delete the namespace, which proves the assertion can fail |
 | `TestDeployRefusesAnOperatorPasswordOverKeptData` | The deploy guard runs FIRST: with no admin Secret named and an earlier broker's data PVC present, `broker deploy` is refused naming the PVC and nothing is applied |
 | `TestRemoveBrokerSaysWhereAnOperatorPasswordLives` | With no admin Secret named, `broker remove` warns that the password is only in `<kubernetes.name>-pubsubplus-admin-creds`, with the configured cluster command to print it and `semp.adminPass` as where to put it; when the live CR still names an admin Secret the env file dropped, the warning names that Secret and how to keep using it instead; with a Secret this tool built there is no warning |
 | `TestOpCtrVerifyRedundancyRunsCoordinated` | When this host is the primary, `opCtrVerifyRedundancy` actually calls `RedundancyCoordinated` instead of only ever hitting the skip/reject arms `TestCtrRoleGuards` already covers -- driven over a fake Runner seeded with an active-but-unhealthy `show redundancy` transcript so the health check fails immediately, before any poll loop or mate SEMP call |
@@ -1148,23 +1124,21 @@ and are covered in the shared module's `abbrev` package.
 | `TestGroupsRejectAnUnknownVerb` | Why a group is runnable at all. Cobra answers a NON-runnable command by printing help and exiting 0 whatever arguments it got, so `broker remvoe` would report success having done nothing and a script would never notice. The mistyped word is the VERB now the tree is noun-first. Bare still prints help and succeeds; an unknown verb fails loudly |
 | `TestStartStopHaveNoAlias` | Pins the one deliberate omission: `start` and `stop` get no two-letter form at all, in the set and on the actual tree commands, because any short spelling would be ambiguous with the other (and with `status`) at the exact place where guessing wrong costs an outage. Both must be DECLARED with no short form and with a note saying why -- an omission and a decision read the same otherwise, and the note is what a later reader finds when they wonder |
 
-### allowcommand_test.go
+### cliprogram_test.go
 
-The execution guard end to end -- flag parsing, `config.Load`, `Validate`, and the
-executors -- driven through the real command tree.
+The `cli` keys and the flags that went with them -- flag parsing, `config.Load`, `Validate`
+and the executors -- driven through the real command tree.
 
 | Test | What it covers |
 | --- | --- |
-| `TestAllowCommandIsRegisteredWhereItExecutes` | `--allow-command` is declared on every command that runs something -- the unit the operator is approving a binary for -- and is still NOT a root flag, so it stays a usage error on `solace-util convert`, which loads no config and runs no platform CLI |
-| `TestAllowCommandIsRepeatable` | Both values of a repeated flag are collected in order, so a chain needing two approvals does not force a choice |
-| `TestAllowCommandCannotWidenTheClusterCLI` | `kubernetes.cli: microk8s` is refused naming `kubernetes.cli`, with or without `--allow-command microk8s`, on full and light commands: the shared module holds the key to kubectl or oc before the guard runs |
-| `TestAllowCommandRejectsBadValues` | A path, a metacharacter, an empty value, invalid UTF-8, or any privilege-escalation wrapper (including `runuser` and `chroot`, which the shared guard added) is a usage error, so the hatch cannot reintroduce what the guard refuses |
-| `TestEscalationIsRefusedEndToEnd` | An env file naming `sudo` as `kubernetes.cli` is refused by the shared module's check of the key, with and without the flag; `--allow-command sudo` itself is refused as a privilege-escalation wrapper naming the supported alternative (`sudo solace-util ...`) |
-| `TestAllowCommandRejectedWhereNothingExecutes` | The flag is refused on every leaf under `generate` (broker, operator, secrets, artifact), so it is never learned as harmless boilerplate that later gets pasted into a run that does execute |
-| `TestHostileRuntimeIsRefusedByEveryVerb` | An unlisted `kubernetes.cli` (refused by the shared module's check) stops `check`, `status`, `deploy`, `remove`, `status --all` and `logs` alike -- `status` running `curl` is the same arbitrary execution `deploy` running it would be |
-| `TestSmuggledSubcommandIsRefused` | A `kubernetes.cli` carrying a subcommand (`kubectl delete`, `kubectl delete ns prod`) or a literal `--` is refused naming the key: this tool appends its own subcommand, and a word there would run ahead of it |
-| `TestPathRuntimeIsRefused` | The bare-name rule end to end, now through the shared module's check of `kubernetes.cli`, for relative, absolute, and parent-directory forms -- the `./kubectl` shipped beside the env file |
+| `TestAllowCommandIsGone` | No command in the tree registers `--allow-command`, and passing it is a usage error (exit 2) on a command that executes, on one that only renders and on `convert` alike: a `cli` key names any program, so there is nothing left to approve |
+| `TestEscalationIsRefusedEndToEnd` | An env file naming `sudo` as `kubernetes.cli` is refused by `status`, `validate` and `remove --no-prompt`, whatever else is on the command line |
+| `TestSmuggledSubcommandIsRefused` | A `kubernetes.cli` carrying a subcommand (`kubectl delete`, `kubectl delete ns prod`) or a literal `--` is refused: `cli` is one token, and this tool appends its own subcommand |
 | `TestGenPathNeverExecutes` | Backs the trust-model promise that rendering an untrusted env file is safe: `broker generate` issues no external command at all |
+| `TestAnnounceKubeContext` | The context every kubectl call lands in is read through the client's `Pin` and named before any prompt: a configured `kubernetes.context` is named without running anything, otherwise `config current-context` is read from a stub `kubectl` on `PATH`, and a non-Kubernetes platform names nothing |
+| `TestClusterCLILine` | The cluster command shown in a warning is the program, then the kubeconfig file (a backslash read as `/`) and context the env file names, `kubectl` by default |
+| `TestDeleteNamespaceIsAKubernetesFlagOfBrokerRemove` | `--delete-namespace` is registered on `broker remove` and on no other command, and on docker and podman is a usage error naming the flag |
+| `TestConfirmHelpersNameTheirWayOut` | Every confirmation helper `--no-prompt` answers fails without a terminal with an error ending `pass --no-prompt instead`, and `--no-prompt` approves it; `confirmLayer` asks nothing without its own `--delete-*` flag |
 
 ### platform_test.go
 
@@ -1263,7 +1237,6 @@ still runs them.
 | `TestDirFlagCompletesDirectories` | `--dir` asks the shell to filter to directories |
 | `TestNoArgsLeafOffersNoFiles` | A command built by `leaf` offers nothing, stopping cobra's filename fallback across the tree. The file-path commands (`broker copy from`/`into`, `convert`) are excluded, since a path is exactly what they take; `cli-script`/`shell-script` take a name and have their own test (`TestScriptCommandsOfferNoFiles`) |
 | `TestScriptCommandsOfferNoFiles` | `broker perform cli-script` and `shell-script` offer nothing and the no-file directive: their operand is a name in `broker.cliScriptsDir`, which completion cannot read, and the shell's working-directory listing would coach the refused form |
-| `TestAllowCommandOffersNoFiles` | `--allow-command` offers no files: the value is a bare binary name, and paths are what its own help text warns against |
 | `TestFlagCompletionsRegistered` | The drift gate: every flag that should have a completion function still has one (`--interval` on both status commands among them), since a renamed flag silently reverts to filename completion at a TAB press and no other test would notice |
 | `TestCompletionHelpKeepsTheLoadingInstructions` | The one thing this command exists to tell you, which has gone missing before: a completion script is useless without the line that loads it, and that line differs per shell in a way nobody remembers. Pins that each shell shows BOTH the current-shell one-liner and the permanent form, that each actually shows a command rather than just promising one (the powershell help said "source it from your profile" for a while without giving the line), and that the parent lists the permanent form for all four so one help screen is enough. No other completion test would notice: they drive the generator and check the SCRIPT, which is unaffected by the help around it |
 
@@ -1421,17 +1394,17 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 | `TestOpsK8sHardeningLeavesAskOnlyBeforeDisturbingClients` | `default-vpn` and `default-users`: the disable direction is confirmed (yes, no, unanswerable, `--no-prompt`) and issues only the disable script; `--enable` runs without a question and issues only the enable script; a declined run reaches no node |
 | `TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed` | `broker perform gather-diagnostics` gathers from every node or only the `--pod` one (announced), creates `broker.hostDiagnosticDir`, downloads each node's show-command `.tgz` into it, and passes `--days` to the broker script as a bare number, with `no-encrypt` unless `--encrypt` drops it |
 | `TestOpsK8sStatusBrokerStopsAtTheFirstFailedRead` | `broker status` ends at an unreadable broker resource before any other read, and under `--detail` at a failed pod description before the load balancer is described (a section whose read the cluster refuses is a `[SKIP]` row instead -- `TestBrokerReportShowsARefusedSection`) |
-| `TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects` | the executor-side re-check of the execution guard, reached through `operator status`: a `kubernetes.cli` of `sudo` on a Config built in code fails naming `kubernetes.cli` and nothing is issued |
+| `TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects` | the client's own check of `kubernetes.cli`, reached through `operator status`: a privilege-escalation wrapper (`sudo`) on a Config built in code fails and nothing is issued |
 | `TestOpsK8sLogsPreviousIsSetByTheKubernetesHandler` | `broker logs --previous` adds `-p` to the resolved pod's `logs` (`logs pod/<pod> -n <ns> -p --tail 20`), set by the Kubernetes handler rather than the shared builder, and only when asked for |
 | `TestOpsK8sOperatorLogsRefusesAnUnparseableSince` | `operator logs` refuses an unparseable `--since` as a usage error before running anything, and sends a good one in canonical form to the controller Deployment in the operator namespace |
 | `TestOpsK8sOperatorStartScalesUpAndWaitsWithoutAsking` | `operator start` runs with no terminal and no `--no-prompt`: probes `patch deployments` in the operator namespace, scales to one replica and waits for the rollout |
 | `TestOpsK8sOperatorStopConfirmsBecauseItFreezesEveryNamespace` | `operator stop` asks (naming what it freezes and the context) in all four outcomes: scaled to zero with no rollout wait when confirmed, no call at all when declined or unanswerable |
 | `TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers` | `operator remove` with brokers in the cluster: `--delete-crd` goes straight to OperatorDelete's refusal naming every broker without a layer question, and -- refused before the first delete -- leaves the operator installed and says nothing was deleted; no flag keeps the CRDs with a warning and removes the rest of the install; an unreadable listing still refuses with nothing deleted, its failed pre-check said on stderr rather than swallowed; no CRD is ever deleted |
 | `TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete` | `broker remove` ends at a failed Secret delete with the cause preserved, leaving the namespace unlisted, unoffered and undeleted |
-| `TestNamespaceScopedIdentityRunsTheBrokerLifecycle` | End to end for an identity bound only inside its namespace (every cluster-wide `auth can-i` answered no, every `--all-namespaces` and StorageClass read Forbidden, its namespace readable by name), in the default no-admin-password configuration: `broker deploy`, `broker validate` and `broker status` succeed and no Namespace is applied; `broker remove --delete-data --no-prompt` deletes the broker and its data, then probes `delete namespaces` for the namespace it emptied, warns `not allowed to delete namespaces` and keeps it, and the removal succeeds without a delete call; `broker status --all` is refused, pointing at the view without `--all` |
+| `TestNamespaceScopedIdentityRunsTheBrokerLifecycle` | End to end for an identity bound only inside its namespace (every cluster-wide `auth can-i` answered no, every `--all-namespaces` and StorageClass read Forbidden, its namespace readable by name), in the default no-admin-password configuration: `broker deploy`, `broker validate` and `broker status` succeed and no Namespace is applied; `broker remove --delete-data --no-prompt --delete-namespace` deletes the broker and its data, then probes `delete` on `namespaces/solace` (asked in the namespace itself, answered no for this identity) for the namespace it emptied under `--delete-namespace`, warns `not allowed to delete namespaces` and keeps it, and the removal succeeds without a delete call; `broker status --all` is refused, pointing at the view without `--all` |
 | `TestOpsK8sDeployRefusesBeforeTheFirstWrite` | An identity that may not create the broker resource is refused by `broker deploy` naming it, with only probes issued -- nothing applied, rather than its Secrets written first |
 | `TestOpsK8sRemoveBrokerRefusesBeforeTheFirstDelete` | Every permission `broker remove --delete-data` uses is asked before anything is deleted: an identity that may delete the broker and its data but not its Secrets is refused naming `delete secrets` with only probes issued, rather than after the CR and data are gone with the TLS key and admin password left behind |
-| `TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt` | The namespace gate never fails the removal that ran it and keeps the namespace on every path but a confirmed delete: a Kubernetes namespace is never touched (no calls); a listing that fails or is not JSON warns; a runner that answers nothing keeps it quietly with a `check skipped (no answer from the runner)` row; an occupant is listed with no probe and no question; a refused `delete namespaces` warns BEFORE any question is put; a decline keeps it; no terminal and no `--no-prompt` keeps it with a warning that names the flag; a failed delete warns. A yes, and `--no-prompt`, delete it |
+| `TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt` | The namespace gate never fails the removal that ran it and keeps the namespace on every path but a confirmed delete: a Kubernetes namespace is never touched (no calls); `--no-prompt` alone, no terminal, and `--delete-namespace` without `--no-prompt` and no terminal keep it before anything is read or probed, the warning naming `--no-prompt --delete-namespace`; a listing that fails, is not the namespace listing or comes from a runner that answers nothing warns; an occupant is listed with no probe and no question; a refused `delete` on `namespaces/<ns>` warns BEFORE any question is put; a decline, a yes with another name typed and a yes with the input ending keep it; a failed delete warns. A yes then the typed name, and `--no-prompt --delete-namespace`, delete it |
 | `TestOpsK8sClusterConfirmIsTheDowngradeGate` | `k8sCluster` wires `Cluster.Confirm` to `confirmDowngrade`: a typed yes proceeds and a no declines with no error, `--no-prompt` approves the downgrade without asking, no terminal without it fails with the Gate error for "the operator downgrade", and an unanswered question at a terminal is an error with "reading input: EOF" |
 | `TestOpsK8sClusterConfirmScopeNeedsATerminal` | `k8sCluster` wires `Cluster.ConfirmScope` to its own gate: a yes widens, a no declines with no error, `--no-prompt` neither answers the question when asked nor widens the watch with no terminal, and no terminal (flag or not) or an unanswered terminal is an error saying it needs a terminal and naming `kubernetes.operator.watchNamespaces` |
 
@@ -1476,7 +1449,7 @@ mapping, and the YAML emitter. 51 tests.
 | `TestConvertLoadBalancerAnnotations` | `SOLBK_LOADBALANCER_ANOTN` becomes the `kubernetes.service.annotations` map, written in key order, an entry with no key dropped by position; `loadBalancer.ip` and `ipPool` carry over |
 | `TestOperatorImageSplit` | `operatorImage` splits a reference into `registry`, `name` and `tag`: a registry is detected by a `.`, a `:` or `localhost` in the first part and warns (the operator has no registry key), a digest after `@` becomes the tag, and a reference with no tag warns |
 | `TestConvertOperatorImage` | The same split end to end: the name and tag land under `kubernetes.operator.image`, a registry is dropped with a warning and the output still loads strictly, with `SOLOP_CPU` and `SOLOP_MEM` landing under `operator.resources` |
-| `TestConvertContainerRuntime` | `CONTAINER_RUNTIME=docker` on docker gives `docker.cli: docker`; any other value, or docker on podman, is dropped with a warning naming the value and the platform key; an unset or matching value says nothing |
+| `TestConvertContainerRuntime` | `CONTAINER_RUNTIME` that is one program (`docker`, `nerdctl`, a path, `podman` on podman) is written as the platform's `cli`; the other engine's name, two words or `sudo` is dropped with a warning naming the value and the platform; an unset value says nothing |
 | `TestConvertListsSitAtTheParentIndent` | Every list the converter writes -- `tls.cas`, the placement tolerations, a container's `network.ports` -- has its dashes at the parent key's indent, in block style |
 | `TestConvertContainer` | A container env file maps the node table, the flat container keys (`docker.name`, `runAs`, `dataDir`, `resources.cpuset`), network and spool scaling, emits none of the retired keys (`shmSize`, `ulimits.nofile`, `ulimits.memlock`) but carries `SOLBK_ULIMIT_CORE` into the live `ulimits.core`, and takes the tier's `cpuset` |
 | `TestConvertRetiredContainerLimitsAreDropped` | `SOLBK_SHM_SIZE`, `SOLBK_ULIMIT_NOFILE` and `SOLBK_ULIMIT_MEMLOCK` are READ so they count as mapped, then dropped with a warning "<variable> has no key and is fixed at <value>" -- rather than resurfacing in the generic unmapped list, which would say nothing about why |
@@ -1487,7 +1460,7 @@ mapping, and the YAML emitter. 51 tests.
 | `TestConvertExplicitPlatformWins` | `--platform` overrides detection and suppresses the detection warning |
 | `TestConvertUnmappedVariablesWarn` | Variables with no YAML equivalent are named in the warnings, not dropped silently |
 | `TestConvertBashPlumbingIsSilent` | Bootstrap-only variables (`EXDIR`, `GENONLY`) are dropped without noise |
-| `TestConvertKubeMapsToKubernetesClientKeys` | `KUBE` maps to `kubernetes.cli`, `contextFile` and `context` by answer 7A, over 13 rows: `oc`, plain `kubectl`, `--kubeconfig`, `--context`, their `=` forms and both flags map to the keys; a wrapper, an absolute path, another flag, a flag with no value or a repeated flag gives `cli: kubectl` and a warning naming the `KUBE` value |
+| `TestConvertKubeMapsToKubernetesClientKeys` | `KUBE` maps to `kubernetes.cli`, `contextFile` and `context` by answer 7A, over 15 rows: `oc`, plain `kubectl`, an absolute path, `--kubeconfig`, `--context`, their `=` forms and both flags map to the keys; a wrapper (two words or `sudo`), another flag, a flag with no value or a repeated flag gives `cli: kubectl` and a warning naming the `KUBE` value |
 | `TestConvertKubeEchoIsDropped` | `KUBE="echo"` was the bash preview trick, so it warns pointing at `generate` and writes none of the three client keys, rather than becoming a CLI that no-ops every call |
 | `TestConvertKubeSilentOnContainerPlatform` | `KUBE` belongs to the Kubernetes bootstrap: a container conversion consumes it silently -- plain `kubectl`, a wrapper and `echo` alike, since the warnings are about keys only the kubernetes section writes -- and never emits a client key |
 | `TestConvertImageRepoPathWithoutImageWarns` | An `IMAGEREPO_HOST` path dropped because `SOLBK_IMAGE` is empty draws a warning saying so; with `SOLBK_IMAGE` set that warning is absent and the path moves to the front of `image.name` |
@@ -2284,7 +2257,7 @@ operator, day-2 ops, secrets, and the pod transport, plus the operator's watch-l
 algebra and the namespace occupancy gate, plus the mate channel that reaches a
 replication site in another cluster, and the Secret read that supplies a mate's
 password -- or this broker's own admin password, when the env file does not carry it.
-313 tests across 20 files.
+322 tests across 19 files.
 
 ### adminsecret_test.go
 
@@ -2299,7 +2272,7 @@ would leave nobody holding it. `operatorManagedCfg()` is `haCfg()` in the latter
 | `TestReadAdminPasswordArgvAndDecoding` | In both states the read is one key by jsonpath from that Secret, with this env file's cluster CLI, decoded with the trailing newline dropped |
 | `TestReadAdminPasswordNamesTheNextStep` | A failed read keeps kubectl's cause and adds the next step for whichever Secret it was -- create it, or deploy first -- and the `get secrets` permission it needs |
 | `TestReadAdminPasswordNamesTheUnsetVariable` | On a light load whose `semp.adminPassEnv` names an unset variable, the read goes to `<name>-admin`, and a failed read names the variable and the Secret `broker deploy` builds from it, never `kubernetes.secrets.credentials.existing`; a Config built in code still names the key |
-| `TestReadAdminPasswordGuardsTheCommand` | The execution guard refuses a `kubernetes.cli` outside the allowlist, naming the key, before anything runs |
+| `TestReadAdminPasswordGuardsTheCommand` | A `kubernetes.cli` the module refuses (a privilege-escalation wrapper) is refused by the client built for the read, before anything runs |
 | `TestReadAdminPasswordRefusesAMalformedReference` | The admin read shares the mate reader's reference check: a flag-shaped `kubernetes.namespace` or `kubernetes.secrets.credentials.existing` on a config that skipped Load is refused with no call made, naming the value |
 | `TestAdminPasswordPreflight` | The deploy guard refuses exactly two deploys -- a running broker whose CR names an admin Secret the new CR would drop, and this broker's data PVC with no broker -- and passes a named Secret (no calls), a broker already on the operator's Secret, a first deploy, and a runner that answers nothing. Both reads are BY NAME (this broker's CR, its own data claims) and neither is probed: a read is not a requirement. A CR read the cluster refuses (kubectl's Forbidden) falls through to the data check, which still refuses over kept data and names the unread CR; a claims read it refuses is a warning naming what went unchecked and `semp.adminPass`, and the deploy proceeds -- but never past a running broker's dropped Secret reference, which the CR decides first, with no claims read after it. Any other failed claims read refuses with the way to skip the check. A CR that cannot be read (most often the CRD not installed yet) is not fatal alone, and the data claims decide, the refusal naming the failed read |
 
@@ -2311,17 +2284,19 @@ would leave nobody holding it. `operatorManagedCfg()` is `haCfg()` in the latter
 | `TestNewMateChannelUsesTheSiteNotTheLocalDeployment` | The mistake the design exists to prevent: reaching a DR mate with THIS env file's namespace and broker name would quietly drive the local broker while reporting on the remote one |
 | `TestNewMateChannelRemovesTheScriptItUploaded` | The leak this leg shipped with: the LOCAL leg has always deleted its uploaded scripts, this one did not, so every DR command over kubectl left a `.cli` file inside a broker belonging to the OTHER site -- the one place this tool writes into somebody else's cluster. Both subtests check the cleanup is last, names the script's absolute in-broker path, and goes to the SITE's namespace; the failed-run case is the one that matters, since a rejected run is exactly the one an operator re-runs |
 | `TestPodNameForIsTheOneSpelling` | The mate channel names its pod through the shared rule rather than rebuilding it. It could not call `podName`, which takes a whole config, because a DR site is described by its own `via.kubernetes` block -- so it spelled the naming rule out by hand, which is how two spellings of one rule drift apart. Also pins that `podName` stays a wrapper rather than becoming a second spelling |
-| `TestNewMateChannelGuardsTheSiteCommand` | The execution guard runs when the channel is BUILT, not only in `Validate` -- it is constructed straight from a `*config.Config` and must not assume `Validate` ever ran, the same reason `Cluster.cmd` re-checks its own command on every call |
+| `TestNewMateChannelGuardsTheSiteCommand` | The client rules run when the channel is BUILT, not only in `Validate` -- it is constructed straight from a `*config.Config` and must not assume `Validate` ever ran, the same reason `Cluster.cmd` re-checks its own command on every call |
 | `TestNewMateChannelRefusesANonKubeSite` | A site declaring `via.semp` is refused here rather than silently driven over the wrong mechanism |
 | `TestReadSecretKeyArgvAndDecoding` | The mate-password read: the SITE's own cluster CLI, one key fetched by jsonpath rather than `-o yaml` (which would pull every other key of the Secret through this process), and the value base64-decoded with the trailing newline dropped -- the one `kubectl create secret --from-file` keeps and `echo` adds, which would otherwise be sent as part of the password |
 | `TestReadSecretKeyEscapesADottedKey` | The silent-failure case: an unescaped dot in a jsonpath member is read as a PATH STEP, so `{.data.tls.key}` looks inside a `tls` object that does not exist and kubectl exits 0 printing nothing |
 | `TestReadSecretKeyFallsBackToThisClusterCLI` | A SEMP-reached site can still keep its password in a cluster: with no `via.kubernetes` to borrow a command from, the read uses THIS env file's cluster command (`kubernetes.cli`, from `ClusterCommand`) |
 | `TestReadSecretKeyRefusesAnEmptyReading` | kubectl exits 0 and prints nothing for a key the Secret does not carry, so without this the mate would be dialled with an empty password and the failure would surface as a login refusal against a perfectly healthy broker |
 | `TestReadSecretKeyRefusesNonBase64` | `.data` is always base64 and `.stringData` is write-only, so a value that does not decode means the wrong field was read -- refused rather than decoded to garbage |
-| `TestReadSecretKeyGuardsTheCommand` | The execution guard runs on this path too, and stops BEFORE exec: the read is built straight from a `*config.Config` and must not assume `Validate` ever ran |
+| `TestReadSecretKeyGuardsTheCommand` | The client rules run on this path too, and stops BEFORE exec: the read is built straight from a `*config.Config` and must not assume `Validate` ever ran |
 | `TestReadSecretKeyRefusesAControlCharacter` | A value read from a cluster skipped config's credential checks and goes on to a `curl -K -` config, where an embedded line break starts a new directive: refused naming the byte position and none of the value |
 | `TestReadSecretKeyRefusesALineBreakOnlyValue` | A value that was only a line break decodes to nothing once the trailing newline is dropped, and is refused rather than returned as an empty password that would fail a login and count towards the lockout |
 | `TestReadSecretKeyRefusesAMalformedReference` | The sink half of the `passSecret` grammar, since the reader must not assume Load ran: a dash-led, flag-shaped, uppercase, slashed, brace, newline or empty namespace, name or key is refused before argv is built -- no kubectl call at all -- naming the value and the site; a dotted name and a dash-led mixed-case key still read, the key verbatim in the jsonpath with its dot escaped |
+| `TestNewMateChannelRefusesASiteTheEnvFileDoesNotName` | The site's own client keys are read from this env file by its virtual router name, so a site it never declared has none to read, and neither the channel nor the secret read goes any further. |
+| `TestMateChannelFailuresNameTheStep` | A failed upload and a failed run each say which step of the script failed and on which site, and a failed cleanup is a warning that does not fail the run. |
 
 ### names_test.go
 
@@ -2380,21 +2355,13 @@ one wrongly reported occupied merely stays. The gate is built to fail toward "oc
 | `TestNamespaceOccupantsIgnoresClusterPolicyObjects` | A LimitRange, ResourceQuota or Event is stamped on by cluster policy without anyone asking, so refusing on one would mean never removing a namespace on a cluster that sets quotas |
 | `TestNamespaceOccupantsReportsRealOccupants` | The keep branch: another team's Deployment and Secret count, returned as sorted lower-case `kind/name`, while the `default` ServiceAccount does not |
 | `TestNamespaceOccupantsDiscountsTheBrokerAndWhatItOwns` | The broker CR is the root: its StatefulSet, Pod (an owner chain, followed to the end) and Service by `ownerReferences`, and the Secrets this env file builds (`ownedSecretNames`), are the deployment's own leftovers and are discounted, while another team's Deployment still keeps the namespace; a second broker's CR and Pod, which name another root, count |
-| `TestNamespaceOccupantsErrorMeansOccupied` | Being unable to see what is in a namespace -- a failed listing, or an answer that is not JSON -- is not permission to delete it; the error names the namespace and says it survived |
-| `TestNamespaceOccupantsSkipsWhenTheRunnerAnswersNothing` | Echo and a silent test seam return no listing at all, which is neither "empty" nor a failure: the check reports `namespace  check skipped (no answer from the runner)` and the caller keeps the namespace quietly, without a warning |
+| `TestNamespaceOccupantsErrorMeansOccupied` | Being unable to see what is in a namespace -- a failed listing, or an answer that is not the namespace listing -- is not permission to delete it; the error names the namespace and says it survived |
+| `TestNamespaceOccupantsPartialListingMeansOccupied` | kubectl prints what it could read when one kind is refused and exits non-zero: that listing is partial, so the answer is an error naming the namespace and that it is kept, with no occupants judged from the part that came back |
+| `TestNamespaceOccupantsSkipsWhenTheRunnerAnswersNothing` | Echo returns no listing at all, which is neither "empty" nor a failure: the check reports `namespace  check skipped (no answer from the runner)` and the caller keeps the namespace quietly, without a warning. A real runner that answers nothing is not Echo: that is an error, so the namespace is kept with a warning |
 | `TestRetainedPVCsKeepTheNamespace` | The hazard made structurally impossible rather than documented: without `--delete-data` the PVCs remain, and they carry no ownerReference to the broker, so the namespace is not empty, so it is not offered. "Delete the namespace and take the retained data with it" cannot be reached by answering one prompt wrong |
-| `TestNamespaceOccupantsAsksOneQuestion` | `nsgate.List`: a fixed kind list in ONE call as `-o json` (so ownerReferences and deletion times are readable), without `--ignore-not-found`, with which kubectl prints nothing at all for an empty list. The `api-resources` alternative would see CRD kinds too, but needs `list` on every kind in the cluster, so a namespace-scoped identity fails the probe rather than answering it |
+| `TestNamespaceOccupantsReadsMetadataInTwoCalls` | `nsgate.Read`: the listable namespaced kinds (`api-resources --verbs=list --namespaced -o name`), then ONE `get` of them in the namespace through a fixed go-template (no `-o json`, which would carry Secret data), with no label or selector in either call |
 | `TestReportNamespaceOccupiedNamesTheObjects` | The branch an operator sees most often lists what is in the way; "3 objects remain" gives nobody anything to act on |
 
-
-### runtime_test.go
-
-| Test | What it covers |
-| --- | --- |
-| `TestClusterHonoursRuntime` | Every `Cluster` helper (`kubectl`, `apply`, `deleteStdin`, `kubectlOutput`, `interactiveExec`) runs argv[0] from the cluster command (`kubernetes.cli`) and places its leading arguments ahead of the subcommand |
-| `TestTransportHonoursRuntime` | The pod transport does the same for `exec`, `exec -i`, the stdin `Upload`, and both `cp` directions |
-| `TestExecutorRefusesUnapprovedRuntime` | The executor half of enforce-twice: a `Cluster` and a transport built straight from a `*config.Config` that never went through `config.Load` still refuse an unapproved `microk8s kubectl`, on all eleven paths that could reach exec -- and hand the runner nothing at all, since refusing after the call would mean the binary already ran |
-| `TestRuntimeDefaultArgvUnchanged` | With the default runtime the argv is exactly `kubectl ...` with no extra tokens -- the regression guard for every existing `+ kubectl ...` assertion |
 
 ### cluster_test.go
 
@@ -2403,7 +2370,10 @@ one wrongly reported occupied merely stays. The gate is built to fail toward "oc
 | `TestOperatorNSExplicit` | A configured operator namespace is used without probing the cluster |
 | `TestOperatorNSNeverProbesTheCluster` | H1: table-driven over an operator running elsewhere, an empty cluster, and an unreachable one -- all three resolve to the fixed default and make ZERO cluster calls. Replaces the deleted three-way discovery tests (derived / default-when-absent / default-on-error): resolution used to list Deployments in every namespace and take the first line CONTAINING the operator's name, an unanchored substring match with no uniqueness check that could resolve to another team's operator on a cluster running two installs. Now there are two local rules only (`kubernetes.operator.namespace`, else the fixed default), so nothing outside the env file can steer it |
 | `TestApplyOnStdin` | `apply` pipes the manifest on stdin via `kubectl apply -f -` |
-| `TestDeleteStdin` | `deleteStdin` pipes the manifest with `--ignore-not-found` |
+| `TestDeleteManifest` | The manifest rides stdin to `delete -f - --ignore-not-found` with the client's default timeout, and a CustomResourceDefinition in the stream is refused by the client unless the caller says it may hold one (the operator's CRD removal only). |
+| `TestKubeBuildsTheClientFromTheKeys` | Kube builds the client from the kubernetes section's three client keys over the runner the Cluster holds, so the program and its flags follow the keys, and a key the client refuses is the error of the call that needed it. |
+| `TestServerCertChangedReadsMetadataOnly` | The TLS annotation is read with a jsonpath on the Secret's metadata, never its data, through the client's general read. |
+| `TestOperatorNamespaceIsTheKeyOrTheDefault` | The namespace the removal prompt names comes from the env file alone, before any Cluster exists. |
 
 ### check_test.go
 
@@ -2476,7 +2446,7 @@ instead of the first.
 | `TestCreateSecretsStopsOnPreflightFailure` | A refused `auth can-i create secrets` stops CreateSecrets before GenSecrets reads the TLS private key off disk -- loading key material for a cluster that will not accept it is work worth not doing |
 | `TestGenBrokerLeadsWithTheNamespace` | The gap this closed: the stream used to start at the Secrets, so piping it at an empty cluster failed -- the Secrets and the CR are namespaced and the namespace was not there yet. `operator generate` had carried its own Namespace document from the start; this half had not. Order is asserted as offsets, since that is the whole property |
 | `TestGenBrokerMatchesWhatDeployApplies` | Walks the deploy for real over the echo seam and asserts every manifest it applies is a document of the generated stream, and that there are exactly three. This is what catches the NEXT divergence: a step added to the deploy and not to the stream fails here rather than in someone's `kubectl apply` |
-| `TestKubeHelpersGuardTheCommand` | runKube / outKube / teeKube / outTeeKube / getJSONTee / preflight / missingNamespace: each helper takes its argv from the execution guard, so a refused cluster command (`kubernetes.cli`) is refused with nothing run, and a refused namespace create gets the guard's error rather than a hint naming the command |
+| `TestKubeHelpersGuardTheCommand` | runKube / getRaw / getJSON / apply / deleteManifest / preflight / missingNamespace: each helper builds its client from the keys, so a refused cluster command (`kubernetes.cli: sudo`) is refused with nothing run, and a refused namespace create gets the client's error rather than a hint naming the command |
 | `TestGenBrokerRefusesANamespaceThatIsNotALabel` | A namespace `kube.NamespaceManifest` refuses yields no stream and an error naming it |
 | `TestGenBrokerWithNoSecretsIsNamespaceAndCR` | The operator-managed shape: `broker generate` prints the Namespace and the CR with one separator and no Secret, and the deploy applies exactly those two, each non-blank -- the check the sibling above could not make, since it counts a blank apply as a match |
 | `TestAdminSecretStatesEmitTheirArtifacts` | Every artifact the admin Secret's states emit, in both directions, from one table: for a password (always the derived `<kubernetes.name>-admin`, the old `kubernetes.adminSecret` ignored), a name only and neither -- the last two both alone and beside a TLS Secret this tool does build -- it pins the Secret documents `broker generate` prints, the CR's `adminCredentialsSecret` (absent when neither), the applies `broker deploy` makes (each a non-blank part of the printed stream, one Secrets apply only when there are Secrets), and the delete set `broker remove` issues. A referenced or operator-generated admin Secret is never built or deleted, even while the TLS Secret beside it is |
@@ -2502,6 +2472,7 @@ instead of the first.
 | `TestUpdateServerCertSecretProbesWhatApplyUses` | The rotation probes `patch` on secrets -- the write `kubectl apply` sends over an existing Secret -- not `update`, which apply never uses, and not `get`, a read that is not probed as a requirement: an identity refused `update` but granted get and patch rotates, and only the apply follows the probe |
 | `TestServerCertChangedFailsWhenTheCertificateFilesCannotBeRead` | Configured but unreadable certificate files are an error naming the file (`os.ErrNotExist` preserved), not "unchanged" (which would skip a renewal) or "changed" (which would offer a restart for a certificate that does not exist); the cluster is never asked |
 | `TestDeleteSecretsNeverTouchesSecretsTheFileOnlyNames` | All four `kubernetes.secrets.<kind>.existing` names set and no material: the delete set is empty, no `can-i delete` probe is made and nothing is deleted |
+| `TestEveryClusterOperationRefusesAClientTheModuleRefuses` | Each place the cluster builds its client returns the client's refusal of a privilege-escalation kubernetes.cli, and nothing runs. The transport holds the same rule on every method, since it builds its client per call. |
 
 ### preflight_test.go
 
@@ -2510,7 +2481,7 @@ instead of the first.
 | `TestPreflightRefusalIsARefusedError` | A refusal in any spelling, even with kubectl's non-zero exit, is a `*rbac.RefusedError` (found with `errors.As`) -- what lets a caller degrade a guard only when the identity merely lacks a grant -- while a probe nobody answered is not one and keeps the shared log-in advice (`log in or select a working context first`). The advice names the binding that can grant it: a role binding for a namespaced kind (the message names the namespace: `in namespace "solace"`), a cluster role binding for a cluster-scoped kind or a cluster-wide (`AllNamespaces`) question. The spellings and the wording are pinned by the shared `rbac` tests |
 | `TestCanIAnswersWithoutFailing` | `canI`, the non-failing path chooser: yes and a warned yes are (allowed, answered); `no` and a reasoned `no` are refusals; an error with no verdict and an unreadable body are unanswered, never a "no". It issues exactly the `rbac.CanI` probe Preflight would, so the two cannot drift |
 | `TestCanIIsPermittedUnderEcho` | Under the Echo runner `canI` echoes the probe and answers yes, as Preflight passes, so a preview shows the question and takes the permitted path |
-| `TestCanIUnderEchoStillHonoursTheExecutionGuard` | Under Echo `canI` answers yes only for a probe it could echo: a cluster command nobody approved is refused before argv is built, so the answer is (false, false) -- unanswered, never a yes -- and nothing is echoed |
+| `TestCanIUnderEchoStillHonoursTheClientsRefusal` | A preview answers yes only for a probe it could echo. A kubernetes.cli the client refuses means the question was never asked -- unanswered, never a yes -- and nothing is echoed. |
 | `TestPreflightAcceptsAWarnedYes` | The end-to-end of the above: a cluster that warns and then permits lets the deploy proceed |
 | `TestPreflightRefusesAnUnreadableAnswer` | Exit 0 with neither yes nor no -- a wrapper that swallowed stdout -- is refused rather than assumed permitted, since proceeding would act on a permission nobody confirmed |
 | `TestCanIArgsScopesByResourceKind` | A cluster-scoped probe carries `--all-namespaces`, a namespaced one carries `-n`. Regression for a warning every real `broker remove` printed: omitting `-n` was already correct and not enough, because kubectl falls back to the KUBECONFIG context's namespace -- which put a namespace in the access review, where RBAC also evaluates namespaced Roles and could answer YES for a cluster-scoped action the identity cannot perform. A named probe asks about `resource/name` and is scoped by its bare resource, and an `allNamespaces` probe asks about a namespaced kind with `--all-namespaces` without making the kind cluster-scoped for every other probe |
@@ -2545,6 +2516,7 @@ instead of the first.
 | `TestDeleteDataKeepsEveryCustomMountedClaim` | With every node custom-mounted there is nothing for `--delete-data` to delete: no `pvc` call is issued at all, and the report says so outright rather than printing the ordinary "data is gone" line over a full set of surviving volumes. Each surviving claim is named |
 | `TestDeleteDataDeletesOnlyTheProvisionedClaims` | The mixed case: the operator's own claims go, the custom-mounted one stays, and the closing line says which. Someone who passed `--delete-data` and got a surviving volume would otherwise assume the flag failed |
 | `TestPreflightUnreachableClusterHints` | An unreachable API server is a different failure from an RBAC refusal and gets the hint that helps (`log in or select a working context first`, `oc login`), carrying kubectl's own error rather than replacing it; still nothing runs after the probe |
+| `TestDeleteBrokerStopsOnARefusedPermissionOrAFailedDelete` | A refused probe stops the removal before anything is deleted, and a delete that fails is returned, not swallowed. |
 
 ### operator_test.go
 
@@ -2628,8 +2600,6 @@ in `statusreport_test.go` below (`TestBrokerReportRunningPicture` and neighbours
 
 | Test | What it covers |
 | --- | --- |
-| `TestStatus` | Status queries pods, services, and statefulsets in the broker namespace |
-| `TestStatusFailureStopsEarly` | Status stops at whichever get fails first (pods, or pods+svc) instead of continuing to the remaining queries |
 | `TestDescribeBroker` | Describe targets the pod for the requested role |
 | `TestDescribeLB` | Describe targets the load-balancer service |
 | `TestLogs` | The log options (`kube.LogOptions`: follow, tail, ...) reach the role's pod as `logs pod/<pod> -n <ns> -f --tail <n>` |
@@ -2702,8 +2672,11 @@ AGE column is reproducible.
 | `TestBrokerReportOmitsWorkloadsThatAreNotTheBrokers` | In a shared namespace every list holds objects that are not this broker's and none may appear: a pod is the broker's only when the CR's `podsList` claims it (a name carrying the `-pubsubplus-` infix is still not one), while services, StatefulSets and claims are told by name. One impostor per section, served through `fixtureRunner.raw` |
 | `TestBrokerReportOrdersPodsOfTheSameRoleByName` | Two broker resources sharing a namespace each have a primary, which role order cannot sort: the tie breaks by name, so the listing is stable whatever order the cluster returned the pods in |
 | `TestOperatorReportWhenTheDeploymentListIsEmpty` | A read that succeeds with nothing in it is a different answer from one that fails: `[WARN] installed` naming the namespace that was looked in ("not found in namespace ...") and `operator deploy` as what installs it, no controller row, and no error |
-| `TestBrokerReportPreviewStopsAtAnUnapprovedCommand` | A preview echoes the reads it would make and the execution guard still applies to them: an unapproved cluster command (`kubernetes.cli`) fails with the guard's message naming `--allow-command` and echoes nothing |
+| `TestBrokerReportPreviewStopsAtARefusedKey` | A preview echoes the reads it would make, and the client's own refusal of kubernetes.cli still applies to them -- an env file naming a program of two words fails the preview with the client's message and echoes nothing, rather than printing a line that reads as something this tool would have run. |
 | `TestClusterReportDetailAddsTheBrokerImage` | `--detail` adds an IMAGE column carrying the broker image, ahead of STATE so the verdict still ends the line; the default listing carries neither the column nor the image |
+| `TestClusterReportAsksForEveryNamespaceThroughTheFind` | --all is one read of the broker kind across every namespace, with no selector and no key filter, so an old unlabelled broker is listed. |
+| `TestClusterReportFallsBackToTheNamespaceWhenTheClusterListIsRefused` | An identity that may not list every namespace gets a warning and the env file's own namespace, found the same way. |
+| `TestClusterReportFailsWhenNeitherListIsAnswered` | A failure that is not a refusal, or a refusal of the namespace too, is an error that says what --all needs. |
 
 ### secrets_test.go
 
@@ -2742,6 +2715,7 @@ AGE column is reproducible.
 | `TestTransportUploadQuotesDest` | Single-quote escaping stops a metacharacter in a path breaking out of the redirect |
 | `TestTransportCopy` | `kubectl cp` argv in both directions with the namespace flag |
 | `TestTransportEchoHidesUploadBody` | End to end over Echo: the uploaded body shows as a byte count, never in the traced line, and the exec is still echoed against the primary pod and names this script's own broker-side files. Anchored on the pod and `sh -c` rather than a fragment of the generated skeleton, which is multi-line and shell-quoted |
+| `TestTransportOutputKeepsStdoutBesideAnError` | A command that exits non-zero still hands back what it printed, so a caller that reads a CLI's own error text (the broker CLI prints its refusal on stdout) sees it beside the error. |
 
 ### generatorpage_test.go
 
@@ -2760,7 +2734,25 @@ host rlimit ceilings every engine is bounded by. The engine commands are built b
 shared module's `containercli` (and `containercli/inspect`, `podman`), whose tests carry
 the argv and decode pins; these pin what the manager makes of them -- above all the
 redeploy order, compare then ask then write.
-213 tests across 9 files.
+233 tests across 11 files.
+
+### refusals_test.go
+
+A client key the module refuses stops every engine, podman and systemd step before anything runs, and the Echo preview drops only an unanswered read.
+
+| Test | What it covers |
+| --- | --- |
+| `TestPodmanClientRefusalStopsEveryPodmanStep` | The id-map read, the namespace probe, the purge and the extraHosts floor each build the podman client first; a refused key fails (or, for the read-only probe and the floor, says it could not look) before anything runs. |
+| `TestSessionRefusalReachesEverySystemdStep` | A user session that cannot be found (no runtime directory) is the systemd client's error, so the unit calls, the service probe, the restart count, the linger row and the limits row each say so rather than reaching systemctl. |
+| `TestEnsureUserSessionReadsTheHost` | Covers the Host's three answers: a usable session gives the clients their variables and a description, a stat that failed for another reason than absence is the probe's error, and no POSIX euid probes nothing. |
+| `TestDockerClientRefusalStopsEveryEngineStep` | A docker.cli the module refuses stops the preflight of check, prep, delete and the registry login, the survey, and the compose teardown. |
+| `TestPreviewedIsOnlyThePreviewsUnansweredRead` | Under the Echo runner a read has no answer and that is no failure; any other error, and any error from a real runner, stays one. |
+| `TestDeployPodmanRefusesAProgramSystemdDoesNotRun` | podman.cli and the program systemd runs for the unit must be the same file, read after the unit is written and systemd reloaded and before any secret is created; a mismatch names both and refuses the deploy, with no secret command and no start recorded |
+| `TestDeployPodmanRefusesWhenTheUnitsProgramCannotBeRead` | systemd printing no ExecStart program is an unanswered read, which refuses the deploy as a mismatch does, before any secret |
+| `TestDeployPodmanAcceptsTheSameProgramThroughALink` | A podman.cli that resolves (through the fake resolver's link) to the unit's program deploys, and the program is read after the reload |
+| `TestDeployPodmanPreviewSkipsTheProgramCheck` | Under the Echo runner nothing runs, so the check asks systemd nothing and refuses nothing whatever podman.cli names |
+| `TestUpdateServerCertSecretHoldsPodmanCLIToTheUnitsProgram` | The certificate secret the unit mounts at its next start is written only when podman.cli is the podman systemd runs for the unit: a mismatch writes no secret and says so, a match writes it |
+| `TestUpdateServerCertSecretPreviewSkipsTheProgramCheck` | Under the Echo runner the certificate update asks systemd nothing and refuses nothing whatever podman.cli names |
 
 ### runtime_test.go
 
@@ -2770,7 +2762,7 @@ redeploy order, compare then ask then write.
 | `TestManagerReachableProbesRuntimeThenCompose` | Docker `Reachable` probes both the engine and compose, and the compose command line keeps the docker context (`docker --context c compose`) |
 | `TestCtrTransportHonoursRuntime` | The node-local transport does the same for `exec`, the stdin `Upload`, and `cp` |
 | `TestCtrRuntimeDefaultArgvUnchanged` | A single-token runtime produces exactly the argv it did before, for both docker and podman |
-| `TestCtrExecutorRefusesUnapprovedRuntime` | The container half of enforce-twice: a `Manager` and a transport built from a `*config.Config` that never saw `config.Load` still refuse an unapproved `docker.cli` (`lima`), naming `docker.cli`, on every path that could reach exec -- including the containercli builders' `base()` (lifecycle, listing, inspect, the secret probe and write, and the compose deploy and teardown) -- handing the runner nothing |
+| `TestCtrExecutorRefusesAClientKeyTheModuleRefuses` | Is the container half of layer 5: the Manager and the transport are built straight from a *config.Config that never went through config.Load, so nothing validated it -- and every path that could reach exec must still refuse, handing nothing to the runner. |
 
 ### preflight_test.go
 
@@ -2834,7 +2826,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerDeletePurgeRefusesUnsafeDataDir` | `Delete` with purge refuses a relative, `-delete`, empty or file-system-root `docker.dataDir` before any `find` runs, naming the key |
 | `TestManagerDeleteDockerNeedsNoComposeFile` | No compose file is looked for any more and there is no stop/rm fallback: Delete is `compose down` with the file rendered now on stdin, and no stop/rm |
 | `TestManagerLifecyclePodmanSystemctl` | `Start`/`Stop`/`Restart` on podman drive `systemctl {start\|stop\|restart} <name>.service` rather than the engine directly, since the quadlet unit owns the container's lifecycle -- covered rootful and rootless, since only rootless prepends `--user` |
-| `TestStatusAllFindsBrokersByImage` | The container answer to `--all`: discovery is by IMAGE, not by the configured container name, so a broker deployed by hand still appears and an unrelated container never does. A config-scoped listing cannot answer "what is actually running on this host", which is the whole reason the flag exists |
+| `TestStatusAllFindsBrokersByLabelNameAndImage` | Covers the container answer to `--all`: discovery is by what the module's find matches (containercli.Find) -- the label this tool stamps, a part of the name, or the broker's image name -- not by the name this env file configured, so a broker someone deployed by hand still shows up and an unrelated container never does. |
 | `TestStatusAllReportsNothingFound` | An empty result says so in words. This is the ordinary case on a host not yet deployed to, where a bare header would read as though the command failed to look |
 | `TestStatusAllWrapsListError` | An engine that cannot be asked (docker not running, podman socket down) fails loud naming the cause, rather than reporting an empty host -- which would be a lie in exactly the situation being diagnosed |
 | `TestStatusAllDetailInspectsEachAndKeepsSecretsOut` | `--detail` inspects every container it found with `container inspect <name>`, and the decoder never reads the environment. Secrets are files under `/mnt/secrets`, so mounts name them without reading them -- while docker's compose secrets are environment-sourced, so reading the environment here would put passwords on the terminal and into scrollback |
@@ -2879,6 +2871,8 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerPrepHostRootlessAsRootFailsHard` | PrepHost shares the one guard definition and fails hard (one definition, one message) when deploying rootless (`podman.rootful` unset) but the process is root, instead of only warning and going on to mkdir/chown under the wrong namespace mapping -- neither call is reached once the guard rejects |
 | `TestManagerDeployPodmanSecretError` | BOTH halves of the store write below podman 4.7 (`secret rm --ignore` then `secret create`) and the single `create --replace` at 5.2.0. Any of them failing must stop the deploy and name the config key behind the secret (`semp.adminPass`), not the podman verb. The rm half is fatal: `--ignore` absorbs the only benign case, so a failure that survives it is real |
 | `TestManagerNilSinks` | Nil log and output sinks fall back to discard and stdout without erroring |
+| `TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames` | The unit on the host is read before it is removed, and the secrets its Secret= lines name are the ones removed -- so one the env file no longer derives (a certificate dropped since the deploy) goes too, one that is not this deployment's own is left, and a dropped certificate that cannot be removed still fails the teardown because it holds the private key. |
+| `TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives` | No unit on the host to read (never deployed, or removed by hand), so the names are the ones the current env file derives, each by name with --ignore. |
 
 ### rootless_test.go
 
@@ -2916,7 +2910,7 @@ how the first version of `TestCheckPodmanHostHealthyReportsEveryRow` failed.
 | `TestEnsureUserSessionExportsNothingWhenTheDirIsMissing` | The ordering the function exists for: nothing is exported once the directory is known absent (the `test -d` probe exiting 1), because a derived path to a directory that is not there turns "you are under sudo, or this user has no session" into an obscure systemctl failure several rows later; the rows needing the bus are skipped, not failed |
 | `TestEnsureUserSessionReportsAProbeThatCannotRun` | Only exit status 1 means the directory is absent: any other failure of the `test -d` probe is reported as a probe that could not run, with its cause, never as "does not exist", and nothing is exported |
 | `TestEnsureUserSessionProbesOncePerRun` | Memoisation: every systemctl call funnels through it, so three calls cost one probe |
-| `TestSystemctlCarriesTheSessionWithoutPrepHost` | Why the call lives on `systemctl` rather than only in the readiness block: `broker start`/`stop`/`restart`/`remove`/`status` drive systemd without ever calling `PrepHost` and need the same bus |
+| `TestSystemdClientCarriesTheSessionWithoutPrepHost` | Is why the memoised call lives on the clients rather than only in the readiness block: `broker start`/`stop`/ `restart`/`remove`/`status` drive systemd without ever calling PrepHost. The variables ride the call's own environment, never this process's. |
 | `TestCheckIDMappingRefusesAnUnmappedRunUser` | A `runUser` outside this user's subuid range is refused, naming the id, the range and the two commands that fix it -- replacing the bare `invalid argument` `podman unshare chown` would otherwise report. The mechanism is documented rather than restated in the error |
 | `TestCheckIDMappingSkipsNamedRunUser` | `config` accepts account NAMES here, which name accounts inside the container image and cannot be resolved from the host, so the row skips and says why |
 | `TestCheckIDMappingRefusesWhenNothingIsAllocated` | The shape a `useradd --system` or a directory (LDAP/AD) account arrives in. The process ALREADY runs as the account the container will use, so an empty list is an answer about that account rather than a gap in what was asked -- podman then maps only container id 0 and every non-zero `runUser` is unusable with nothing on screen to say why. Reported, not skipped |
@@ -3005,6 +2999,9 @@ hard limits can bind.
 | `TestTransportEchoHidesUploadBody` | End to end over Echo: the body shows as a byte count, never in the traced line, and the exec carries no `--` and names this script's own broker-side files. Not reached by `regen` (which runs six packages, not this one), so its k8s twin failed alone when the argv shape changed |
 | `TestTransportEchoHidesSEMPConfig` | End to end over Echo via `BackupSEMPPreflight` (redundancy-test's mate channel): the mate SEMP curl is echoed with its stdin as a byte count, never the admin password |
 | `TestTransportRefusesWhatContainercliRefuses` | The exec and upload argv come from containercli, which refuses an exec with no command, one with no container name and an upload with no destination: each fails before anything reaches the runner |
+| `TestTransportOutputKeepsStdoutBesideAnError` | A command that ran and exited non-zero returns the stdout it wrote beside the error, which the import driver reads to learn why a CLI script stopped (broker.Ops.runDriver). The error is still the error. |
+| `TestTransportCarriesTheRootlessSessionInEnv` | Rootless podman needs the user session variables the environment may lack, and they ride the client's Env on the call, never this process's environment. A session the host cannot give adds none, and an echoed preview reads nothing. |
+| `TestTransportOutputUnderEchoIsAPreview` | Under the Echo runner a read has no answer to give (runner.ErrUnanswered by construction), and the transport lets the preview carry on: the command is echoed, nothing comes back and no error. A failure that is not the preview's is still the caller's. |
 
 ### inspect_test.go
 
@@ -3063,6 +3060,9 @@ previewability.
 | `TestContainerBundleCarriesTheChain` | On docker and podman the bundle `broker deploy` resolves is the key, the certificate, then the `tls.cas` chain -- the same bytes `configure server-certs` loads -- so both present the same chain and a renewed CA changes the digest a redeploy compares |
 | `TestDryRunNeedsNoCertificateOnDisk` | The previewability guarantee one level up from the pre-shared key's: a preview works before any certificate exists, echoes the store write labelled with the `(preview)` placeholder rather than a digest, never probes the store, and writes nothing |
 | `TestSolaceRowsRefusesAnEngineReturnedNameBackIntoArgv` | Closes a round trip that had no check: the names come out of `<runtime> ps` on this host, not from the env file, and `StatusAll` puts each straight back into an `inspect` argv. A row whose name fails `containercli.ValidName` is still SHOWN -- it is a real container and hiding it would be worse -- but its name is not returned, so nothing further runs against it, and the skip is stated |
+| `TestDeployPodmanRemovesTheSecretsThePreviousUnitDropped` | A redeploy where the unit on disk mounted a secret the new unit does not runs `secret rm --ignore <name>` after the secret writes and before the start, and the progress output names the removed secret |
+| `TestDeployPodmanRemovesNoSecretOnAFirstDeployOrAnUnchangedSet` | A first deploy (no unit on disk) and a redeploy whose unit mounts the same secrets run no stale-secret `secret rm`, and say nothing was removed |
+| `TestDeployPodmanFailsWhenTheStaleSecretCannotBeRemoved` | A failing stale-secret removal fails the deploy with an error naming the step and the secret, and nothing is started |
 
 ### extrahosts_test.go
 
@@ -3086,7 +3086,7 @@ The wiring over the shared `runner` package: the `--verbose` announcer, `NoEnv` 
 `IsEcho`, and the stream helpers every call site goes through. Execution, PATH
 resolution, quoting, the echo runner and masking are the shared module's, and so are the
 tests that pinned them (listed with their sources in its `docs/test.md`). These tests drive
-`runnertest.Fake` and start no process. 8 tests across 2 files.
+`runnertest.Fake` and start no process. 12 tests across 2 files.
 
 ### runner_test.go
 
@@ -3095,14 +3095,16 @@ tests that pinned them (listed with their sources in its `docs/test.md`). These 
 | `TestOnlyEnvRunnerCarriesRunEnv` | The narrowing, which is a security boundary rather than a tidiness one: `Cmd.Env` is how a secret reaches a child without passing through an argv, and exactly one caller needs it (the container manager's compose deploy, for docker's environment-sourced secrets). Every other runner holder -- the cluster, both transports, the mate channel -- wraps its runner in `NoEnv`. The unwrapped runner still passes environment; the wrapped one refuses it on `Run` and on `Attach`, naming the program and never an entry or a value, and never reaching the runner underneath; a malformed command is refused first; everything else passes through; and `IsEcho` sees through the wrapper for an echo runner and for nothing else |
 | `TestRunStreamsToThisProcess` | `Run` hands the child this process's stdout and stderr, carries `Cmd.Stdin`, and returns the runner's error as it came |
 | `TestOutputCapturesStdoutAndStreamsStderr` | `Output` returns the captured stdout -- the text too when the run failed, since a broker CLI or kubectl says why in that stream -- and leaves stderr live on this process's |
-| `TestTeeKeepsStderrLiveAndReturnsIt` | `RunTee` and `OutputTee` return what the child wrote to stderr, which is also forwarded to this process's stderr as it arrives (a tee, so the writer is no longer `os.Stderr` itself) -- what lets a step tell kubectl's Forbidden refusal from any other failure with `kube.Forbidden` while the operator still sees it; `OutputTee` keeps stdout captured and `RunTee` streams it |
 | `TestRedirectSendsTheChildsStreamsToItsWriters` | Under `Redirect`, inside `NoEnv`, `Run`, `Output`, `RunTee` and `OutputTee` send every streamed byte to the Redirect's writers in order and nothing to this process's stdout, while each helper's own capture still comes back to the caller |
 | `TestRedirectIsSeenThrough` | The outermost of two stacked Redirects wins, no Redirect means this process's streams, and `IsEcho` sees an Echo through `NoEnv` and `Redirect` but not a redirected real runner |
-| `TestInteractiveReturnsTheSessionStatus` | `Interactive` attaches this process's terminal: status 0 is nil, a non-zero status is an `exitcode.Exited` error reading `name: exit status N` that is a plain failure until `ChildExit` marks it and then passes N through, and an `Attach` error (the session never ran) is returned as it is with no status |
+| `TestSetupCarriesTheRunnerAndItsStreams` | The Setup a client is built from holds the runner as given, NoEnv included, and the writers a Redirect names, or this process's own without one. |
+| `TestAttachedReturnsTheSessionStatus` | A clean session is nil, a non-zero one is an exitcode.Exited error that carries the status (so the CLI can pass it through with ChildExit, and not otherwise), and an Attach error -- the session never ran -- is returned as it is. |
+| `TestTerminalIsThisProcessesOwn` | The options of an interactive session keep input open, ask for a pseudo-terminal and hand the child this process's three files. |
+| `TestWrappersNameTheRunnerTheyNarrow` | A client of the shared module reads an Echo through NoEnv and Redirect, so an answer asked of a previewing runner is ErrUnanswered and not an empty answer; both wrappers expose the runner underneath. |
 
 ### resolve_test.go
 
-The command announcement -- the transparency half of the execution guard. The announcement
+The command announcement -- the transparency half of the client-key rules. The announcement
 is injected (`Announce`) rather than written to a package variable, so what a run prints is
 decided by the CLI, in one place.
 
@@ -3121,7 +3123,7 @@ Manifest and unit-file rendering through the shared module's renderers (`compose
 identity and the server certificate's delivery on both engines. `render.go` carries the
 renderers' entry points, `container.go` builds the compose and quadlet description,
 `brokercr.go` the broker resource and `owner.go` the identity and the printed problem list.
-74 tests across 5 files.
+77 tests across 5 files.
 
 ### render_test.go
 
@@ -3342,15 +3344,15 @@ new fake.
   `redundancy:` block) in `internal/cli/cli_test.go`. `writeCLIScript` puts a script in the
   `cli` folder beside such an env file -- where Load rebases the default `broker.cliScriptsDir`
   -- since the script commands read from nowhere else and the repo's `env/` has no `cli/`. `writeRuntimeEnv`
-  (`internal/cli/allowcommand_test.go`) is the same idea parameterized by the cluster command (`kubernetes.cli`), for
-  driving one hostile or wrapped command through the whole CLI.
-- **`guardConfig`** (`internal/config/execguard_test.go`) is a config that validates cleanly
-  on every platform with only the command fields left to vary, so a `Validate` failure in the
-  execution-guard tests can only have come from the guard.
-- **`wrappedCfg`** (`internal/k8s/runtime_test.go`) and **`wrappedCtrCfg`**
-  (`internal/container/runtime_test.go`) carry a chained runner (`microk8s kubectl`,
-  `sudo -n docker`) WITH the operator approval the guard requires; `unapprovedCfg` /
-  `unapprovedCtrCfg` are the same values without it, for the refusal tests.
+  (`internal/cli/cliprogram_test.go`) is the same idea parameterized by the cluster program
+  (`kubernetes.cli`), for driving one hostile or wrapped program through the whole CLI.
+- **`opNsRead`**, **`opNsList`** and **`opNsItem`** (`internal/cli/cli_test.go`) answer the two
+  calls `nsgate.Read` makes (`api-resources`, then the templated `get`) for the namespace gate's
+  tests, over `opRunner`; **`nsList`** and **`nsItem`** (`internal/k8s/namespace_test.go`) build
+  the same listing for the Cluster's tests, over a `runnertest.Fake`.
+- **`guardConfig`** (`internal/config/clients_test.go`) is a config that validates cleanly
+  on every platform with only the client keys left to vary, so a `Validate` failure in the
+  client-key tests can only have come from those keys.
 - **`internal/convert/testdata/legacy-k8s.env`** is the legacy-format fixture, with
   `legacy-k8s.yaml.golden` as its expected output. It deliberately does not point at
   `bash/env/sample`: the whole `bash/` tree is gitignored, so that path is absent on a fresh

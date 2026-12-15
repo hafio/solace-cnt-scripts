@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"fmt"
+	"strconv"
+	"time"
+
 	"github.com/hafio/go-deploy-utility/exitcode"
-	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
 	"solace/internal/config"
@@ -43,8 +47,8 @@ func addCommands(root *cobra.Command, app *App) {
 
 // groupAnnotation marks a command that owns others and executes nothing itself. It
 // exists so the wiring tests can tell a group apart from a command that runs something:
-// a group carries a RunE (see below) but must NOT carry the pre-run or --allow-command,
-// because it never reaches an external command.
+// a group carries a RunE (see below) but must NOT carry the pre-run, because it never
+// reaches an external command.
 const groupAnnotation = "solace_group"
 
 // group builds a command that owns others. Run bare it prints its own help -- the list
@@ -149,12 +153,16 @@ func newBrokerDeployCmd(app *App) *cobra.Command {
 
 const brokerRemoveLong = "Removes the deployed broker and its secrets on every platform.\n\n" +
 	"This permanently deletes the broker; add --delete-data (with its own\n" +
-	"confirmation) to also destroy its persistent data."
+	"confirmation) to also destroy its persistent data.\n\n" +
+	"On Kubernetes the namespace is removed too, after a yes and its typed name,\n" +
+	"only when nothing of anyone else's is left in it. --no-prompt alone keeps\n" +
+	"it; --no-prompt --delete-namespace deletes it without asking."
 
 func newBrokerRemoveCmd(app *App) *cobra.Command {
 	c := withLong(dispatchLeaf(app, "remove", "Remove the broker, prompting for each layer",
 		platformOps(opK8sRemoveBroker, opCtrRemoveBroker)), brokerRemoveLong)
 	addRemoveFlags(c, app, &layerData)
+	addDeleteNamespaceFlag(c, app)
 	return c
 }
 
@@ -824,30 +832,46 @@ func addLogFlags(c *cobra.Command, app *App) {
 	registerFlagCompletion(c, "since", cobra.NoFileCompletions)
 }
 
-// logOptions turns the log flags into the kube.LogOptions kubectl takes. The container
-// engines read the same flags through their own options, so the flags are read in one
-// place and a second copy is not how one of them would quietly lose one.
+// logOptions turns the log flags into the runner.LogOptions both platforms take. The
+// kubectl client and the container engines read the same options, so the flags are read in
+// one place and a second copy is not how one of them would quietly lose one.
 //
-// --tail is passed as given (kubectl validates it). --since is canonicalised through Go's
+// --tail is a count or `all`: `all` (and unset) mean every line, a count is Tail, and `0`
+// is FromNow, since a Tail of 0 asks for every line. --since is canonicalised through Go's
 // duration parser first, so a free-form operator string never needs charset checking --
 // round-tripping through a trusted parser beats enumerating bad characters.
-func logOptions(a *App) (kube.LogOptions, error) {
+func logOptions(a *App) (runner.LogOptions, error) {
 	since, err := logSince(a)
 	if err != nil {
-		return kube.LogOptions{}, err
+		return runner.LogOptions{}, err
 	}
-	return kube.LogOptions{Follow: a.follow, Tail: a.tail, Since: since, Timestamps: a.timestamps}, nil
+	o := runner.LogOptions{Follow: a.follow, Timestamps: a.timestamps, Since: since}
+	if a.tail == "" || a.tail == "all" {
+		return o, nil
+	}
+	n, err := strconv.Atoi(a.tail)
+	if err != nil || n < 0 {
+		return runner.LogOptions{}, exitcode.AsUsage(fmt.Errorf(
+			"--tail %q is not a line count: use a whole number, 0 for only what is logged next, or all", a.tail))
+	}
+	if n == 0 {
+		o.FromNow = true
+	} else {
+		o.Tail = n
+	}
+	return o, nil
 }
 
-// logSince is --since canonicalised through Go's duration parser, "" when it is not set.
-// Both the kubectl options (logOptions) and the container engines' options take it, so
-// a free-form operator string never needs charset checking on either.
-func logSince(a *App) (string, error) {
-	d, err := config.CanonicalDuration("--since", a.since)
+// logSince is --since canonicalised through Go's duration parser, zero when it is not set.
+func logSince(a *App) (time.Duration, error) {
+	s, err := config.CanonicalDuration("--since", a.since)
 	if err != nil {
-		return "", exitcode.AsUsage(err)
+		return 0, exitcode.AsUsage(err)
 	}
-	return d, nil
+	if s == "" {
+		return 0, nil
+	}
+	return time.ParseDuration(s)
 }
 
 // podFlagUsage is --pod's help text. One flag, two readings, and the flag has to say

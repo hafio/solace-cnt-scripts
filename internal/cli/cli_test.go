@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -235,6 +236,14 @@ func (r *opRunner) Run(_ context.Context, cmd runner.Cmd, stdout, _ io.Writer) e
 	if out == nil && c.method == "Output" && opCanI(c) {
 		out = []byte("yes\n")
 	}
+	if out == nil && c.method == "Output" && c.name == "kubectl" && slices.Equal(c.args, []string{"version", "-o", "json"}) {
+		// The client reads the API server's version out of this reply, so an unscripted
+		// one is a healthy cluster rather than an empty answer.
+		out = []byte(`{"clientVersion":{"gitVersion":"v1.30.0"},"serverVersion":{"gitVersion":"v1.30.0"}}`)
+	}
+	if stdout == nil {
+		return nil
+	}
 	_, err := stdout.Write(out)
 	return err
 }
@@ -245,6 +254,37 @@ func (r *opRunner) do(c opCall) error {
 	r.calls = append(r.calls, c)
 	if r.fail != nil {
 		return r.fail(c)
+	}
+	return nil
+}
+
+// opNsKinds is what `api-resources` answers in a namespace gate's test: the kinds nsgate.Read
+// then lists in one templated get, which is the call the old listing tests matched by these
+// same three words.
+const opNsKinds = "persistentvolumeclaims\nsecrets\nconfigmaps\n"
+
+// opNsItem is one v1 object of the listing nsgate.Read parses: its kind and name, no uid and
+// no deletion time (kubectl's go-template prints an absent field as %!q(<nil>)).
+func opNsItem(kind, name string) string {
+	return fmt.Sprintf("%q\t%q\tn\t%q\t%%!q(<nil>)\t%%!q(<nil>)", "v1", kind, name)
+}
+
+// opNsList is the answer of nsgate.Read's templated get over items: the quoted List line,
+// one line for each object, and the closing `end` line.
+func opNsList(items ...string) string {
+	return strings.Join(append(append([]string{`"List"`}, items...), "end"), "\n") + "\n"
+}
+
+// opNsRead answers the two calls nsgate.Read makes -- `api-resources`, then the templated
+// get -- with the kinds and listing, and nil to any other call.
+func opNsRead(c opCall, listing string) []byte {
+	switch {
+	case c.method != "Output":
+		return nil
+	case opArgvMatch(c, "api-resources"):
+		return []byte(opNsKinds)
+	case opArgvMatch(c, "go-template="):
+		return []byte(listing)
 	}
 	return nil
 }
@@ -642,8 +682,7 @@ func TestTreeStructure(t *testing.T) {
 
 // TestEveryRunnableCommandIsWired pins the wiring that replaced the two
 // PersistentPreRunE hooks: a command that runs something must carry the shared
-// pre-run (which resolves the platform and loads the env file) and the
-// --allow-command flag that goes with executing. Missing either is invisible
+// pre-run (which resolves the platform and loads the env file). Missing it is invisible
 // until that one command is run, so it is checked structurally instead. The verb
 // groups (check, deploy, config, remove, ...) carry no RunE at all -- they print
 // help and act on nothing -- so this walk never touches them.
@@ -655,7 +694,7 @@ func TestEveryRunnableCommandIsWired(t *testing.T) {
 		path := c.CommandPath()
 		// A verb group carries a RunE only to print help or reject an unknown noun
 		// (group(), commands.go) -- it reaches no external command, so it must NOT
-		// carry the pre-run or --allow-command.
+		// carry the pre-run.
 		excluded := c.Annotations[groupAnnotation] == "true" ||
 			path == "solace-util convert" ||
 			path == "solace-util examples" ||
@@ -666,9 +705,6 @@ func TestEveryRunnableCommandIsWired(t *testing.T) {
 			if c.PreRunE == nil {
 				t.Errorf("%s: has RunE but no PreRunE (missing wireExec)", path)
 			}
-			if c.Flags().Lookup("allow-command") == nil {
-				t.Errorf("%s: has RunE but no --allow-command flag (missing wireExec)", path)
-			}
 		}
 		for _, sub := range c.Commands() {
 			walk(sub)
@@ -676,17 +712,7 @@ func TestEveryRunnableCommandIsWired(t *testing.T) {
 	}
 	walk(root)
 
-	if root.PersistentFlags().Lookup("allow-command") != nil {
-		t.Error("root carries --allow-command as a persistent flag; it must be per-command (wireExec), never inherited")
-	}
-	convert := findCmd(t, root, "convert")
-	if convert.Flags().Lookup("allow-command") != nil {
-		t.Error("convert has an --allow-command flag; it loads no env file and executes nothing")
-	}
 	eg := findCmd(t, root, "examples")
-	if eg.Flags().Lookup("allow-command") != nil {
-		t.Error("examples has an --allow-command flag; it emits a template and executes nothing")
-	}
 	if eg.PreRunE != nil {
 		t.Error("examples has a PreRunE; it must not load an env file -- it writes one")
 	}
@@ -726,7 +752,7 @@ func TestFlagsRegistered(t *testing.T) {
 		flags []string
 	}{
 		{[]string{"broker", "deploy"}, []string{"restart", "no-prompt"}},
-		{[]string{"broker", "remove"}, []string{"delete-data", "no-prompt"}},
+		{[]string{"broker", "remove"}, []string{"delete-data", "delete-namespace", "no-prompt"}},
 		{[]string{"operator", "remove"}, []string{"delete-crd", "no-prompt"}},
 		{[]string{"broker", "perform", "gather-diagnostics"}, []string{"days", "encrypt"}},
 		// A backup host is asked before it asserts, so the silencer rides beside --pod.
@@ -1822,9 +1848,11 @@ func TestConfirmDowngradeNoPromptApprovesOnlyTheDowngrade(t *testing.T) {
 		if ok {
 			t.Error("--no-prompt must never approve widening the operator's watch")
 		}
-		if err == nil || !strings.Contains(err.Error(), "needs a terminal") ||
-			!strings.Contains(err.Error(), "kubernetes.operator.watchNamespaces") {
-			t.Errorf("err = %v, want one saying it needs a terminal and naming kubernetes.operator.watchNamespaces", err)
+		for _, want := range []string{"--no-prompt does not answer it", "stdin is not a terminal",
+			"name the namespaces to watch in kubernetes.operator.watchNamespaces in the env file instead"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to contain %q", err, want)
+			}
 		}
 	})
 	t.Run("--no-prompt does not answer a widening question that is asked", func(t *testing.T) {
@@ -2403,7 +2431,7 @@ func TestOpK8sRemoveAborts(t *testing.T) {
 				}
 				return failNth(c)
 			}}
-			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true}
+			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true, delNS: true}
 			var err error
 			captureStdout(t, func() { err = opK8sRemoveBroker(a) })
 			if err == nil {
@@ -2414,7 +2442,7 @@ func TestOpK8sRemoveAborts(t *testing.T) {
 				if !opCanI(c) && opArgvMatch(c, "delete") {
 					deletes++
 				}
-				if opArgvMatch(c, "persistentvolumeclaims,secrets,configmaps") {
+				if opArgvMatch(c, "go-template=") {
 					t.Errorf("the namespace was inspected after %s failed:\n%s", st.name, rr.dump())
 				}
 			}
@@ -2429,9 +2457,9 @@ func TestOpK8sRemoveAborts(t *testing.T) {
 // TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain pins, at the command level, the
 // invariant that makes "removals keep the expensive layer" hold on Kubernetes: `broker
 // remove` without --delete-data keeps the PVCs, and a namespace still holding them is
-// never deleted -- not even under --no-prompt, which answers the namespace question yes.
+// never deleted -- not even under --no-prompt --delete-namespace, which answer every question.
 // Deleting it would cascade the kept PVCs away. The gate lists PVCs explicitly
-// (nsgate.List) and counts them, which carry no ownerReference to the broker, and
+// (nsgate.Read) and counts them, which carry no ownerReference to the broker, and
 // TestRetainedPVCsKeepTheNamespace pins that; this pins that opK8sRemoveBroker acts on it. The empty arm runs too, so the assertion is
 // known to be able to see a namespace delete at all.
 func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
@@ -2446,15 +2474,8 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 	run := func(t *testing.T, listing string) (*opRunner, string) {
 		t.Helper()
 		cfg := writeK8sDeployAllEnv(t, "false")
-		rr := &opRunner{output: func(c opCall) []byte {
-			for i, arg := range c.args {
-				if arg == "get" && i+1 < len(c.args) && strings.Contains(c.args[i+1], "persistentvolumeclaims") {
-					return []byte(listing) // non-nil even when empty: the listing answered
-				}
-			}
-			return nil
-		}}
-		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true}
+		rr := &opRunner{output: func(c opCall) []byte { return opNsRead(c, listing) }}
+		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true, delNS: true}
 		var err error
 		out := captureStdout(t, func() { err = opK8sRemoveBroker(a) })
 		if err != nil {
@@ -2472,7 +2493,7 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 	}
 
 	t.Run("a kept PVC keeps the namespace", func(t *testing.T) {
-		rr, out := run(t, `{"items":[{"kind":"PersistentVolumeClaim","metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)
+		rr, out := run(t, opNsList(opNsItem("PersistentVolumeClaim", "data-dev-broker-pubsubplus-p-0")))
 		if deletesNamespace(rr) {
 			t.Fatalf("the namespace was deleted while a kept PVC was still in it:\n%s", rr.dump())
 		}
@@ -2486,9 +2507,9 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 		}
 	})
 	t.Run("an empty namespace is removed", func(t *testing.T) {
-		rr, _ := run(t, `{"items":[]}`)
+		rr, _ := run(t, opNsList())
 		if !deletesNamespace(rr) {
-			t.Errorf("an empty namespace under --no-prompt should be deleted; the assertion above "+
+			t.Errorf("an empty namespace under --no-prompt --delete-namespace should be deleted; the assertion above "+
 				"would otherwise be unable to fail:\n%s", rr.dump())
 		}
 	})
@@ -3854,6 +3875,8 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 		switch {
 		case c.name == "systemctl" && opArgvMatch(c, "is-active"):
 			return []byte("active\n")
+		case c.name == "systemctl" && opArgvMatch(c, "ExecStart"):
+			return []byte("ExecStart={ path=/usr/bin/podman ; argv[]=/usr/bin/podman run ; ignore_errors=no }\n")
 		case opArgvMatch(c, "inspect") && p == config.Docker:
 			return []byte(`[{"Name": "/` + name + `", "State": {"Running": true}, "Config": {"Image": "i",` +
 				` "Labels": {"` + render.DeployDigestLabel + `": "stale"}}}]`)
@@ -3862,7 +3885,8 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 		}
 		return nil
 	}}
-	a := &App{Cfg: cfg, Platform: p, Runner: rr, Interactive: func() bool { return false }}
+	a := &App{Cfg: cfg, Platform: p, Runner: rr, Interactive: func() bool { return false },
+		ProgramResolver: func(program string) (string, error) { return "/usr/bin/" + filepath.Base(program), nil }}
 	m := ctrManager(a)
 	m.Geteuid = func() int { return -1 }
 	return a, m, rr
@@ -3981,7 +4005,8 @@ func TestCtrDeployEchoesTheProjectDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deploy over echo: %v", err)
 	}
-	want := "+ " + runner.Quote("docker", "compose", "-f", "-", "--project-directory", filepath.Dir(path), "up", "-d")
+	want := "+ " + runner.Quote("docker", "compose", "-f", "-", "-p", "solace-event-brokers",
+		"--project-directory", filepath.Dir(path), "up", "-d")
 	if !strings.Contains(out, want) {
 		t.Errorf("echo should show %q:\n%s", want, out)
 	}
@@ -4185,32 +4210,26 @@ func fakeBinaryOnPath(t *testing.T, base string) (name, path string) {
 	return base, path
 }
 
-// allowRuntime approves a fake binary for this config the only way the allowlist can be
-// widened -- the operator's own --allow-command, here through its one entry point.
-func allowRuntime(t *testing.T, cfg *config.Config, names ...string) {
-	t.Helper()
-	if err := cfg.AllowCommands(names); err != nil {
-		t.Fatalf("AllowCommands(%v): %v", names, err)
-	}
-}
-
 // TestAnnounceCommandsNamesResolvedBinaries covers the preamble that replaced the
-// per-call `exec:` line: the binaries an env file chose are resolved and named ONCE, up
-// front, so the location the allowlist cannot guarantee is still visible without
-// repeating itself between report lines on every command.
+// per-call `exec:` line: the programs an env file chose are resolved and named ONCE, up
+// front, so where they are is visible without repeating itself between report lines on
+// every command. A cli key that names a program other than the platform's own adds the
+// clients' one info line, "running <program> in place of <standard>".
 func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
-	t.Run("k8s names the cluster CLI", func(t *testing.T) {
+	t.Run("k8s names the cluster CLI and says it is not kubectl", func(t *testing.T) {
 		name, path := fakeBinaryOnPath(t, "solace-fake-kube")
 		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
 		cfg.K8s.CLI = name
-		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.K8s}
 		got := captureStderr(t, a.announceCommands)
-		if want := "==> using " + name + ": " + path + "\n"; got != want {
-			t.Errorf("announcement =\n%q\nwant\n%q", got, want)
+		if want := "==> using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
+			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
+		}
+		if want := "running " + name + " in place of kubectl"; strings.Count(got, want) != 1 {
+			t.Errorf("announcement =\n%q\nwant the notice %q exactly once", got, want)
 		}
 	})
 	// docker.compose defaults to the plugin, the runtime's own `compose` subcommand, so
@@ -4222,11 +4241,13 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 			t.Fatalf("Load: %v", err)
 		}
 		cfg.Docker.CLI = name
-		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
-		if want := "==> using " + name + ": " + path + "\n"; got != want {
-			t.Errorf("announcement =\n%q\nwant\n%q", got, want)
+		if want := "==> using " + name + ": " + path + "\n"; strings.Count(got, "using ") != 1 || !strings.HasPrefix(got, want) {
+			t.Errorf("announcement =\n%q\nwant one line starting\n%q", got, want)
+		}
+		if want := "running " + name + " in place of docker"; !strings.Contains(got, want) {
+			t.Errorf("announcement =\n%q\nwant the notice %q", got, want)
 		}
 	})
 	// docker.compose: standalone runs the compose v1 binary, docker-compose, beside the
@@ -4240,36 +4261,62 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		}
 		cfg.Docker.CLI = name
 		cfg.Docker.Compose = "standalone"
-		allowRuntime(t, cfg, name)
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
 		want := "==> using " + name + ": " + path + "\n" +
 			"==> using " + compose + ": " + composePath + "\n"
-		if got != want {
-			t.Errorf("announcement =\n%q\nwant\n%q", got, want)
+		if !strings.HasPrefix(got, want) {
+			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
+		}
+	})
+	// podman.cli is the third cli key, new with the clients: the same notice, in place of podman.
+	t.Run("podman names its program and says it is not podman", func(t *testing.T) {
+		name, path := fakeBinaryOnPath(t, "solace-fake-podman")
+		cfg, err := config.Load(writeCtrStandaloneEnv(t), config.Podman)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		cfg.Podman.CLI = name
+		a := &App{Cfg: cfg, Platform: config.Podman}
+		got := captureStderr(t, a.announceCommands)
+		if want := "==> using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
+			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
+		}
+		if want := "running " + name + " in place of podman"; !strings.Contains(got, want) {
+			t.Errorf("announcement =\n%q\nwant the notice %q", got, want)
+		}
+	})
+	// The standard program is said nothing about: the notice is for the exception.
+	t.Run("the standard program draws no notice", func(t *testing.T) {
+		fakeBinaryOnPath(t, "kubectl")
+		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		a := &App{Cfg: cfg, Platform: config.K8s}
+		if got := captureStderr(t, a.announceCommands); strings.Contains(got, "in place of") {
+			t.Errorf("announcement = %q, want no notice for kubectl itself", got)
 		}
 	})
 	// A name that resolves nowhere is skipped in silence: this is a report, and turning
 	// it into a failure would break a command whose runner the operator never reaches.
-	// The first real execution still fails with runner.Resolve's own message.
+	// The first real execution still fails with runner.Resolve's own message. The notice
+	// is about the key, not the file, so it is still said.
 	t.Run("an unresolvable binary is skipped silently", func(t *testing.T) {
 		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
 		cfg.K8s.CLI = "solace-absent-kube"
-		allowRuntime(t, cfg, "solace-absent-kube")
 		a := &App{Cfg: cfg, Platform: config.K8s}
-		if got := captureStderr(t, a.announceCommands); got != "" {
-			t.Errorf("announcement = %q, want nothing for a binary that resolves nowhere", got)
+		if got := captureStderr(t, a.announceCommands); strings.Contains(got, "using ") {
+			t.Errorf("announcement = %q, want no `using` line for a binary that resolves nowhere", got)
 		}
 	})
 }
 
 // TestBinaryAnnouncementWiring drives the preamble through the real command tree. The
-// stub is named `kubectl` so it is the schema default and needs no --allow-command --
-// which also keeps the negative cases honest, since --allow-command is itself refused on
-// a command that renders without executing.
+// stub is named `kubectl` so it is the schema default and no notice is drawn.
 //
 // The negative half matters as much as the positive: `generate` is documented to need no
 // kubectl/docker/podman installed at all, since it never executes anything, and

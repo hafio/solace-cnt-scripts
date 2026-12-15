@@ -6,10 +6,8 @@ import (
 	"strconv"
 
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
-	"github.com/hafio/go-deploy-utility/systemd"
 
 	"solace/internal/config"
-	"solace/internal/engine"
 	"solace/internal/output"
 )
 
@@ -54,27 +52,19 @@ func health(c inspect.Container) (string, bool) {
 
 // inspectContainer captures and decodes one container's inspect output. An empty array
 // is not an error from the engine -- it is what a name it does not know produces -- so
-// it is reported as one here, since every caller asked about a container it believed
-// existed. Under the Echo runner Output returns nothing, so the decode fails and the
-// caller reports the argv it would have run -- which is exactly what the wiring tests
-// assert.
+// the client reports it as runner.ErrNotFound, since every caller asked about a container
+// it believed existed. Under the Echo runner the client has no answer to decode
+// (runner.ErrUnanswered), and the caller reports the argv it would have run.
 func (m *Manager) inspectContainer(ctx context.Context, name string) (inspect.Container, error) {
-	base, err := m.base()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return inspect.Container{}, err
 	}
-	c, _ := inspect.Containers(base, name)
-	out, err := engine.Output(ctx, m.R, c)
+	cs, _, err := cl.Inspect(ctx, name)
 	if err != nil {
 		return inspect.Container{}, err
 	}
-	cs, err := inspect.Decode(string(out))
-	if err != nil {
-		return inspect.Container{}, err
-	}
-	if len(cs) == 0 {
-		return inspect.Container{}, fmt.Errorf("inspect returned no container named %q", name)
-	}
+	// The client answers one name asked for with the container or an error, so cs holds it.
 	return cs[0], nil
 }
 
@@ -96,14 +86,14 @@ func (m *Manager) restartCount(ctx context.Context, s inspect.Container) (int, b
 	if m.P != config.Podman || s.Name != m.name() {
 		return s.RestartCount, true
 	}
-	out, err := m.systemctlOutput(ctx, systemd.NRestarts(m.systemctlUser(), m.name()+".service"))
+	sc, err := m.systemdClient(ctx)
 	if err != nil {
 		return 0, false
 	}
-	// ParseNRestarts refuses a negative or non-numeric answer, and systemd answers a
-	// unit it does not know with an empty value: either way the count is unknown, and
-	// its text is not printed.
-	n, err := systemd.ParseNRestarts(string(out))
+	// The client refuses a negative or non-numeric answer, and systemd answers a unit it
+	// does not know with an empty value: either way the count is unknown, and its text is
+	// not printed.
+	n, _, err := sc.NRestarts(ctx, m.name()+".service")
 	if err != nil {
 		return 0, false
 	}

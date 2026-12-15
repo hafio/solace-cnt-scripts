@@ -179,10 +179,6 @@ func writeReadingNotes(b *strings.Builder) {
 	b.WriteString("## Reading this reference\n\n")
 	b.WriteString("- **Global flags are inherited by every command** and are listed once, under\n")
 	b.WriteString("  [Global flags](#global-flags), rather than repeated in each command's flag table.\n")
-	b.WriteString("- **`--allow-command` approves one extra binary** for the env file's platform command,\n")
-	b.WriteString("  for that run only; it is repeatable and takes a bare name, never a path. It is listed\n")
-	b.WriteString("  on every command that executes something, and refused with a named error by the ones\n")
-	b.WriteString("  that only render.\n")
 	b.WriteString("- **A verb that owns more than one kind of object never acts when run bare.** Its entry\n")
 	b.WriteString("  below says \"Runs nothing on its own\" and names the objects instead; you pick one to\n")
 	b.WriteString("  make it do anything. `remove` alone removes nothing.\n")
@@ -252,12 +248,11 @@ func writeCommand(b *strings.Builder, c *cobra.Command, isRoot bool) {
 	if v, ok := c.Annotations[platformAnnotation]; ok && v != config.JoinPlatforms(config.Platforms()) {
 		fmt.Fprintf(b, "Applies to: %s. On any other platform this command fails rather than doing nothing.\n\n", v)
 	}
-	// The same annotation that refuses --allow-command here, so the reference cannot
-	// call a command harmless that would in fact run something.
+	// The same annotation that skips the announcements and the account check, so the
+	// reference cannot call a command harmless that would in fact run something.
 	if _, ok := c.Annotations[renderAnnotation]; ok {
 		b.WriteString("Renders to stdout and changes nothing: it runs no external command, so it needs " +
-			"no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is " +
-			"nothing here for it to approve.\n\n")
+			"no cluster or runtime, and runs no preflight.\n\n")
 	}
 	// The same annotation that picks the full check at load (app.load), so the reference
 	// cannot promise a light check to a command that runs the full one.

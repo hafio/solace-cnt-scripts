@@ -306,14 +306,25 @@ func portEntry(sp envblock.ServicePort) string {
 }
 
 // clusterCmdText is the cluster command line the env file makes, for the report: the
-// guarded command when it builds, else the refusal, which config.Load has already
-// reported and so is not expected here.
+// program (kubectl when kubernetes.cli is empty), then the context file and the context when
+// set, and the client's sentence when the program is not the standard one. The client has
+// checked the keys at load; a refusal, which is not expected here, is shown as one.
 func clusterCmdText(cfg *config.Config) string {
-	cmd, err := cfg.ClusterCommand()
-	if err != nil {
+	kc := cfg.KubeConfig()
+	if err := kc.Check(); err != nil {
 		return "(refused: " + err.Error() + ")"
 	}
-	return cmd.String()
+	line := orValue(kc.CLI, "kubectl")
+	if kc.ContextFile != "" {
+		line += " --kubeconfig " + kc.ContextFile
+	}
+	if kc.Context != "" {
+		line += " --context " + kc.Context
+	}
+	if n := kc.Notice(); n != "" {
+		line += " (" + n + ")"
+	}
+	return line
 }
 
 // configRows is everything readable from the env file alone. Every row is [INFO]:

@@ -73,10 +73,14 @@ Both tools follow every rule in this section today.
    `internal/container/inspect.go`.
 
 8. **Containers are listed, then filtered in Go.** `<engine> ps --all --no-trunc --format` with
-   a tab-separated name, image and status template lists everything. Matching by exact name or
-   by image substring happens in the tool, and a listed name that is not a valid container name
-   is reported, never passed back to the engine. `solmq-conn-util`:
-   `internal/runner/runner.go`. `solace-util`: `internal/container/manager.go`.
+   a tab-separated name, image and status template lists everything. Every lookup is by exact
+   name, and the match happens in the tool. The one exception is `status --all`, which finds by
+   three keys together: the label the tool wrote at deploy
+   (`app.kubernetes.io/managed-by=<tool>`, through the engine's label filter), a part of the
+   name, and the image's own name (the last path element, tag and digest removed, compared
+   exactly). A listed name that is not a valid container name is reported, never passed back to
+   the engine. `solmq-conn-util`: `internal/runner/runner.go`. `solace-util`:
+   `internal/container/manager.go`.
 
 9. **An emptied namespace is offered for deletion, never assumed empty.** After a successful
    remove the tool lists `all,persistentvolumeclaims,secrets,configmaps` in the namespace as
@@ -84,8 +88,11 @@ Both tools follow every rule in this section today.
    and name, and everything they own through ownerReferences; events, limit ranges and
    resource quotas; `kube-root-ca.crt`, the `default` service account and its token secret.
    Anything else keeps the namespace and is named. `default`, `kube-system`, `kube-public` and
-   `kube-node-lease` are never deleted. `delete namespaces` is probed before the question,
-   `--no-prompt` approves, and without a terminal the namespace is kept. A listing that fails
+   `kube-node-lease` are never deleted. `delete namespaces` is probed before the question.
+   The question is a yes, then the namespace typed by name (`confirm.AskName`).
+   `--no-prompt --delete-namespace` deletes an empty namespace without asking, `--no-prompt`
+   alone keeps it, and without a terminal and without both flags it is kept. The gate is
+   `nsgate.Read`, then `nsgate.Decide`. A listing that fails
    or cannot be read, a refusal, a decline and a failed delete each keep the namespace with a
    warning, and none of them fails the remove. The namespace is deleted by name. Both tools
    use the shared `kube/nsgate`. `solmq-conn-util`: `cmd/solmq-conn-util/namespace.go`.
@@ -120,14 +127,15 @@ Both tools follow every rule in this section today.
     `solmq-conn-util`: `cmd/solmq-conn-util/status.go`. `solace-util`:
     `internal/cli/watch.go`.
 
-14. **Command binaries are bare names from an allowlist.** `command:` must name `kubectl`,
-    `oc`, `docker` or `podman` without a path. The name is resolved through `PATH`, and a
-    match in the current directory is refused. `--allow-command <name>` approves another
-    name for one run. A privilege-escalation wrapper such as `sudo` is never accepted in a
-    command, not even with `--allow-command`; run the tool itself under `sudo` instead. Both
-    tools check commands with the shared `execguard` package. `solmq-conn-util`:
-    `internal/validate`, `internal/runner/runner.go`. `solace-util`:
-    `internal/config/execguard.go`, `internal/engine/runner.go`.
+14. **A command key names one program.** The `cli` keys (`docker`, `podman`, `kubernetes`)
+    take one program: a bare name resolved through `PATH`, with no whitespace, shell or
+    control character, or an absolute path held to the host-path rule (a Windows path with a
+    space is taken). Neither starts with `-`, and the program is run directly, never through
+    a shell. A program other than the standard ones (`docker`, `podman`, `kubectl`, `oc`) is
+    named in an info line. A privilege-escalation wrapper such as `sudo` is never
+    accepted; run the tool itself under `sudo` instead. The check lives in the shared clients,
+    `containercli` and `kube`. `--allow-command` and `solmq-conn-util`'s `--command` are gone.
+    `solmq-conn-util`: `internal/validate`. `solace-util`: `internal/config`.
 
 15. **A namespace is created only when absent.** Deploy reads the namespace by name, and an
     existing one needs nothing more. An absent one is created on its own, after a
@@ -153,7 +161,7 @@ Both tools follow every rule in this section today.
 | Topic | solmq-conn-util | solace-util | Status |
 | --- | --- | --- | --- |
 | Compose file | handed to compose on stdin, never written | the same, with `--project-directory` set to the env file's directory | aligned |
-| Confirmation without a terminal | fails at once with exit 1 and names `--no-prompt` | fails at once with exit 1 and names `--no-prompt` | aligned |
+| Confirmation without a terminal | fails at once with exit 1 and names its own way out (`--no-prompt`; the namespace question names `--no-prompt --delete-namespace`) | the same | aligned |
 | Rootless podman | rootless unless `podman.rootful: true`, which needs root; root without it is refused; `XDG_RUNTIME_DIR` and the DBus address are repaired | the same | aligned |
 | Quadlet directory | `$XDG_CONFIG_HOME/containers/systemd`, else `$HOME/.config/containers/systemd`; a relative `XDG_CONFIG_HOME` is refused | the same, and `podman.quadletDir` overrides it | aligned |
 | Host checks for rootless podman | linger, which deploy enables for its own account; session repair | the same, plus the limits under Inherent differences | aligned |
@@ -173,8 +181,10 @@ Both tools follow every rule in this section today.
 `--project-directory` is the directory that holds the env file. Nothing is written to disk.
 
 **Confirmation without a terminal.** A destructive command whose stdin is not a terminal
-fails at once with exit 1. The message names `--no-prompt`. No answer is read from a pipe.
-Under a mintty-style shell stdin is a pipe even at a terminal, so pass `--no-prompt` there.
+fails at once with exit 1. The message names the way out of that question, mostly
+`--no-prompt`; the emptied-namespace question names `--no-prompt --delete-namespace`. No
+answer is read from a pipe. Under a mintty-style shell stdin is a pipe even at a terminal, so
+pass the named flags there.
 
 **Rootless podman.** Rootless is the default: a non-root invoker deploys rootless as itself.
 Rootful podman is deployed only when `podman.rootful: true` asks for it, and only by root; a

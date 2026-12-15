@@ -78,11 +78,11 @@ func TestNewMateChannelArgv(t *testing.T) {
 
 	upload, exec := r.calls[0], r.calls[1]
 
-	wantUpload := []string{"--context", "dr", "exec", "-i", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--", "sh", "-c"}
+	wantUpload := []string{"--context=dr", "exec", "-i", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--", "sh", "-c"}
 	if upload.name != "kubectl" || !hasPrefixArgv(upload.args, wantUpload) {
 		t.Errorf("upload = %s %v,\nwant kubectl %v ...", upload.name, upload.args, wantUpload)
 	}
-	wantExec := []string{"--context", "dr", "exec", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--",
+	wantExec := []string{"--context=dr", "exec", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--",
 		"/usr/sw/loads/currentload/bin/cli", "-Apes", ".repl-show-replication.cli"}
 	if exec.name != "kubectl" || strings.Join(exec.args, " ") != strings.Join(wantExec, " ") {
 		t.Errorf("exec = %s %v,\nwant kubectl %v", exec.name, exec.args, wantExec)
@@ -231,15 +231,15 @@ func indexOf(argv []string, want string) int {
 func TestNewMateChannelGuardsTheSiteCommand(t *testing.T) {
 	cfg := replCfg(t)
 	bad := replSite()
-	bad.Via.Kubernetes.CLI = "curl"
+	bad.Via.Kubernetes.CLI = "sudo"
 	cfg.Replication.Sites[1] = bad
 
 	_, err := NewMateChannel(&recRunner{}, cfg, bad, nil)
 	if err == nil {
-		t.Fatal("a site command outside the kubernetes allowlist must be refused at construction")
+		t.Fatal("a site command that is a privilege-escalation wrapper must be refused at construction")
 	}
-	if !strings.Contains(err.Error(), "via.kubernetes.cli") {
-		t.Errorf("the refusal should name the key replication.sites[1].via.kubernetes.cli, got: %v", err)
+	if !strings.Contains(err.Error(), "privilege-escalation wrapper") {
+		t.Errorf("the refusal should be the client's of a privilege-escalation wrapper, got: %v", err)
 	}
 }
 
@@ -289,8 +289,8 @@ func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 		t.Fatalf("made %d calls, want exactly one read: %+v", len(r.calls), r.calls)
 	}
 	c := r.calls[0]
-	want := []string{"--context", "dr", "get", "secret", "dr-creds", "-n", "solace-dr",
-		"-o", "jsonpath={.data.adminpass}"}
+	want := []string{"--context=dr", "get", "secret", "dr-creds", "-n", "solace-dr",
+		"--ignore-not-found", "-o", "jsonpath={.data.adminpass}"}
 	if c.name != "kubectl" || strings.Join(c.args, " ") != strings.Join(want, " ") {
 		t.Errorf("read = %s %v,\nwant kubectl %v", c.name, c.args, want)
 	}
@@ -333,12 +333,8 @@ func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 		t.Error("a site with no via.kubernetes has no cluster command to borrow; " +
 			"the read must fall back to this env file's runtime")
 	}
-	want, err := cfg.ClusterCommand()
-	if err != nil {
-		t.Fatalf("ClusterCommand: %v", err)
-	}
-	if r.calls[0].name != want.Name() {
-		t.Errorf("read ran %q, want this env file's command %q", r.calls[0].name, want.Name())
+	if want := "kubectl"; r.calls[0].name != want {
+		t.Errorf("read ran %q, want this env file's command %q", r.calls[0].name, want)
 	}
 }
 
@@ -376,12 +372,12 @@ func TestReadSecretKeyRefusesNonBase64(t *testing.T) {
 func TestReadSecretKeyGuardsTheCommand(t *testing.T) {
 	cfg := replCfg(t)
 	bad := replSite()
-	bad.Via.Kubernetes.CLI = "curl"
+	bad.Via.Kubernetes.CLI = "sudo"
 	cfg.Replication.Sites[1] = bad
 
 	r := &recRunner{out: []byte("czNjcmV0Cg==")}
 	if _, err := ReadSecretKey(r, cfg, bad, &config.ReplPassSecret{Namespace: "n", Name: "n", Key: "k"}); err == nil {
-		t.Fatal("a site command outside the kubernetes allowlist must be refused before the read")
+		t.Fatal("a site command that is a privilege-escalation wrapper must be refused before the read")
 	}
 	if len(r.calls) != 0 {
 		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
@@ -505,4 +501,64 @@ func hasPrefixArgv(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+// TestNewMateChannelRefusesASiteTheEnvFileDoesNotName: the site's own client keys are read from
+// this env file by its virtual router name, so a site it never declared has none to read, and
+// neither the channel nor the secret read goes any further.
+func TestNewMateChannelRefusesASiteTheEnvFileDoesNotName(t *testing.T) {
+	cfg := replCfg(t)
+	stranger := replSite()
+	stranger.VirtualRouterName = "v:not-declared"
+	r := &recRunner{}
+	if _, err := NewMateChannel(r, cfg, stranger, nil); err == nil {
+		t.Error("a site the env file does not declare must be refused")
+	}
+	ref := &config.ReplPassSecret{Namespace: "n", Name: "n", Key: "k"}
+	if _, err := ReadSecretKey(r, cfg, stranger, ref); err == nil {
+		t.Error("a secret read for a site the env file does not declare must be refused")
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("nothing may run for an undeclared site: %+v", r.calls)
+	}
+}
+
+// TestMateChannelFailuresNameTheStep: a failed upload and a failed run each say which step of the
+// script failed and on which site, and a failed cleanup is a warning that does not fail the run.
+func TestMateChannelFailuresNameTheStep(t *testing.T) {
+	ctx := context.Background()
+	t.Run("upload", func(t *testing.T) {
+		r := &recRunner{runInputErr: errFake}
+		c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Preflight(ctx); err == nil || !strings.Contains(err.Error(), "upload cli script") {
+			t.Errorf("Preflight = %v, want the upload failure named", err)
+		}
+	})
+	t.Run("run", func(t *testing.T) {
+		r := &recRunner{outErrQueue: []error{errFake}}
+		c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Preflight(ctx); err == nil || !strings.Contains(err.Error(), "run cli script") {
+			t.Errorf("Preflight = %v, want the run failure named", err)
+		}
+	})
+	t.Run("cleanup", func(t *testing.T) {
+		r := &recRunner{out: []byte(unconfiguredReplication), outErrQueue: []error{nil, errFake}}
+		log, buf := logBuf()
+		c, err := NewMateChannel(r, replCfg(t), replSite(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Preflight(ctx); err != nil {
+			t.Fatalf("a failed cleanup must not fail the run: %v", err)
+		}
+		if !strings.Contains(buf.String(), "cleanup of cli script") {
+			t.Errorf("the failed cleanup must be warned about:\n%s", buf)
+		}
+	})
 }

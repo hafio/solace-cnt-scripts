@@ -59,9 +59,6 @@ func (c *Config) ValidateLight(p Platform) error {
 	if ps := c.presentProblems(p); len(ps) > 0 {
 		return problemsError(ps)
 	}
-	if err := c.validateExecCommands(p); err != nil {
-		return err
-	}
 	if err := c.validateCredentialChars(); err != nil {
 		return err
 	}
@@ -109,14 +106,10 @@ func (c *Config) validateOwn(p Platform) error {
 		return err
 	}
 
-	// The command lines are user-supplied and reach os/exec, so they go through the
-	// full execution guard (execguard.go) on every platform before anything can run.
-	// This is the first of the two enforcement points; every executor re-runs the same
-	// check immediately before it builds argv, so a hostile env file is inert even on a
-	// path that never reached Validate.
-	if err := c.validateExecCommands(p); err != nil {
-		return err
-	}
+	// The client keys are user-supplied and choose the program that runs; the module's
+	// blocks hold them to its client rules (shared.go). Every client checks its Config again
+	// when it is built, so a hostile env file is inert even on a path that never reached
+	// Validate.
 
 	// Scaling applies to every platform -- k8s through the CR, containers through
 	// the environment -- so it is checked once here (scaling.go).
@@ -403,7 +396,7 @@ func validSecretKey(field, value string) error {
 // exists, and is worse than a failed read: a dash-led name or namespace is parsed by
 // kubectl as a flag (`-A`, `--kubeconfig=/x`), and the key is spliced into a jsonpath
 // expression. It is "config text must not choose what executes" applied to the
-// arguments rather than to argv[0], and like execguard.Check it is enforced twice from this
+// arguments rather than to argv[0], and like the client keys it is enforced twice from this
 // one definition: in Validate for replication.sites[].via.semp.passSecret, and again by
 // internal/k8s's secret reader immediately before argv is built.
 //
@@ -810,7 +803,7 @@ func foldToEnvVar(name string) string {
 
 // checkCredentialChars rejects a control character (unicode.IsControl: this
 // covers Unicode's control category, not just the ASCII set
-// execguard.IsControl checks, since a secret can carry any encoding) in one secret value. An empty
+// charset.IsControl checks, since a secret can carry any encoding) in one secret value. An empty
 // value is left alone -- emptiness is requireAll's or the caller's own job, not
 // this check's. The message names the field and the byte offset of the
 // offending character but never the value itself, or even the character: these

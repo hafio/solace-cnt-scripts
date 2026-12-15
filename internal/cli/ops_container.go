@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
 
 	"solace/internal/broker"
@@ -53,6 +52,7 @@ func ctrManager(a *App) *container.Manager {
 	m := container.NewManager(a.Runner, a.Cfg, a.Platform, a.lineSink(), a.stdout())
 	m.In = os.Stdin
 	m.RestartApproved = a.restart
+	m.ProgramResolver = a.ProgramResolver
 	m.Confirm = func(question string) (bool, error) { return confirmRedeploy(a, question) }
 	return m
 }
@@ -355,13 +355,12 @@ func ctrLogin(a *App, o *broker.Ops) error {
 // day-2 ops (node-local)
 func opCtrStatus(a *App) error { return ctrManager(a).Status(bg()) }
 func opCtrLogs(a *App) error {
-	since, err := logSince(a)
+	o, err := logOptions(a)
 	if err != nil {
 		return err
 	}
-	return ctrManager(a).Logs(bg(), containercli.LogOptions{
-		Follow: a.follow, Timestamps: a.timestamps, Tail: a.tail, Since: since,
-	}, a.previous)
+	o.Previous = a.previous
+	return ctrManager(a).Logs(bg(), o)
 }
 
 // opCtrCLI / opCtrShell hand the terminal over, so the session's own exit status is

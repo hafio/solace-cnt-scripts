@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/envblock"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"gopkg.in/yaml.v3"
 )
 
@@ -66,15 +65,9 @@ type Config struct {
 	Docker DockerConfig `yaml:"docker"`
 	Podman PodmanConfig `yaml:"podman"`
 
-	// approvals holds the binaries the operator approved for this invocation
-	// with --allow-command. Unexported on purpose: yaml.v3 cannot decode into an
-	// unexported field, so no env file can widen its own allowlist -- that
-	// authority stays with the person at the keyboard (see AllowCommands).
-	approvals execguard.Approvals
-
 	// baseDir is the directory of the env file this Config was loaded from, and
 	// every relative host path in the file resolves against it (rebaseHostPaths).
-	// Unexported for the same reason approvals is: yaml.v3 cannot decode into
+	// Unexported on purpose: yaml.v3 cannot decode into
 	// it, so a file cannot declare its own base and thereby reach a path outside
 	// the directory it was found in.
 	//
@@ -242,49 +235,6 @@ func (c *Config) ImagePullSecretName() string {
 // RedundancyEnabled reports HA mode (redundancy.enabled: true). Container HA and k8s HA
 // both key off this; HA-only steps (leader, redundancy verify) no-op otherwise.
 func (c *Config) RedundancyEnabled() bool { return c.Redundancy.Enabled == "true" }
-
-// Command is an external command line: argv[0] plus any leading arguments that
-// precede every call's own. It is no longer read from the env file: the structured
-// client keys (kubernetes.cli, contextFile and context; docker.cli, compose and context;
-// a replication site's via.kubernetes keys) are turned into one by execguard.go's
-// builders, until the shared module's clients take those keys over (step 3 of the
-// adoption round). Each key's value stays one argv entry, so nothing is ever split on
-// whitespace.
-type Command []string
-
-// Name is argv[0] -- the executable actually run.
-func (c Command) Name() string {
-	if len(c) == 0 {
-		return ""
-	}
-	return c[0]
-}
-
-// Args prepends the configured leading arguments to a single call's own args. It
-// always builds a new slice, so a caller's backing array is never aliased or
-// appended into by a later call.
-func (c Command) Args(extra ...string) []string {
-	if len(c) <= 1 {
-		return extra
-	}
-	out := make([]string, 0, len(c)-1+len(extra))
-	out = append(out, c[1:]...)
-	return append(out, extra...)
-}
-
-// Argv is the whole command line for one call -- the program, the configured leading
-// arguments, then the call's own -- as the argv a runner.Cmd takes. Like Args it always
-// builds a new slice. An unset Command has no program, so the result starts with the
-// call's own first argument and the runner refuses it as an empty program rather than
-// running that as one.
-func (c Command) Argv(extra ...string) []string {
-	out := make([]string, 0, len(c)+len(extra))
-	out = append(out, c...)
-	return append(out, extra...)
-}
-
-// String renders the command for reports and error messages.
-func (c Command) String() string { return strings.Join(c, " ") }
 
 // Image is the broker image reference and registry credentials, shared by every
 // platform: the shared module's image block (registry, name, tag, user, userEnv, pass,
@@ -532,9 +482,8 @@ func (v ReplVia) Set() bool { return v.Kubernetes != nil || v.SEMP != nil }
 
 // ReplViaKube reaches the mate with its own cluster CLI, named by the same three keys
 // as kubernetes.cli, contextFile and context: the client binary (kubectl or oc), the
-// kubeconfig file and the context in it. SiteCommand builds the command line from them,
-// which passes the same execution guard as the kubernetes section's, so --allow-command
-// stays the only door to widen the allowlist.
+// kubeconfig file and the context in it. SiteKubeConfig hands them to the shared module's
+// client, which holds them to the same rules as the kubernetes section's.
 type ReplViaKube struct {
 	CLI         string `yaml:"cli"`         // kubectl (default) or oc
 	ContextFile string `yaml:"contextFile"` // the mate's kubeconfig file; ~ expanded at load
@@ -966,8 +915,8 @@ func (d *CertDir) UnmarshalYAML(value *yaml.Node) error {
 // compose, context, projectName, name, restart, imagePullPolicy, runAs, readOnlyRoot),
 // then the node keys docker and podman share (Engine).
 //
-// cli, compose and context make the command lines this tool runs (execguard.go) until
-// the module's client takes them over in step 3 of the adoption round. projectName,
+// cli, compose and context are the client keys the shared module's client is built from
+// (clients.go). projectName,
 // restart, imagePullPolicy and network.mode reach the compose file as written
 // (render.Compose); readOnlyRoot true is refused at load.
 type DockerConfig struct {
@@ -977,7 +926,7 @@ type DockerConfig struct {
 
 // PodmanConfig holds the podman platform: the module's podman block inlined (rootful,
 // name, restart, imagePullPolicy, runAs, readOnlyRoot), then the node keys docker and
-// podman share (Engine). The podman binary is always podman; the quadlet directory
+// podman share (Engine), and the cli key. The quadlet directory
 // follows from rootful.
 type PodmanConfig struct {
 	// Rootful (the module's podman.rootful) is DECLARED, never detected from the

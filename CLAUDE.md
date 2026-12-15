@@ -28,7 +28,7 @@ env-file reference, [docs/operations.md](docs/operations.md) the day-2 lifecycle
 govulncheck's JSON through, so a fixable vulnerability fails the gate and one with no released
 fix warns.
 
-Shared code (`exitcode`, `notice`, `paritydoc`, `abbrev`, `execguard`, `envref`, `envblock`, `containerart` (with `compose`, `quadlet` and `workload`), `podman`, `systemd`, `rootless`, `containercli`, `inspect`, `kube` (with `nsgate` and `rbac`), `confirm`, `runner`, `tilde`, `watch`) comes from `github.com/hafio/go-deploy-utility`.
+Shared code (`exitcode`, `notice`, `paritydoc`, `abbrev`, `charset`, `envref`, `envblock`, `containerart` (with `compose`, `quadlet` and `workload`), `podman`, `systemd`, `rootless`, `containercli`, `inspect`, `kube` (with `nsgate` and `rbac`), `confirm`, `runner`, `tilde`, `watch`) comes from `github.com/hafio/go-deploy-utility`.
 Tools build against that module's checkout through an untracked `go.work` (see the module's
 docs/consuming.md) until a tag is pinned.
 
@@ -37,7 +37,7 @@ The layering is enforced by convention, not by a compiler, so it is stated here:
 - **`output` and `examples` import nothing but the stdlib.** That is what lets any
   package use them, and it is why `output` can define the `==> ` prefix once for both `engine`
   and `cli`.
-- **`config` imports only the shared module's `abbrev`, `containerart/workload`, `envblock`, `envref`, `execguard`, `kube`, `podman` and `tilde`.** It must never import `convert` (which is why
+- **`config` imports only the shared module's `abbrev`, `charset`, `containerart/workload`, `containercli`, `envblock`, `envref`, `kube`, `podman` and `tilde`.** It must never import `convert` (which is why
   `config.Load`'s invalid-YAML hint carries its own bash-file sniff) and never `render` (which
   is why `validate.go` keeps a small copy of the environment-variable folding `render` owns).
 - **`k8s` and `container` import `broker`; the reverse would be a cycle.** `broker.CLIRunner`
@@ -93,8 +93,7 @@ child environment as `NAME=***`.
 **The env-loading hook lives on each runnable command's `PreRunE`, never on root's
 `PersistentPreRunE`.** Cobra runs the nearest ancestor's persistent hook and `__complete` is
 root's own child, so a hook on root would parse an untrusted env file on every TAB press
-(`TestCompletionNeverReadsTheEnvFile`). `--allow-command` is a non-persistent flag on each
-command that executes, for the same reason.
+(`TestCompletionNeverReadsTheEnvFile`).
 
 **Applicability is said in help and enforced at pre-run, never expressed by hiding a command.**
 There is ONE tree, the same shape on every platform, because help and completion render it
@@ -103,7 +102,7 @@ single source of truth: its keys set the annotation help reads, its values are w
 
 **`examples` is the one command that must not load an env file**, since it emits one. It is a
 bare `cobra.Command` literal rather than a `leaf`, and not calling `wireExec` is the whole
-opt-out -- which is also why it offers no `--allow-command`. Both hand-maintained exemption
+opt-out. Both hand-maintained exemption
 lists have to name it.
 
 **Abbreviations: nothing rewrites argv.** Each site expands its own input at the moment it reads
@@ -118,24 +117,18 @@ notice it coming back -- every test would still pass, just slower.
 
 ## Security invariants
 
-**Config text must not be able to choose what executes.** The shared `execguard.Check` is the whole
-rule for the command lines built from the client keys -- `kubernetes.cli`, `context` and
-`contextFile`; `docker.cli`, `compose` and `context`; and each
-`replication.sites[].via.kubernetes` `cli`, `context` and `contextFile` -- and it is enforced
-**twice from that one definition**: in `Validate`, and again in every executor immediately
-before argv is built.
+**Config text must not be able to choose what executes.** The client keys -- `kubernetes.cli`,
+`context` and `contextFile`; `docker.cli`, `compose` and `context`; `podman.cli`; and each
+`replication.sites[].via.kubernetes` `cli`, `context` and `contextFile` -- are held to the shared
+module's client rules, enforced **twice from that one definition**: at load (the module's check,
+`kube.Config.Check` for a site), and again when each client is built from them (`kube.New`,
+`containercli.New`, `podman.New`). A `cli` is any single program, a bare name or an absolute path,
+run directly and never through a shell; a privilege-escalation wrapper (sudo, doas, pkexec, run0,
+nsenter, runuser, chroot and the rest) is refused, and the tool prints an info line when the
+program is not the standard one. There is no `--allow-command`, no schema key to approve a binary
+and no env var.
 Executors are handed a `*config.Config` directly and **must not assume `config.Load` ran** --
-if you add one, re-run the check there too.
-
-**`--allow-command` is the only way to widen the allowlist**, and it has a floor: the
-shared `execguard` package's escalator list (sudo, doas, pkexec, run0, nsenter, runuser, chroot and
-the rest) can be approved by nobody. `config.AllowCommands` only wraps `execguard.Approve`.
-There is deliberately no schema key, no env var and no binding layer: an env file that could
-approve its own binary would make the allowlist decorative. Today the module's client checks,
-which both the full and the light check run before the guard, already hold `kubernetes.cli`
-and each site's `via.kubernetes.cli` to kubectl or oc, `docker.cli` to docker and
-`docker.compose` to `plugin` or `standalone`, so for a file that went through `Load` an
-approval widens nothing.
+if you add one, build its client from the keys, which checks them again.
 
 **A value written into an artifact as-is is held to its sink's grammar at load.** A quadlet
 unit and every YAML sink (compose, the CR, the operator bundle) are line-structured, so an

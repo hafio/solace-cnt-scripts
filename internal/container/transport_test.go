@@ -3,12 +3,17 @@ package container
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/broker"
@@ -46,14 +51,27 @@ type capRunner struct {
 	// in the first listing and absent from the second. nil falls back to out, so
 	// every existing test is unchanged.
 	outFor func(name string, args []string) []byte
+
+	// unitDigest, when set, is the deploy digest label of the running container a podman
+	// host answers `container inspect` with (podmanHost): the container was created from
+	// the unit with this digest. Empty answers nothing, so the container is not found.
+	unitDigest string
 }
 
 // outputFor prefers the targeted outFor hook, falling back to the static out.
 func (r *capRunner) outputFor(name string, args []string) []byte {
+	var out []byte
 	if r.outFor != nil {
-		return r.outFor(name, args)
+		out = r.outFor(name, args)
+	} else {
+		out = r.out
 	}
-	return r.out
+	// systemd's reading of the unit's program, which a podman deploy holds podman.cli to: the
+	// quadlet generator's podman unless a test says otherwise.
+	if !strings.Contains(string(out), "ExecStart=") && name == "systemctl" && slices.Contains(args, "show") && slices.Contains(args, "ExecStart") {
+		return []byte(unitExecStart + "\n")
+	}
+	return out
 }
 
 // legacyMethod names a call the way the retired five-method Runner interface did, so the
@@ -81,7 +99,9 @@ func (r *capRunner) Run(_ context.Context, c runner.Cmd, stdout, _ io.Writer) er
 	call := capCall{method: legacyMethod(c, stdout), name: c.Argv[0], args: c.Argv[1:], stdin: string(c.Stdin), env: c.Env}
 	r.calls = append(r.calls, call)
 	if call.method == "Output" || call.method == "OutputInput" {
-		_, _ = stdout.Write(r.outputFor(call.name, call.args))
+		if stdout != nil { // a probe drops stdout: the clients pass no writer for it
+			_, _ = stdout.Write(r.outputFor(call.name, call.args))
+		}
 		return r.outFailFor(call.name, call.args)
 	}
 	return r.failFor(call.name, call.args)
@@ -113,17 +133,25 @@ func (r *capRunner) last() capCall {
 	return r.calls[len(r.calls)-1]
 }
 
+// injected is the error failOn hands back: it carries an exit status, the way the runner's
+// error for a command that ran and failed does, so the clients classify it as a failure of a
+// command that ran (and word it) rather than as one that never started.
+type injected struct{ msg string }
+
+func (e injected) Error() string { return e.msg }
+func (injected) ExitCode() int   { return 1 }
+
 // failOn builds a capRunner.fail hook that errors when the command name or any of
 // its args contains substr, so a test can target one command (e.g. "daemon-reload",
 // "chown", "compose") and assert the manager wraps its failure.
 func failOn(substr string) func(name string, args []string) error {
 	return func(name string, args []string) error {
 		if strings.Contains(name, substr) {
-			return fmt.Errorf("injected failure for %q", name)
+			return injected{fmt.Sprintf("injected failure for %q", name)}
 		}
 		for _, a := range args {
 			if strings.Contains(a, substr) {
-				return fmt.Errorf("injected failure for %q", substr)
+				return injected{fmt.Sprintf("injected failure for %q", substr)}
 			}
 		}
 		return nil
@@ -191,7 +219,7 @@ func TestTransportExecArgs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &capRunner{}
-			tr := NewTransport(rr, tc.cfg, tc.p)
+			tr := quietTransport(rr, tc.cfg, tc.p)
 			tc.call(tr)
 			got := rr.last()
 			if got.method != tc.want.method || got.name != tc.want.name || !eqArgs(got.args, tc.want.args) || got.stdin != tc.want.stdin {
@@ -210,7 +238,7 @@ func TestTransportExecArgs(t *testing.T) {
 
 func TestTransportUpload(t *testing.T) {
 	rr := &capRunner{}
-	tr := NewTransport(rr, podmanCfg(), config.Podman)
+	tr := quietTransport(rr, podmanCfg(), config.Podman)
 
 	secret := "PRIVATE-KEY-MATERIAL"
 	dest := "/usr/sw/jail/certs/tls-2026-08-03.crt.key"
@@ -235,7 +263,7 @@ func TestTransportUpload(t *testing.T) {
 // metacharacter in a path cannot break out of the `cat >` redirect.
 func TestTransportUploadQuotesDest(t *testing.T) {
 	rr := &capRunner{}
-	tr := NewTransport(rr, dockerCfg(), config.Docker)
+	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	if err := tr.Upload(context.Background(), config.Primary, []byte("x"), "/tmp/a'b"); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
@@ -249,7 +277,7 @@ func TestTransportUploadQuotesDest(t *testing.T) {
 
 func TestTransportCopy(t *testing.T) {
 	rr := &capRunner{}
-	tr := NewTransport(rr, dockerCfg(), config.Docker)
+	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	ctx := context.Background()
 
 	if err := tr.UploadFile(ctx, config.Primary, "local/in.cli", "/usr/sw/jail/cliscripts/.x.cli"); err != nil {
@@ -351,8 +379,8 @@ func TestTransportEchoHidesSEMPConfig(t *testing.T) {
 func TestTransportRefusesWhatContainercliRefuses(t *testing.T) {
 	ctx := context.Background()
 	rr := &capRunner{}
-	tr := NewTransport(rr, dockerCfg(), config.Docker)
-	if err := tr.Run(ctx, config.Primary); err == nil || !strings.Contains(err.Error(), "needs a command") {
+	tr := quietTransport(rr, dockerCfg(), config.Docker)
+	if err := tr.Run(ctx, config.Primary); err == nil || !strings.Contains(err.Error(), "no command to run in the container") {
 		t.Errorf("Run with no command err = %v, want containercli's refusal", err)
 	}
 	if _, err := tr.Output(ctx, config.Primary); err == nil {
@@ -366,11 +394,113 @@ func TestTransportRefusesWhatContainercliRefuses(t *testing.T) {
 	}
 	nameless := dockerCfg()
 	nameless.Docker.Name = ""
-	if err := NewTransport(rr, nameless, config.Docker).Run(ctx, config.Primary, "ls"); err == nil ||
+	if err := quietTransport(rr, nameless, config.Docker).Run(ctx, config.Primary, "ls"); err == nil ||
 		!strings.Contains(err.Error(), "container name") {
 		t.Errorf("Run with no container name err = %v, want containercli's refusal", err)
 	}
 	if len(rr.calls) != 0 {
 		t.Errorf("a refused command must not reach the runner: %+v", rr.calls)
+	}
+}
+
+// quietTransport is NewTransport with no POSIX euid, so a rootless podman transport reads no
+// user session from the machine the test runs on.
+func quietTransport(r runner.Runner, cfg *config.Config, p config.Platform) broker.Transport {
+	t := NewTransport(r, cfg, p).(*containerTransport)
+	t.euid = func() int { return -1 }
+	return t
+}
+
+// TestTransportOutputKeepsStdoutBesideAnError: a command that ran and exited non-zero returns
+// the stdout it wrote beside the error, which the import driver reads to learn why a CLI
+// script stopped (broker.Ops.runDriver). The error is still the error.
+func TestTransportOutputKeepsStdoutBesideAnError(t *testing.T) {
+	rr := &capRunner{out: []byte("chunk 3 FAILED\n"), outErr: exitcode.Exited("docker", 1)}
+	tr := quietTransport(rr, dockerCfg(), config.Docker)
+	out, err := tr.Output(context.Background(), config.Primary, "sh", "driver")
+	if err == nil {
+		t.Fatal("a non-zero exit must be an error")
+	}
+	if string(out) != "chunk 3 FAILED\n" {
+		t.Errorf("stdout beside the error = %q, want what the command wrote", out)
+	}
+}
+
+// TestTransportCarriesTheRootlessSessionInEnv: rootless podman needs the user session
+// variables the environment may lack, and they ride the client's Env on the call, never this
+// process's environment. A session the host cannot give adds none, and an echoed preview
+// reads nothing.
+func TestTransportCarriesTheRootlessSessionInEnv(t *testing.T) {
+	cfg := podmanCfg() // rootless: Rootful is false
+	t.Run("derived variables ride the call", func(t *testing.T) {
+		rr := &capRunner{}
+		tr := NewTransport(rr, cfg, config.Podman).(*containerTransport)
+		tr.host = fakeHostFor(map[string]string{})
+		tr.euid = func() int { return 1000 }
+		if err := tr.Run(context.Background(), config.Primary, "ls"); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		got := rr.last()
+		if got.method != "RunEnv" || !slices.Contains(got.env, "XDG_RUNTIME_DIR=/run/user/1000") ||
+			!slices.Contains(got.env, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus") {
+			t.Errorf("the session variables must ride the call's Env: %+v", got)
+		}
+	})
+	t.Run("a session that cannot be repaired adds none", func(t *testing.T) {
+		rr := &capRunner{}
+		tr := NewTransport(rr, cfg, config.Podman).(*containerTransport)
+		h := fakeHostFor(map[string]string{})
+		tr.host = h
+		tr.euid = func() int { return 1000 }
+		h2 := tr.host
+		h2.Stat = func(string) (fs.FileInfo, error) { return nil, fs.ErrNotExist }
+		tr.host = h2
+		if err := tr.Run(context.Background(), config.Primary, "ls"); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if got := rr.last(); len(got.env) != 0 {
+			t.Errorf("no session, no variables: %+v", got)
+		}
+	})
+	t.Run("a preview reads nothing", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		tr := NewTransport(runner.Echo{W: buf}, cfg, config.Podman).(*containerTransport)
+		tr.host = fakeHostFor(nil)
+		tr.host.Stat = func(string) (fs.FileInfo, error) { t.Error("a preview must not stat"); return nil, nil }
+		tr.euid = func() int { return 1000 }
+		if err := tr.Run(context.Background(), config.Primary, "ls"); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+}
+
+// fakeHostFor is a rootless.Host whose runtime directory exists and whose environment is env.
+func fakeHostFor(env map[string]string) rootless.Host {
+	return rootless.Host{
+		Getenv:   func(k string) string { return env[k] },
+		Stat:     func(string) (fs.FileInfo, error) { return dirInfo{}, nil },
+		ReadFile: func(string) ([]byte, error) { return nil, fs.ErrNotExist },
+		LookupID: func(int) (string, error) { return "solace", nil },
+		Linux:    true,
+	}
+}
+
+// TestTransportOutputUnderEchoIsAPreview: under the Echo runner a read has no answer to give
+// (runner.ErrUnanswered by construction), and the transport lets the preview carry on: the
+// command is echoed, nothing comes back and no error. A failure that is not the preview's is
+// still the caller's.
+func TestTransportOutputUnderEchoIsAPreview(t *testing.T) {
+	buf := &bytes.Buffer{}
+	tr := NewTransport(runner.Echo{W: buf}, dockerCfg(), config.Docker)
+	out, err := tr.Output(context.Background(), config.Primary, "hostname")
+	if err != nil || len(out) != 0 {
+		t.Fatalf("Output over Echo = %q, %v, want nothing and no error", out, err)
+	}
+	if !strings.Contains(buf.String(), "docker exec solace hostname") {
+		t.Errorf("the preview should echo the command:\n%s", buf.String())
+	}
+	rr := &capRunner{outErr: errors.New("boom")}
+	if _, err := quietTransport(rr, dockerCfg(), config.Docker).Output(context.Background(), config.Primary, "x"); err == nil {
+		t.Error("a failure that is not the preview's must be returned")
 	}
 }

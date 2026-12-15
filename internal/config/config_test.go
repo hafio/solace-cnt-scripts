@@ -245,20 +245,21 @@ func TestResolveNodeHA(t *testing.T) {
 }
 
 // TestContainerRuntime: the display command line is built from docker.cli and
-// docker.context, and podman's is always podman.
+// docker.context, and podman's from podman.cli (podman when empty).
 func TestContainerRuntime(t *testing.T) {
 	c := &Config{}
 	c.Docker.Context = "remote"
+	c.Podman.CLI = "/opt/bin/podman"
 	tests := []struct {
 		p    Platform
 		want string
 	}{
 		{Docker, "docker --context remote"}, // docker.cli is empty, which is docker
-		{Podman, "podman"},
+		{Podman, "/opt/bin/podman"},
 		{K8s, ""},
 	}
 	for _, tc := range tests {
-		if got := c.ContainerRuntime(tc.p); got.String() != tc.want {
+		if got := c.ContainerRuntime(tc.p); got != tc.want {
 			t.Errorf("ContainerRuntime(%q) = %q, want %q", tc.p, got, tc.want)
 		}
 	}
@@ -476,7 +477,7 @@ func TestApplyDefaultsDocker(t *testing.T) {
 		t.Errorf("client keys were filled: cli=%q compose=%q context=%q", c.Docker.CLI, c.Docker.Compose,
 			c.Docker.Context)
 	}
-	if got := c.ContainerRuntime(Docker).String(); got != "docker" {
+	if got := c.ContainerRuntime(Docker); got != "docker" {
 		t.Errorf("ContainerRuntime(Docker) = %q, want docker", got)
 	}
 	if c.Docker.ProjectName != DefaultProjectName || c.Docker.Restart != "always" ||
@@ -505,7 +506,7 @@ func TestApplyDefaultsPodmanRootful(t *testing.T) {
 	c.Podman.Rootful = true
 	c.ApplyDefaults(Podman)
 
-	if got := c.ContainerRuntime(Podman).String(); got != "podman" {
+	if got := c.ContainerRuntime(Podman); got != "podman" {
 		t.Errorf("ContainerRuntime(Podman) = %q, want podman", got)
 	}
 	if c.Podman.Restart != "always" || c.Podman.ImagePullPolicy != "missing" {
@@ -2380,7 +2381,7 @@ func TestLoadIgnoresTheOldSecretNameKeys(t *testing.T) {
 		path := writeTempYAML(t, tc.doc)
 		for _, loader := range []struct {
 			name string
-			fn   func(string, Platform, ...string) (*Config, error)
+			fn   func(string, Platform) (*Config, error)
 		}{{"Load", Load}, {"LoadLight", LoadLight}} {
 			c, err := loader.fn(path, K8s)
 			if err != nil {
@@ -2474,7 +2475,7 @@ func TestLoadLightHoldsTheClientKeysAndNames(t *testing.T) {
 		body string
 		key  string
 	}{
-		{K8s, "kubernetes:\n  cli: helm\n", "kubernetes.cli"},
+		{K8s, "kubernetes:\n  cli: sudo\n", "kubernetes.cli"},
 		{K8s, "kubernetes:\n  contextFile: -kubeconfig\n", "kubernetes.contextFile"},
 		{K8s, "kubernetes:\n  context: two words\n", "kubernetes.context"},
 		{K8s, "kubernetes:\n  name: Bad_Name\n", "kubernetes.name"},
@@ -2482,7 +2483,7 @@ func TestLoadLightHoldsTheClientKeysAndNames(t *testing.T) {
 		{K8s, "kubernetes:\n  name: \"\"\n  namespace: \"\"\n", ""},
 		{K8s, "kubernetes:\n  imagePullPolicy: always\n", "kubernetes.imagePullPolicy"},
 		{K8s, "image:\n  name: Solace/Broker\n", "image.name"},
-		{Docker, "docker:\n  cli: podman\n", "docker.cli"},
+		{Docker, "docker:\n  cli: two words\n", "docker.cli"},
 		{Docker, "docker:\n  compose: v2\n", "docker.compose"},
 		{Docker, "docker:\n  context: -ctx\n", "docker.context"},
 		{Docker, "docker:\n  name: Bad_Name\n", "docker.name"},
@@ -2504,21 +2505,27 @@ func TestLoadLightHoldsTheClientKeysAndNames(t *testing.T) {
 	}
 }
 
-// TestLoadLightRunsTheExecGuards: the light check keeps the execution guard over every
-// command line, the kubernetes one included on docker, since a replication passSecret is
-// read with it. A client key outside the light set still cannot reach os/exec unguarded.
-func TestLoadLightRunsTheExecGuards(t *testing.T) {
-	_, err := LoadLight(writeTempYAML(t, "kubernetes:\n  cli: bogus\n"), Docker)
-	if err == nil {
-		t.Fatal("a kubernetes.cli outside the allowlist must fail the light load on docker too")
+// TestLoadLightHoldsTheClientKeys: the light check holds every client key to the module's
+// client rules, the kubernetes one included on docker, since a replication passSecret is read
+// with it. A program is one
+// token: two words are refused on every platform, and any one token is accepted.
+func TestLoadLightHoldsTheClientKeys(t *testing.T) {
+	_, err := LoadLight(writeTempYAML(t, "kubernetes:\n  cli: two words\n"), Docker)
+	if err == nil || !strings.Contains(err.Error(), "kubernetes.cli") {
+		t.Fatalf("a kubernetes.cli of two words must fail the light load on docker too: %v", err)
 	}
-	for _, want := range []string{"kubernetes.cli", "is not a binary this tool runs"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not mention %q", err, want)
-		}
+	if strings.Contains(err.Error(), "two words") {
+		t.Errorf("error %q must not show the value", err)
 	}
-	if strings.Contains(err.Error(), "the env file has") {
-		t.Errorf("the guard refuses this key, not the module: %v", err)
+	_, err = LoadLight(writeTempYAML(t, "podman:\n  rootful: true\n  cli: two words\n"), Podman)
+	if err == nil || !strings.Contains(err.Error(), "podman.cli") {
+		t.Fatalf("a podman.cli of two words must fail the light load: %v", err)
+	}
+	if !strings.Contains(err.Error(), "the env file has") {
+		t.Errorf("podman.cli is a common key, so the module's list names it: %v", err)
+	}
+	if _, err = LoadLight(writeTempYAML(t, "podman:\n  rootful: true\n  cli: /opt/bin/podman\n"), Podman); err != nil {
+		t.Errorf("an absolute program must load: %v", err)
 	}
 }
 

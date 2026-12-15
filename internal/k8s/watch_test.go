@@ -807,8 +807,8 @@ func TestOperatorReleaseDeletesTheOperatorWhenTheEnvFileCoversEveryNamespace(t *
 				deletes = append(deletes, call)
 			}
 		}
-		if len(deletes) != 1 || !eqArgs(deletes[0].args, []string{"delete", "-f", "-", "--ignore-not-found"}) {
-			t.Fatalf("RunInput calls = %+v, want exactly one `delete -f - --ignore-not-found`", deletes)
+		if len(deletes) != 1 || !eqArgs(deletes[0].args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+			t.Fatalf("RunInput calls = %+v, want exactly one `delete -f - --ignore-not-found --timeout=300s`", deletes)
 		}
 		if !strings.Contains(deletes[0].stdin, "kind: Deployment") ||
 			strings.Contains(deletes[0].stdin, "kind: CustomResourceDefinition") {
@@ -853,7 +853,7 @@ func TestOperatorReleasePreviewShowsTheFullDelete(t *testing.T) {
 		t.Fatalf("OperatorRelease under Echo: %v\n%s", err, out.String())
 	}
 	got := out.String()
-	if !strings.Contains(got, "+ kubectl delete -f - --ignore-not-found  <<< (") {
+	if !strings.Contains(got, "+ kubectl delete -f - --ignore-not-found --timeout=300s  <<< (") {
 		t.Errorf("the preview should show the operator delete:\n%s", got)
 	}
 	for _, never := range []string{"set env", "nothing to remove"} {

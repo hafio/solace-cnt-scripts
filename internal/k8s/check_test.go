@@ -3,13 +3,19 @@ package k8s
 import (
 	"bytes"
 	"context"
-	"errors"
 	"strings"
 	"testing"
 )
 
 // errFake is a stand-in cluster error shared by the check/prep tests.
-var errFake = errors.New("connection refused")
+var errFake error = exitFailure{"connection refused"}
+
+// exitFailure is a command that ran and exited 1, which is what the runner reports for a
+// kubectl that fails; an error without an exit status reads as a command that never started.
+type exitFailure struct{ msg string }
+
+func (e exitFailure) Error() string { return e.msg }
+func (exitFailure) ExitCode() int   { return 1 }
 
 func TestReachable(t *testing.T) {
 	t.Run("reachable", func(t *testing.T) {

@@ -573,8 +573,9 @@ func TestConvertBashPlumbingIsSilent(t *testing.T) {
 
 // TestConvertKubeMapsToKubernetesClientKeys is the KUBE table of answer 7A. KUBE was
 // expanded unquoted by bash, so it could carry a whole profile; the schema now has three
-// keys, and only the shapes that fit them convert: oc, or kubectl with --kubeconfig and
-// --context in either spelling. Anything else becomes cli: kubectl with a warning that
+// keys, and only the shapes that fit them convert: any single program the client rules take
+// (oc, a path to kubectl), with --kubeconfig and --context in either spelling. A wrapper
+// (two words, or sudo) or another flag becomes cli: kubectl with a warning that
 // names the KUBE value (a command line from the operator's own file, not a secret).
 func TestConvertKubeMapsToKubernetesClientKeys(t *testing.T) {
 	cases := []struct {
@@ -591,7 +592,9 @@ func TestConvertKubeMapsToKubernetesClientKeys(t *testing.T) {
 		{"both flags", "kubectl --kubeconfig /tmp/kc --context prod", "kubectl", "/tmp/kc", "prod", false},
 		{"oc with a kubeconfig", "oc --kubeconfig /tmp/kc", "oc", "/tmp/kc", "", false},
 		{"wrapper", "microk8s kubectl", "kubectl", "", "", true},
-		{"absolute path", "/usr/local/bin/kubectl", "kubectl", "", "", true},
+		{"absolute path", "/usr/local/bin/kubectl", "/usr/local/bin/kubectl", "", "", false},
+		{"absolute path with a context", "/opt/bin/oc --context prod", "/opt/bin/oc", "", "prod", false},
+		{"a privilege-escalation wrapper", "sudo kubectl", "kubectl", "", "", true},
 		{"another flag", "kubectl --namespace x", "kubectl", "", "", true},
 		{"flag with no value", "kubectl --kubeconfig", "kubectl", "", "", true},
 		{"repeated flag", "kubectl --kubeconfig a --kubeconfig b", "kubectl", "", "", true},
@@ -1407,10 +1410,10 @@ func TestConvertOperatorImage(t *testing.T) {
 }
 
 // TestConvertContainerRuntime covers CONTAINER_RUNTIME, which named the engine binary.
-// docker.cli takes only docker, and podman's engine is always podman, so the one value
-// that has a key is docker on docker; anything else is dropped with a warning naming the
-// variable, its value and the platform, and a value that is the platform's own says
-// nothing.
+// docker.cli and podman.cli take any single program, so a value that is one is written as
+// the platform's cli; the other engine's name, a value of two words and a privilege-escalation
+// wrapper are dropped with a warning naming the variable, its value and the platform, and an
+// unset value says nothing.
 func TestConvertContainerRuntime(t *testing.T) {
 	for _, tc := range []struct {
 		name, runtime string
@@ -1420,8 +1423,11 @@ func TestConvertContainerRuntime(t *testing.T) {
 	}{
 		{"docker on docker", "docker", config.Docker, "docker", false},
 		{"podman on docker", "podman", config.Docker, "", true},
-		{"other binary on docker", "nerdctl", config.Docker, "", true},
-		{"podman on podman", "podman", config.Podman, "", false},
+		{"other binary on docker", "nerdctl", config.Docker, "nerdctl", false},
+		{"absolute path on docker", "/opt/bin/docker", config.Docker, "/opt/bin/docker", false},
+		{"two words on docker", "docker --debug", config.Docker, "", true},
+		{"a wrapper on docker", "sudo", config.Docker, "", true},
+		{"podman on podman", "podman", config.Podman, "podman", false},
 		{"docker on podman", "docker", config.Podman, "", true},
 		{"unset", "", config.Docker, "", false},
 	} {
@@ -1432,14 +1438,18 @@ func TestConvertContainerRuntime(t *testing.T) {
 			}
 			res := convertOK(t, src, tc.p)
 			c := strictDecode(t, res.YAML)
-			if c.Docker.CLI != tc.cli {
-				t.Errorf("docker.cli = %q, want %q", c.Docker.CLI, tc.cli)
+			got := c.Docker.CLI
+			if tc.p == config.Podman {
+				got = c.Podman.CLI
+			}
+			if got != tc.cli {
+				t.Errorf("%s.cli = %q, want %q", tc.p, got, tc.cli)
 			}
 			if got := hasWarning(res.Warnings, "CONTAINER_RUNTIME="); got != tc.warn {
 				t.Errorf("warned = %v, want %v: %v", got, tc.warn, res.Warnings)
 			}
-			if tc.warn && (!hasWarning(res.Warnings, tc.runtime) || !hasWarning(res.Warnings, "has no "+string(tc.p)+" key")) {
-				t.Errorf("the warning should name the value and the platform key: %v", res.Warnings)
+			if tc.warn && (!hasWarning(res.Warnings, tc.runtime) || !hasWarning(res.Warnings, string(tc.p))) {
+				t.Errorf("the warning should name the value and the platform: %v", res.Warnings)
 			}
 			if hasWarning(res.Warnings, "no YAML equivalent") {
 				t.Errorf("CONTAINER_RUNTIME was read, so it must not be reported unmapped: %v", res.Warnings)

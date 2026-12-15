@@ -2,11 +2,10 @@ package k8s
 
 import (
 	"context"
+	"errors"
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
-
-	"solace/internal/engine"
 )
 
 // Preflight is the read-only probe every mutating operation runs first. It asks the
@@ -55,29 +54,30 @@ func (c *Cluster) PreflightAll(ctx context.Context, probes ...rbac.Probe) error 
 
 func (c *Cluster) preflightOne(ctx context.Context, p rbac.Probe) error {
 	p = c.scope(p)
-	cmd, err := c.canICmd(p)
+	kc, err := c.Kube()
 	if err != nil {
 		return err
 	}
 	if c.isEcho() {
 		// Echo the probe so a preview still shows it, then skip the assertion --
 		// the Echo runner answers nothing, and there is no cluster to answer.
-		if err := engine.Run(ctx, c.R, cmd); err != nil {
+		if _, err := rbac.Run(ctx, kc, p); err != nil && !errors.Is(err, runner.ErrUnanswered) {
 			return err
 		}
 		c.report().KVRow(reportKeyWidth, "permission", "skipped (preview)")
 		return nil
 	}
-	// stdout alone is the verdict, and stderr already reached the terminal as it
-	// arrived, so rbac.Check is given none. A refusal is a *rbac.RefusedError.
-	out, err := engine.Output(ctx, c.R, cmd)
-	return rbac.Check(p, string(out), "", err)
+	// rbac.Run reads the verdict from stdout and words every outcome: nil for yes, a
+	// *rbac.RefusedError (also runner.ErrRefused) for no, and an unanswered error with the
+	// login hint for a probe nothing answered.
+	_, err = rbac.Run(ctx, kc, p)
+	return err
 }
 
 // scope puts the broker namespace on a probe for a namespaced resource that names none,
 // so the refusal names the namespace asked about rather than "the current namespace".
 // A cluster-scoped resource and an AllNamespaces question stay cluster-wide, which
-// rbac.CanI turns into --all-namespaces.
+// rbac.Run turns into --all-namespaces.
 func (c *Cluster) scope(p rbac.Probe) rbac.Probe {
 	if p.Namespace == "" && !p.AllNamespaces && !rbac.ClusterScoped(p.Resource) {
 		p.Namespace = c.ns()
@@ -85,39 +85,32 @@ func (c *Cluster) scope(p rbac.Probe) rbac.Probe {
 	return p
 }
 
-// canICmd is the `auth can-i` command for a probe already scoped, over the guarded
-// cluster CLI.
-func (c *Cluster) canICmd(p rbac.Probe) (runner.Cmd, error) {
-	base, err := c.base()
-	if err != nil {
-		return runner.Cmd{}, err
-	}
-	return rbac.CanI(base, p), nil
-}
-
 // canI asks one permission question WITHOUT failing on the answer, for a caller choosing
 // between two paths rather than refusing to start: whether to offer a removal at all,
 // whether a report row that could not be read was refused or broken. allowed is the
 // verdict; answered is false when there was none to read -- an expired login, an
 // unreachable server, a reply that was neither yes nor no -- which every caller must treat
-// as unknown, never as either answer (rbac.Verdict).
+// as unknown, never as either answer (a runner.ErrUnanswered or any other failure of rbac.Run).
 //
 // Under the Echo runner it echoes the probe and answers yes, exactly as preflightOne
 // passes, so a preview shows the question and then takes the path a permitted run takes.
 func (c *Cluster) canI(ctx context.Context, p rbac.Probe) (allowed, answered bool) {
 	p = c.scope(p)
-	cmd, err := c.canICmd(p)
+	kc, err := c.Kube()
 	if err != nil {
 		return false, false
 	}
+	_, err = rbac.Run(ctx, kc, p)
 	if c.isEcho() {
-		if err := engine.Run(ctx, c.R, cmd); err != nil {
-			return false, false
-		}
-		return true, true
+		return true, !errors.Is(err, runner.ErrNotStarted)
 	}
-	out, err := engine.Output(ctx, c.R, cmd)
-	return rbac.Verdict(string(out), err)
+	switch {
+	case err == nil:
+		return true, true
+	case errors.Is(err, runner.ErrRefused):
+		return false, true
+	}
+	return false, false
 }
 
 // brokerResource is the CRD the operator reconciles -- the thing every broker

@@ -29,14 +29,14 @@ func TestPreflightRefusalIsARefusedError(t *testing.T) {
 	}{
 		{"namespaced refusal", &recRunner{canI: "no"}, rbac.Probe{Verb: "create", Resource: "secrets"},
 			true, []string{`not allowed to create secrets in namespace "solace"`, "a role binding granting"}, "cluster role binding"},
-		{"reasoned refusal with kubectl's exit status", &recRunner{canI: "no - RBAC: access denied", canIErr: errors.New("exit status 1")},
+		{"reasoned refusal with kubectl's exit status", &recRunner{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}},
 			rbac.Probe{Verb: "create", Resource: "secrets"}, true, []string{"not allowed to create secrets"}, "log in or select"},
 		{"cluster-scoped refusal", &recRunner{canI: "no"}, rbac.Probe{Verb: "delete", Resource: "namespaces"},
 			true, []string{"not allowed to delete namespaces in the cluster", "a cluster role binding granting"}, ""},
 		{"cluster-wide question about a namespaced kind", &recRunner{canI: "no"},
 			rbac.Probe{Verb: "list", Resource: brokerResource, AllNamespaces: true},
 			true, []string{"in the cluster", "a cluster role binding granting list"}, ""},
-		{"no answer at all", &recRunner{canIErr: errors.New("connection refused")}, rbac.Probe{Verb: "create", Resource: "secrets"},
+		{"no answer at all", &recRunner{canIErr: errFake}, rbac.Probe{Verb: "create", Resource: "secrets"},
 			false, []string{"cannot check permission", "log in or select a working context first"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,11 +64,7 @@ func TestPreflightRefusalIsARefusedError(t *testing.T) {
 // the broker namespace when p is namespaced and names none, as every probe is.
 func canIArgs(t *testing.T, c *Cluster, p rbac.Probe) []string {
 	t.Helper()
-	cmd, err := c.canICmd(c.scope(p))
-	if err != nil {
-		t.Fatalf("canICmd: %v", err)
-	}
-	return cmd.Argv[1:]
+	return rbac.CanI(nil, c.scope(p)).Argv
 }
 
 // TestCanIAnswersWithoutFailing: canI is the path chooser, so it never errors -- it says
@@ -85,8 +81,8 @@ func TestCanIAnswersWithoutFailing(t *testing.T) {
 		{"yes", &recRunner{}, true, true},
 		{"warned yes", &recRunner{canI: "Warning: a\nyes"}, true, true},
 		{"no", &recRunner{canI: "no"}, false, true},
-		{"reasoned no", &recRunner{canI: "no - RBAC: access denied", canIErr: errors.New("exit status 1")}, false, true},
-		{"error with no verdict", &recRunner{canIErr: errors.New("connection refused")}, false, false},
+		{"reasoned no", &recRunner{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}, false, true},
+		{"error with no verdict", &recRunner{canIErr: errFake}, false, false},
 		{"unreadable", &recRunner{canI: "maybe"}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,15 +115,17 @@ func TestCanIIsPermittedUnderEcho(t *testing.T) {
 	}
 }
 
-// TestCanIUnderEchoStillHonoursTheExecutionGuard: a preview answers yes only for a probe it
-// could echo. A cluster command nobody approved is refused before argv is built, so the
-// question was never asked -- unanswered, never a yes -- and nothing is echoed.
-func TestCanIUnderEchoStillHonoursTheExecutionGuard(t *testing.T) {
+// TestCanIUnderEchoStillHonoursTheClientsRefusal: a preview answers yes only for a probe it
+// could echo. A kubernetes.cli the client refuses means the question was never asked --
+// unanswered, never a yes -- and nothing is echoed.
+func TestCanIUnderEchoStillHonoursTheClientsRefusal(t *testing.T) {
 	var out strings.Builder
-	c := NewCluster(runner.Echo{W: &out}, unapprovedCfg(), nil, &out)
+	cfg := haCfg()
+	cfg.K8s.CLI = "two words"
+	c := NewCluster(runner.Echo{W: &out}, cfg, nil, &out)
 	allowed, answered := c.canI(context.Background(), rbac.Probe{Verb: "delete", Resource: "namespaces"})
 	if allowed || answered {
-		t.Errorf("canI under Echo with an unapproved command = (%v, %v), want (false, false)", allowed, answered)
+		t.Errorf("canI under Echo with a refused command = (%v, %v), want (false, false)", allowed, answered)
 	}
 	if out.Len() != 0 {
 		t.Errorf("a refused command must echo nothing, got:\n%s", out.String())

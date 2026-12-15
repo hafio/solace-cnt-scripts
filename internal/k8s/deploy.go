@@ -11,7 +11,6 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
-	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/render"
 )
@@ -59,7 +58,7 @@ func (c *Cluster) DeployBroker(ctx context.Context, keepYAML bool) error {
 // of the confirmation -- readiness is NOT waited on, because the operator reconciles
 // asynchronously and `broker status` is the command for watching that.
 //
-// A read-back the cluster REFUSES (kube.Forbidden on kubectl's own words) is a warning, not
+// A read-back the cluster REFUSES (kube.IsForbidden) is a warning, not
 // a failure: the apply was accepted, and an identity that may create the broker but not get
 // it cannot confirm it. Every other failure to read it back keeps its error.
 //
@@ -74,10 +73,8 @@ func (c *Cluster) DeployBroker(ctx context.Context, keepYAML bool) error {
 // nobody answered -- which is true of every silent runner, not just runner.Echo.
 func (c *Cluster) ConfirmBrokerApplied(ctx context.Context) error {
 	name := c.Cfg.K8s.Name
-	raw, stderr, err := c.outTeeKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: c.ns(), Output: "json"}, brokerResource, name)
-	})
-	if err != nil && kube.Forbidden(stderr) {
+	raw, err := c.getRaw(ctx, getRead{kube.GetOptions{Namespace: c.ns()}, []string{brokerResource, name}})
+	if err != nil && kube.IsForbidden(err) {
 		c.progress().Warn("broker %q was applied in namespace %q, but this identity may not read it back to "+
 			"confirm (get on %s)", name, c.ns(), brokerResource)
 		return nil
@@ -195,7 +192,7 @@ func (c *Cluster) DeleteBroker(ctx context.Context, purge bool) error {
 		return err
 	}
 	c.logf("deleting broker %s in %s", c.Cfg.K8s.Name, c.ns())
-	if err := c.deleteStdin(ctx, refs); err != nil {
+	if err := c.deleteManifest(ctx, refs, false); err != nil {
 		return err
 	}
 	if !purge {
@@ -223,7 +220,7 @@ func (c *Cluster) DeleteBroker(ctx context.Context, purge bool) error {
 		}
 		pvc := pvcName(c.Cfg, role)
 		c.logf("deleting PVC %s", pvc)
-		if err := c.kubectl(ctx, "delete", "pvc", pvc, "-n", c.ns(), "--ignore-not-found"); err != nil {
+		if err := c.deleteNamed(ctx, "pvc", pvc); err != nil {
 			// Logged per PVC as it happens, so the operator sees each failure even
 			// though the loop keeps going to give every role a chance to delete.
 			c.progress().Warn("could not delete PVC %s: %v", pvc, err)

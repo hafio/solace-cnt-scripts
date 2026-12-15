@@ -5,8 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
 	"solace/internal/config"
@@ -423,7 +424,7 @@ func TestCompletionNeverReadsTheEnvFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
 	for _, args := range [][]string{
 		{"--env", missing, "broker", "logs", ""},
-		{"--env", missing, "broker", "status", "--allow-command", ""},
+		{"--env", missing, "broker", "status", "--pod", ""},
 		{"--env", missing, ""},
 	} {
 		if _, directive := runComplete(t, args...); directive == "" {
@@ -530,7 +531,7 @@ func TestPlatformOpsCoversEveryPlatform(t *testing.T) {
 func TestLogOptionsBuildsOneSetForBothPlatforms(t *testing.T) {
 	// Nothing set means nothing asked for: `logs broker` prints a snapshot and exits,
 	// which is the behaviour change from the old hard-coded follow.
-	if got, err := logOptions(&App{}); err != nil || got != (kube.LogOptions{}) {
+	if got, err := logOptions(&App{}); err != nil || got != (runner.LogOptions{}) {
 		t.Errorf("logOptions with no flags = %+v, %v; want the zero options", got, err)
 	}
 
@@ -541,9 +542,23 @@ func TestLogOptionsBuildsOneSetForBothPlatforms(t *testing.T) {
 	}
 	// --since is canonicalised, not passed through: `90m` became `1h30m0s`, so what
 	// reaches an argv is a string time.Duration produced.
-	want := kube.LogOptions{Follow: true, Tail: "100", Since: "1h30m0s", Timestamps: true}
+	want := runner.LogOptions{Follow: true, Tail: 100, Since: 90 * time.Minute, Timestamps: true}
 	if got != want {
 		t.Errorf("logOptions = %+v, want %+v", got, want)
+	}
+
+	// --tail 0 is the from-now request (a Tail of 0 would ask for every line), `all` is every
+	// line, and anything else that is not a count is a usage error.
+	if o, err := logOptions(&App{tail: "0"}); err != nil || !o.FromNow || o.Tail != 0 {
+		t.Errorf("logOptions(--tail 0) = %+v, %v; want FromNow", o, err)
+	}
+	if o, err := logOptions(&App{tail: "all"}); err != nil || o != (runner.LogOptions{}) {
+		t.Errorf("logOptions(--tail all) = %+v, %v; want every line", o, err)
+	}
+	for _, bad := range []string{"many", "-5"} {
+		if _, err := logOptions(&App{tail: bad}); err == nil {
+			t.Errorf("--tail %q must be refused", bad)
+		}
 	}
 
 	// A bad duration fails here, before any argv is built.

@@ -140,8 +140,7 @@ func checkFlagPlatforms(cmd *cobra.Command, p config.Platform) error {
 // One mechanism instead of two, and the message names the flag the operator actually
 // typed.
 
-// wireExec installs the shared pre-run on a runnable command and gives it the
-// --allow-command escape hatch.
+// wireExec installs the shared pre-run on a runnable command.
 //
 // It is per-command rather than inherited from a parent because cobra runs the
 // nearest ancestor's PersistentPreRunE, and the nearest ancestor of the hidden
@@ -149,7 +148,6 @@ func checkFlagPlatforms(cmd *cobra.Command, p config.Platform) error {
 // TAB press. A non-inherited PreRunE on the leaf itself is never in __complete's
 // ancestry, so completion stays inert (completion.go).
 func wireExec(app *App, c *cobra.Command) *cobra.Command {
-	addAllowCommandFlag(c, app)
 	c.PreRunE = func(cmd *cobra.Command, _ []string) error { return prepare(app, cmd) }
 	return c
 }
@@ -158,10 +156,9 @@ func wireExec(app *App, c *cobra.Command) *cobra.Command {
 // the flags make sense on their own, a platform is settled, the command and its
 // flags apply to that platform, and only then is the env file loaded.
 //
-// The order is deliberate. The check that needs nothing but the command line runs
+// The order is deliberate. The checks that need nothing but the command line run
 // first, so a plain misuse is reported as itself rather than behind whatever the
-// env file happens to be wrong about -- `--allow-command` on a render-only command
-// is a usage error whether or not an env file even exists.
+// env file happens to be wrong about.
 //
 // EVERY failure here exits 2 (exit.go), which is why the two calls that reach other
 // packages are marked in one place rather than at each of their own return
@@ -170,9 +167,6 @@ func wireExec(app *App, c *cobra.Command) *cobra.Command {
 // several, or the command line disagreed with what it does say. In each case a
 // different invocation is what fixes it, and retrying the same one cannot.
 func prepare(app *App, cmd *cobra.Command) error {
-	if err := checkAllowCommand(cmd, app); err != nil {
-		return err
-	}
 	p, err := resolvePlatform(app)
 	if err != nil {
 		return exitcode.AsUsage(err)
@@ -194,9 +188,9 @@ func prepare(app *App, cmd *cobra.Command) error {
 	// command passes through here, including the fifteen that reach the broker over
 	// `podman exec` and never build a container.Manager at all.
 	//
-	// Render-only commands are exempt through the same annotation that exempts them
-	// from --allow-command: `broker generate` touches no host, and a file has to
-	// render the same artifact from any account and any OS.
+	// Render-only commands are exempt through the renderOnly annotation: `broker
+	// generate` touches no host, and a file has to render the same artifact from any
+	// account and any OS.
 	if !app.willExecute(cmd) {
 		return nil
 	}

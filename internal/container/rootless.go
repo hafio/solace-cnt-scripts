@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
@@ -86,7 +85,7 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 	r := m.report()
 	// Resolved once: two rows hand an administrator a command naming this account,
 	// and both must name it literally rather than as a substitution.
-	user := m.hostUserName(ctx, euid)
+	user := m.hostUserName(euid)
 	var errs []error
 	sessionErr := m.ensureUserSession(ctx)
 	if sessionErr != nil {
@@ -131,19 +130,21 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 // meant it. Only an empty variable is filled, and the report says which half came
 // from where.
 //
-// The existence probe is `sh -c 'test -d "$0"' <dir>` through the runner, so it asks
-// the host the runner reaches. Exit status 1 is "no such directory"; any other
-// failure is a probe that could not run, which UserSession reports as such rather
-// than as a missing directory.
+// The existence read is the Host's (rootless.Host.UserSession), a stat of this process's
+// own host, so it needs no child. A path that does not exist is a missing directory; any
+// other failure is a probe that could not run, which UserSession reports as such.
 //
-// The mechanism is os.Setenv through a seam, not Cmd.Env: every holder but the compose
-// manager wraps its runner in engine.NoEnv so that putting a value in a child's
-// environment stays the compose-secrets path alone. Neither of these is a secret,
-// and routing them through Cmd.Env would reopen the door that wrapper exists to close.
+// The variables are NOT set in this process: they ride the Env of the podman, systemd and
+// engine clients (sessionEnv), so no os.Setenv and no global state. Only the ones the
+// environment did not already hold are carried. Every holder but the compose manager wraps
+// its runner in engine.NoEnv so that putting a value in a child's environment stays the
+// compose-secrets path alone; the Manager is the holder whose runner is raw, and neither
+// of these is a secret.
 //
 // It is memoised because every systemctl call funnels through it, and it must
 // probe once per run rather than once per command.
 func (m *Manager) ensureUserSession(ctx context.Context) error {
+	_ = ctx
 	if m.sessionOnce {
 		return m.sessionErr
 	}
@@ -155,30 +156,12 @@ func (m *Manager) ensureUserSession(ctx context.Context) error {
 	if euid < 0 {
 		return nil
 	}
-
-	isDir := func(dir string) (bool, error) {
-		_, err := engine.Output(ctx, m.R, runner.Cmd{Argv: []string{"sh", "-c", `test -d "$0"`, dir}})
-		if err == nil {
-			return true, nil
-		}
-		var st interface{ ExitCode() int }
-		if errors.As(err, &st) && st.ExitCode() == 1 {
-			return false, nil
-		}
-		return false, err
-	}
-	session, err := rootless.UserSession(euid, m.Getenv, isDir)
+	session, err := m.Host.UserSession(euid)
 	if err != nil {
 		m.sessionErr = err
 		return m.sessionErr
 	}
-	for _, kv := range session.Env() {
-		key, value, _ := strings.Cut(kv, "=")
-		if err := m.Setenv(key, value); err != nil {
-			m.sessionErr = fmt.Errorf("setting %s=%s: %w", key, value, err)
-			return m.sessionErr
-		}
-	}
+	m.sessionEnv = session.Env()
 	m.sessionDesc = session.String()
 	return nil
 }
@@ -200,24 +183,23 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 		m.progress().Info("id mapping: podman.runAs %q names accounts rather than numeric ids, so its subuid/subgid range is not checked", runUser)
 		return nil
 	}
-	rt, err := m.runtime()
+	pc, err := m.podmanClient(ctx)
 	if err != nil {
 		return err
 	}
-	base := rt.Argv()
+	maps, _, err := pc.IDMap(ctx)
+	if err != nil {
+		r.Fail("id mapping: cannot read this user's subuid/subgid ranges from `podman info`")
+		return fmt.Errorf("reading the subuid/subgid ranges from `podman info` (--format .Host.IDMappings): %w", err)
+	}
 	for _, k := range []struct {
-		file, field string
-		gid         bool
-		id          int
+		file string
+		out  string
+		id   int
 	}{
-		{"subuid", "UIDMap", false, uid},
-		{"subgid", "GIDMap", true, gid},
+		{"subuid", maps.UID, uid},
+		{"subgid", maps.GID, gid},
 	} {
-		out, err := engine.Output(ctx, m.R, podman.IDMap(base, k.gid))
-		if err != nil {
-			r.Fail("id mapping: cannot read this user's %s range from `podman info`", k.file)
-			return fmt.Errorf("reading the %s range from `podman info` (--format .Host.IDMappings.%s): %w", k.file, k.field, err)
-		}
 		// This process already runs as the account the container will use, so an
 		// empty list is an answer about THAT account and not a gap in what was
 		// asked. `{{range}}` over an absent mapping yields nothing without erroring,
@@ -226,14 +208,14 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 		// account arrives in. Reported, not skipped: podman then maps only uid 0, so
 		// every non-zero podman.runAs is unusable and the reason is invisible. Id 0
 		// always passes (rootless.CheckIDMap): it is the invoking user itself.
-		if err := rootless.CheckIDMap(string(out), k.file, k.id, "podman.runAs", runUser); err != nil {
-			ranges := strings.TrimSpace(string(out))
+		if err := rootless.CheckIDMap(k.out, k.file, k.id, "podman.runAs", runUser); err != nil {
+			ranges := strings.TrimSpace(k.out)
 			if ranges == "" {
 				r.Fail("id mapping: this user has no %s allocation at all", k.file)
 			} else {
 				r.Fail("id mapping: %s %d is outside this user's %s ranges (%s)", k.file, k.id, k.file, ranges)
 			}
-			return m.idMappingErr(ctx, user, k.id, err)
+			return m.idMappingErr(user, k.id, err)
 		}
 	}
 	r.OK("id mapping: podman.runAs %s is inside this user's subuid/subgid ranges", runUser)
@@ -250,8 +232,8 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 // to whoever ends up running it. The range has to reach the id itself, so the count
 // is id+1 -- a uid of 1000 needs 1001, which is why the rootless default is a low id
 // rather than the image's own 1000001 (that would need 1000002).
-func (m *Manager) idMappingErr(ctx context.Context, user string, id int, diagnosis error) error {
-	start, end, computed := m.suggestSubIDRange(ctx, id+1)
+func (m *Manager) idMappingErr(user string, id int, diagnosis error) error {
+	start, end, computed := m.suggestSubIDRange(id + 1)
 	// The reasoning behind the range, the accounts that arrive without one, and the
 	// podman.runAs: "0:0" alternative are all in docs/operations.md. An error says what to
 	// run, not why.
@@ -265,31 +247,30 @@ func (m *Manager) idMappingErr(ctx context.Context, user string, id int, diagnos
 // create one.
 //
 // Both files are world-readable, so this needs no privilege even though applying the
-// result does. A read that fails is reported as such by the caller rather than being
+// result does; they are read through the shared Host (rootless.Host.SubIDs), no child
+// process. A read that fails is reported as such by the caller rather than being
 // passed off as a computed answer -- the fallback is a convention, and saying so is
 // what lets an administrator know to check it by hand.
 //
 // It cannot see ranges served by SSSD rather than the files (the `subid: sss` route),
 // so on a host configured that way the proposal is still worth checking.
-func (m *Manager) suggestSubIDRange(ctx context.Context, need int) (start, end int, computed bool) {
-	out, err := engine.Output(ctx, m.R,
-		runner.Cmd{Argv: []string{"sh", "-c", "cat /etc/subuid /etc/subgid 2>/dev/null"}})
-	if err != nil {
+func (m *Manager) suggestSubIDRange(need int) (start, end int, computed bool) {
+	ids := m.Host.SubIDs()
+	if !ids.Readable {
 		start, end = rootless.NextFreeRange("", need)
 		return start, end, false
 	}
-	start, end = rootless.NextFreeRange(string(out), need)
+	start, end = rootless.NextFreeRange(ids.Subuid+"\n"+ids.Subgid, need)
 	return start, end, true
 }
 
 // hostUserName resolves the account this process runs as, for the commands handed to
-// an administrator. `id -un` rather than os/user, because its pure-Go fallback reads
-// /etc/passwd and would miss exactly the directory accounts most likely to be here.
-// The numeric uid is a usable fallback: usermod accepts it too.
-func (m *Manager) hostUserName(ctx context.Context, euid int) string {
-	out, err := engine.Output(ctx, m.R, runner.Cmd{Argv: []string{"id", "-un"}})
-	if name := strings.TrimSpace(string(out)); err == nil && name != "" {
-		return name
+// an administrator, through the shared Host (rootless.Host.Login: the account database's
+// name, else $LOGNAME, then $USER, each held to a login grammar). The numeric uid is a
+// usable fallback: usermod accepts it too.
+func (m *Manager) hostUserName(euid int) string {
+	if l := m.Host.Login(euid); l.Name != "" {
+		return l.Name
 	}
 	return strconv.Itoa(euid)
 }
@@ -337,16 +318,20 @@ func runUserIDs(runUser string) (uid, gid int, numeric bool) {
 // address.
 func (m *Manager) ensureLinger(ctx context.Context, euid int, user string, fix bool) error {
 	r := m.report()
-	out, err := engine.Output(ctx, m.R, systemd.ShowLinger(euid))
+	sc, err := m.systemdClient(ctx)
+	if err != nil {
+		r.Fail("linger: cannot read this user's linger state from loginctl")
+		return err
+	}
+	state, _, err := sc.Linger(ctx, euid)
 	if err != nil {
 		r.Fail("linger: cannot read this user's linger state from loginctl")
 		return fmt.Errorf("cannot read this user's linger state (`loginctl show-user %d --property=Linger`): %w\n"+
 			"  podman quadlets are systemd units, so a host whose logind does not answer cannot run this deployment",
 			euid, err)
 	}
-	// `Linger=yes` / `Linger=no`; anything else means a logind that answered in a
-	// shape this does not read, which is reported rather than assumed good.
-	state := systemd.ParseLinger(string(out))
+	// `yes` / `no`; anything else means a logind that answered in a shape this does not
+	// read, which is reported rather than assumed good.
 	if state == "yes" {
 		r.OK("linger: enabled for uid %d", euid)
 		return nil
@@ -361,7 +346,7 @@ func (m *Manager) ensureLinger(ctx context.Context, euid int, user string, fix b
 	// No username argument: this enables it for the invoking user, which is the
 	// variant that needs no privilege. Naming a user would be the one that does.
 	m.logf("enabling linger for uid %d, so its user units survive logout and start at boot", euid)
-	if err := engine.Run(ctx, m.R, systemd.EnableLinger()); err != nil {
+	if _, err := sc.EnableLinger(ctx); err != nil {
 		r.Fail("linger: could not enable it for uid %d", euid)
 		// polkit normally grants this for your own account, so a refusal means an
 		// inactive session or a tightened set-self-linger -- either way what is left
@@ -381,7 +366,11 @@ func (m *Manager) ensureLinger(ctx context.Context, euid int, user string, fix b
 // leaves an orphan unit behind and breaks Preflight's "nothing happened" promise.
 func (m *Manager) checkUserSystemd(ctx context.Context) error {
 	r := m.report()
-	out, err := m.systemctlOutput(ctx, systemd.Systemctl(m.systemctlUser(), "show", "--property=Version"))
+	sc, err := m.systemdClient(ctx)
+	var props map[string]string
+	if err == nil {
+		props, _, err = sc.Show(ctx, "", systemd.ShowOptions{}, "Version")
+	}
 	if err != nil {
 		r.Fail("user systemd: the user instance does not answer")
 		return fmt.Errorf("this user's systemd instance does not answer (`systemctl --user show --property=Version`): %w\n"+
@@ -390,7 +379,7 @@ func (m *Manager) checkUserSystemd(ctx context.Context) error {
 			"survive logout (`loginctl enable-linger`) -- do NOT use sudo, a rootless deployment runs as this user",
 			err)
 	}
-	r.OK("user systemd: answering (%s)", strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "Version=")))
+	r.OK("user systemd: answering (%s)", strings.TrimSpace(props["Version"]))
 	return nil
 }
 
@@ -436,7 +425,12 @@ func (m *Manager) namespaceWritable(ctx context.Context, dir string) bool {
 	if !m.rootlessPodman() {
 		return false
 	}
-	return m.run(ctx, "unshare", "sh", "-c", `test -w "$0"`, dir) == nil
+	pc, err := m.podmanClient(ctx)
+	if err != nil {
+		return false
+	}
+	_, err = pc.Unshare(ctx, "sh", "-c", `test -w "$0"`, dir)
+	return err == nil
 }
 
 // dataDirHint is what a failed mkdir/chown adds to the engine's own message. The

@@ -232,7 +232,8 @@ redundancy:
 #                                   # `configure data-replication` needs none of it
 #       kubernetes:                 # the same three client keys as the kubernetes
 #                                   # section: carry the mate's cluster here
-#         # cli: kubectl            # kubectl (the default) or oc, found on PATH
+#         # cli: kubectl            # the program: kubectl (the default), oc, or any other
+#                                   # single program (a bare name or an absolute path)
 #         # contextFile: ~/.kube/sg # the mate's kubeconfig file
 #         context: sg               # a context of that file
 #         namespace: solace-sg
@@ -277,9 +278,12 @@ redundancy:
 # prompt. An empty section still counts -- `docker: {}` is enough. All three appear here
 # only so every key has one place to look it up.
 kubernetes:
-  # cli: kubectl                    # the cluster CLI: kubectl (the default) or oc, found
-                                    # on PATH. A wrapper such as `microk8s kubectl` has
-                                    # no key: put a kubectl on PATH that runs it
+  # cli: kubectl                    # the cluster program: kubectl (the default), oc, or
+                                    # any other single program, a bare name found on PATH
+                                    # or an absolute path. It is run directly, never
+                                    # through a shell, and said aloud when it is not
+                                    # kubectl. A wrapper such as `microk8s kubectl` is
+                                    # two words: put a program on PATH that runs it
   # contextFile: ~/.kube/dev        # the kubeconfig file (--kubeconfig); a leading ~
                                     # expands to the home directory of the user RUNNING
                                     # this tool
@@ -444,7 +448,9 @@ kubernetes:
   # operator runs its own probes and gates traffic on them.
 
 docker:
-  # cli: docker                     # the engine program: docker, found on PATH
+  # cli: docker                     # the engine program: docker (the default) or any
+                                    # other single program, a bare name found on PATH or
+                                    # an absolute path; said aloud when it is not docker
   # compose: plugin                 # plugin (`docker compose`, the default) or
                                     # standalone (the v1 `docker-compose` binary)
   # context: remote-host            # the docker context every command runs against
@@ -509,6 +515,10 @@ docker:
                                     # TLS) for its mate
 
 podman:
+  # cli: podman                     # the podman program: podman (the default) or any
+                                    # other single program, as docker.cli. It reaches this
+                                    # tool's own calls only: systemd starts a quadlet unit
+                                    # with the podman it belongs to
   # rootful: true                   # unset (or false) = rootless, the DEFAULT: user
                                     # systemd + `podman unshare` chown, runAs 1000:0,
                                     # run as this user, units in

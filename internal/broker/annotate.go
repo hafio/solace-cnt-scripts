@@ -24,8 +24,8 @@ import (
 //     the two disagree. If the file's own disposition were honoured, editing one
 //     line in an artifact would re-enable `Configure SEMP Service` and sever the
 //     channel the import runs over mid-run. That is exactly the class of hazard
-//     internal/config/execguard.go exists to prevent: config text choosing what
-//     executes. It also means a corrected rule applies to artifacts already taken.
+//     the client keys' checks exist to prevent (internal/config/clients.go):
+//     config text choosing what executes. It also means a corrected rule applies to artifacts already taken.
 //   - MARKERS ARE COMMENTS IN A RESERVED NAMESPACE. The broker's own output is full
 //     of `!` comments and its `! pragma:` lines are load-bearing, so ours are
 //     namespaced to `! solace-util` and the parser routes them to metadata: never a

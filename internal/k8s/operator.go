@@ -541,7 +541,7 @@ func (c *Cluster) OperatorDelete(ctx context.Context, deleteCRDs bool) error {
 		rest = joinYAMLDocs(nonEmpty([]string{string(rest), string(regcred)}))
 	}
 	if len(rest) > 0 {
-		if err := c.deleteStdin(ctx, rest); err != nil {
+		if err := c.deleteManifest(ctx, rest, false); err != nil {
 			return fmt.Errorf("delete operator bundle: %w", err)
 		}
 	}
@@ -561,7 +561,7 @@ func (c *Cluster) OperatorDelete(ctx context.Context, deleteCRDs bool) error {
 	if err := c.refuseCRDDeleteIfBrokersExist(ctx); err != nil {
 		return err
 	}
-	if err := c.deleteStdin(ctx, crds); err != nil {
+	if err := c.deleteManifest(ctx, crds, true); err != nil {
 		return fmt.Errorf("delete operator CRDs: %w", err)
 	}
 	c.logf("operator CRDs deleted -- every PubSubPlusEventBroker resource in the cluster went with them")
@@ -580,9 +580,12 @@ func (c *Cluster) OperatorRestart(ctx context.Context) error {
 		return err
 	}
 	c.logf("restarting operator deployment %s in %s", operatorDeployment, opNS)
-	return c.runKube(ctx, func(b []string) runner.Cmd {
-		return kube.RolloutRestart(b, "deployment", operatorDeployment, opNS)
-	})
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	_, err = kc.RolloutRestart(ctx, "deployment", operatorDeployment, opNS)
+	return err
 }
 
 // OperatorScale scales the controller Deployment to replicas, which is what
@@ -606,9 +609,11 @@ func (c *Cluster) OperatorScale(ctx context.Context, replicas int) error {
 		return err
 	}
 	c.logf("scaling operator deployment %s in %s to %d", operatorDeployment, opNS, replicas)
-	if err := c.runKube(ctx, func(b []string) runner.Cmd {
-		return kube.Scale(b, "deployment", operatorDeployment, opNS, replicas)
-	}); err != nil {
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	if _, err := kc.Scale(ctx, "deployment", operatorDeployment, opNS, replicas); err != nil {
 		return err
 	}
 	if replicas == 0 {
@@ -620,28 +625,43 @@ func (c *Cluster) OperatorScale(ctx context.Context, replicas int) error {
 }
 
 // OperatorStatus prints the operator Deployment and its controller pods in the
-// operator namespace.
+// operator namespace. The pods are found BY NAME: the Deployment's pods are the pods whose
+// names follow its naming convention (kube.Client.Pods), never a label selector, so a pod of
+// another Deployment that happens to carry the controller label is not listed.
 func (c *Cluster) OperatorStatus(ctx context.Context) error {
 	opNS := c.operatorNS(ctx)
-	if err := c.runKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: opNS, Output: "wide"}, "deployment", operatorDeployment)
-	}); err != nil {
+	if err := c.runKube(ctx, "get", "deployment", operatorDeployment, "-n", opNS, "-o", "wide"); err != nil {
 		return err
 	}
-	return c.runKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: opNS, Selector: "control-plane=controller-manager", Output: "wide"}, "pods")
-	})
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	pods, _, err := kc.Pods(ctx, "deployment", operatorDeployment, opNS)
+	if err != nil {
+		return fmt.Errorf("listing the pods of deployment/%s in %s: %w", operatorDeployment, opNS, err)
+	}
+	if len(pods) == 0 {
+		c.progress().Info("no pods found for deployment/%s in namespace %s", operatorDeployment, opNS)
+		return nil
+	}
+	return c.runKube(ctx, append([]string{"get", "pods", "-n", opNS, "-o", "wide"}, pods...)...)
 }
 
 // OperatorLogs streams the operator manager logs; o carries the log flags (follow, tail,
-// since, ...), and the namespace is the operator's.
-func (c *Cluster) OperatorLogs(ctx context.Context, o kube.LogOptions) error {
-	o.Namespace = c.operatorNS(ctx)
-	return c.runKube(ctx, func(b []string) runner.Cmd { return kube.Logs(b, operatorDeployRef, o) })
+// since, ...), and the namespace is the operator's. The pods are found by name (the client's
+// WorkloadLogs lists them with Pods, then reads their logs).
+func (c *Cluster) OperatorLogs(ctx context.Context, o runner.LogOptions) error {
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	_, err = kc.WorkloadLogs(ctx, "deployment", operatorDeployment, c.operatorNS(ctx), o)
+	return err
 }
 
 // OperatorDescribe describes the operator Deployment in the operator namespace.
 func (c *Cluster) OperatorDescribe(ctx context.Context) error {
 	opNS := c.operatorNS(ctx)
-	return c.kubectl(ctx, "describe", operatorDeployRef, "-n", opNS)
+	return c.runKube(ctx, "describe", operatorDeployRef, "-n", opNS)
 }

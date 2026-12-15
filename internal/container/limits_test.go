@@ -32,7 +32,7 @@ const (
 )
 
 // procLimits is /proc/self/limits as the kernel prints it, with the hard core limit
-// set to hard: the answer to `cat /proc/self/limits` (rootless.ProcLimits) that the
+// set to hard: the content of /proc/self/limits (rootless.Host.HardLimit reads it) that the
 // session core row reads. The session's own soft core limit is 0, which is the usual
 // shell default and is never gated, only the hard one.
 func procLimits(hard string) string {
@@ -519,13 +519,7 @@ func TestCheckLimitsRootlessSessionNoFile(t *testing.T) {
 // session's and redeploy.
 func TestCheckLimitsRootlessSessionCore(t *testing.T) {
 	m, rr, buf := limitsMgr(t, config.Podman, true, healthyNrOpen)
-	healthy := rr.outFor
-	rr.outFor = func(name string, args []string) []byte {
-		if name == "cat" && slices.Contains(args, "/proc/self/limits") {
-			return []byte(procLimits("0"))
-		}
-		return healthy(name, args)
-	}
+	fakeEnv(m, nil).files["/proc/self/limits"] = procLimits("0")
 	err := m.checkLimits(context.Background(), true)
 	if err == nil {
 		t.Fatal("a session that cannot grant the core limit must refuse")
@@ -565,15 +559,9 @@ func TestCheckLimitsRootlessSessionCoreFollowsTheConfiguredLimit(t *testing.T) {
 				"podman.ulimits.core to 1048576 or less"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, rr, _ := limitsMgr(t, config.Podman, true, healthyNrOpen)
+			m, _, _ := limitsMgr(t, config.Podman, true, healthyNrOpen)
 			m.Cfg.Podman.Ulimits.Core = tc.core
-			healthy := rr.outFor
-			rr.outFor = func(name string, args []string) []byte {
-				if name == "cat" && slices.Contains(args, "/proc/self/limits") {
-					return []byte(procLimits(tc.session))
-				}
-				return healthy(name, args)
-			}
+			fakeEnv(m, nil).files["/proc/self/limits"] = procLimits(tc.session)
 			err := m.checkLimits(context.Background(), false)
 			if tc.wantErr == nil {
 				if err != nil {
@@ -603,14 +591,8 @@ func TestCheckLimitsSessionCoreUnreadable(t *testing.T) {
 		{"no core line", "Limit  Soft Limit  Hard Limit  Units\n", "has no \"Max core file size\" line"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, rr, buf := limitsMgr(t, config.Podman, true, healthyNrOpen)
-			healthy := rr.outFor
-			rr.outFor = func(name string, args []string) []byte {
-				if name == "cat" && slices.Contains(args, "/proc/self/limits") {
-					return []byte(tc.answer)
-				}
-				return healthy(name, args)
-			}
+			m, _, buf := limitsMgr(t, config.Podman, true, healthyNrOpen)
+			fakeEnv(m, nil).files["/proc/self/limits"] = tc.answer
 			err := m.checkLimits(context.Background(), false)
 			if tc.wantErr == "" {
 				if err != nil {
@@ -739,10 +721,11 @@ func TestCheckLimitsSessionRowsAreRootlessOnly(t *testing.T) {
 	}{{"docker", config.Docker}, {"rootful podman", config.Podman}} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, rr, _ := limitsMgr(t, tc.p, false, healthyNrOpen)
+			h := fakeEnv(m, nil)
 			if err := m.checkLimits(context.Background(), false); err != nil {
 				t.Fatalf("checkLimits: %v", err)
 			}
-			if hasCall(rr, "sh", []string{"-c", "ulimit -Hn"}) || hasCall(rr, "cat", []string{"/proc/self/limits"}) {
+			if hasCall(rr, "sh", []string{"-c", "ulimit -Hn"}) || slices.Contains(h.readFile, "/proc/self/limits") {
 				t.Errorf("a privileged daemon is not bounded by this shell:\n%+v", rr.calls)
 			}
 		})

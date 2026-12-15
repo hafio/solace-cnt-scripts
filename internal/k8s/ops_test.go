@@ -6,76 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
 )
-
-func TestStatus(t *testing.T) {
-	rr := &recRunner{}
-	c := newCluster(rr)
-	if err := c.Status(context.Background()); err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-	want := [][]string{
-		{"get", "pods", "-n", "solace", "-o", "wide"},
-		{"get", "svc", "-n", "solace"},
-		{"get", "statefulset", "-n", "solace"},
-	}
-	if len(rr.calls) != len(want) {
-		t.Fatalf("Status made %d calls, want %d", len(rr.calls), len(want))
-	}
-	for i, w := range want {
-		if got := rr.calls[i]; got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, w) {
-			t.Errorf("Status call[%d] = %+v, want Run kubectl %v", i, got, w)
-		}
-	}
-}
-
-// TestStatusFailureStopsEarly proves a failing intermediate `get` aborts Status
-// before the remaining queries, matching ShowAll's identical guard (already covered
-// by TestShowAllWrapsGetError); TestStatus itself only exercises the all-succeed
-// sequence.
-func TestStatusFailureStopsEarly(t *testing.T) {
-	cases := []struct {
-		name      string
-		rr        *recRunner
-		wantCalls int
-	}{
-		{"pods get fails", &recRunner{runErr: errFake}, 1},
-		{"svc get fails", &recRunner{runErrQueue: []error{nil, errFake}}, 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newCluster(tc.rr)
-			if err := c.Status(context.Background()); err == nil {
-				t.Error("Status should fail loud when an intermediate get fails")
-			}
-			if len(tc.rr.calls) != tc.wantCalls {
-				t.Errorf("Status made %d calls, want %d", len(tc.rr.calls), tc.wantCalls)
-			}
-		})
-	}
-}
-
-// showAllOutputs feeds one canned listing per section, in order.
-func showAllOutputs() [][]byte {
-	deploys := "NAMESPACE                    NAME                              READY\n" +
-		"pubsubplus-operator-system   pubsubplus-eventbroker-operator   1/1\n" +
-		"kube-system                  coredns                           2/2\n"
-	brokers := "NAMESPACE   NAME         AGE\n" +
-		"solace      dev-broker   3d\n"
-	pods := "NAMESPACE                    NAME                                   READY   STATUS\n" +
-		"solace                       dev-broker-pubsubplus-p-0              1/1     Running\n" +
-		"pubsubplus-operator-system   pubsubplus-eventbroker-operator-abc    1/1     Running\n" +
-		"kube-system                  coredns-xxxx                           1/1     Running\n"
-	svcs := "NAMESPACE   NAME                    TYPE\n" +
-		"solace      dev-broker-pubsubplus   LoadBalancer\n" +
-		"kube-system kube-dns                ClusterIP\n"
-	stss := "NAMESPACE   NAME                     READY\n" +
-		"solace      dev-broker-pubsubplus-p  1/1\n"
-	return [][]byte{[]byte(deploys), []byte(brokers), []byte(pods), []byte(svcs), []byte(stss)}
-}
 
 func TestDescribeBroker(t *testing.T) {
 	rr := &recRunner{}
@@ -106,11 +40,11 @@ func TestDescribeLB(t *testing.T) {
 func TestLogs(t *testing.T) {
 	rr := &recRunner{}
 	c := newCluster(rr)
-	if err := c.Logs(context.Background(), config.Primary, kube.LogOptions{Follow: true, Tail: "100"}); err != nil {
+	if err := c.Logs(context.Background(), config.Primary, runner.LogOptions{Follow: true, Tail: 100}); err != nil {
 		t.Fatalf("Logs: %v", err)
 	}
 	got := rr.last()
-	want := []string{"logs", "pod/dev-broker-pubsubplus-p-0", "-n", "solace", "-f", "--tail", "100"}
+	want := []string{"logs", "dev-broker-pubsubplus-p-0", "-n", "solace", "-f", "--tail", "100"}
 	if got.method != "Run" || !eqArgs(got.args, want) {
 		t.Errorf("Logs argv = %+v, want Run kubectl %v", got, want)
 	}
@@ -238,7 +172,7 @@ func TestRestartPod(t *testing.T) {
 	if len(rr.calls) != 2 {
 		t.Fatalf("RestartPod made %d calls, want 2 (delete + rollout status)", len(rr.calls))
 	}
-	wantDelete := []string{"delete", "pod", "-n", "solace", "dev-broker-pubsubplus-b-0", "--ignore-not-found"}
+	wantDelete := []string{"delete", "pod", "dev-broker-pubsubplus-b-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 	if !eqArgs(rr.calls[0].args, wantDelete) {
 		t.Errorf("delete argv = %v, want %v", rr.calls[0].args, wantDelete)
 	}
@@ -275,7 +209,7 @@ func TestRestartPodWarnsWhenTheRolloutWaitIsRefused(t *testing.T) {
 
 	rr = &recRunner{runErrQueue: []error{nil, errFake}, stderrQueue: []string{"error: timed out waiting for the condition\n"}}
 	err := NewCluster(rr, haCfg(), nil, nil).RestartPod(context.Background(), config.Backup)
-	if err == nil || !strings.Contains(err.Error(), "did not become ready within 300s") {
+	if err == nil || !strings.Contains(err.Error(), "did not become ready within 5m0s") {
 		t.Errorf("a timeout must still fail with the step's own message, got %v", err)
 	}
 }
@@ -308,7 +242,7 @@ func TestRestartRolling(t *testing.T) {
 		}
 		// Monitor first, primary last: the delete calls carry the pod names.
 		for i, want := range []string{"dev-broker-pubsubplus-m-0", "dev-broker-pubsubplus-b-0", "dev-broker-pubsubplus-p-0"} {
-			if got := rr.calls[i*2].args[4]; got != want {
+			if got := rr.calls[i*2].args[2]; got != want {
 				t.Errorf("delete %d targeted %q, want %q", i, got, want)
 			}
 		}

@@ -23,8 +23,8 @@ func emit(b []byte) error {
 
 // renderAnnotation marks a command that ONLY renders -- it never executes an
 // external command, whatever flags it is given. `gen` is the whole set today. It
-// exists so checkAllowCommand can refuse --allow-command where there is nothing to
-// allow, the mirror of what genAnnotation does for the --gen-*-only trio.
+// exists so willExecute can tell the announcements and the podman account check that
+// there is nothing to run.
 const renderAnnotation = "solace_render_only"
 
 // renderOnly tags a command as never executing, and returns it so registration can

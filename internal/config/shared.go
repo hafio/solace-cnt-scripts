@@ -94,13 +94,27 @@ func (c *Config) KubernetesEnv() envblock.KubernetesEnv {
 func (c *Config) sharedProblems(p Platform) []envblock.Problem {
 	switch p {
 	case Docker:
-		return c.DockerEnv().Check()
+		return append(c.DockerEnv().Check(), c.kubernetesClientProblems()...)
 	case Podman:
-		return c.PodmanEnv().Check()
+		return append(c.PodmanEnv().Check(), c.kubernetesClientProblems()...)
 	case K8s:
 		return c.KubernetesEnv().Check()
 	}
 	return nil
+}
+
+// kubernetesClientProblems holds the kubernetes section's three client keys to the module's
+// client rules on a container platform, where the module's check of the platform does not
+// read them: a replication passSecret is read with that client whatever platform the
+// broker runs on. On Kubernetes the module's own check of the section holds them.
+func (c *Config) kubernetesClientProblems() []envblock.Problem {
+	err := c.KubeConfig().Check()
+	if err == nil {
+		return nil
+	}
+	err = siteClientError("kubernetes", err)
+	key, _, _ := strings.Cut(err.Error(), " ")
+	return []envblock.Problem{{Key: strings.TrimSuffix(key, ":"), Err: err}}
 }
 
 // problemsError joins the module's problems into one error, one per line under a line

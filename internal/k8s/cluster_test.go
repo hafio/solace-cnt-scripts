@@ -3,7 +3,10 @@ package k8s
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/kube"
 )
 
 // newCluster builds a Cluster over a fresh recRunner for argv/behaviour assertions.
@@ -74,16 +77,90 @@ func TestApplyOnStdin(t *testing.T) {
 	}
 }
 
-func TestDeleteStdin(t *testing.T) {
+// TestDeleteManifest: the manifest rides stdin to `delete -f - --ignore-not-found` with the
+// client's default timeout, and a CustomResourceDefinition in the stream is refused by the
+// client unless the caller says it may hold one (the operator's CRD removal only).
+func TestDeleteManifest(t *testing.T) {
 	rr := &recRunner{}
 	c := newCluster(rr)
-	manifest := []byte("kind: Namespace\n")
-	if err := c.deleteStdin(context.Background(), manifest); err != nil {
-		t.Fatalf("deleteStdin: %v", err)
+	manifest := []byte("kind: ConfigMap\nmetadata:\n  name: x\n")
+	if err := c.deleteManifest(context.Background(), manifest, false); err != nil {
+		t.Fatalf("deleteManifest: %v", err)
 	}
 	got := rr.last()
 	if got.method != "RunInput" || got.name != "kubectl" ||
-		!eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found"}) || got.stdin != string(manifest) {
-		t.Errorf("deleteStdin\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found]", got)
+		!eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) ||
+		got.stdin != string(manifest) {
+		t.Errorf("deleteManifest\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found --timeout=300s]", got)
+	}
+
+	crd := []byte("kind: CustomResourceDefinition\nmetadata:\n  name: x.example.com\n")
+	rr = &recRunner{}
+	c = newCluster(rr)
+	if err := c.deleteManifest(context.Background(), crd, false); err == nil {
+		t.Error("a CRD in the stream must be refused without crds")
+	}
+	if len(rr.calls) != 0 {
+		t.Errorf("a refused delete ran %d command(s), want none", len(rr.calls))
+	}
+	if err := c.deleteManifest(context.Background(), crd, true); err != nil {
+		t.Errorf("a CRD with crds set: %v", err)
+	}
+	if len(rr.calls) != 1 {
+		t.Errorf("the allowed CRD delete ran %d command(s), want 1", len(rr.calls))
+	}
+}
+
+// TestKubeBuildsTheClientFromTheKeys: Kube builds the client from the kubernetes section's
+// three client keys over the runner the Cluster holds, so the program and its flags follow
+// the keys, and a key the client refuses is the error of the call that needed it.
+func TestKubeBuildsTheClientFromTheKeys(t *testing.T) {
+	rr := &recRunner{}
+	c := newCluster(rr)
+	c.Cfg.K8s.CLI, c.Cfg.K8s.ContextFile, c.Cfg.K8s.Context = "oc", "/k/c", "dev"
+	kc, err := c.Kube()
+	if err != nil {
+		t.Fatalf("Kube: %v", err)
+	}
+	if _, err := kc.Run(context.Background(), []string{"get", "nodes"}, kube.RunOptions{}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := rr.last()
+	if got.name != "oc" || !eqArgs(got.args, []string{"--kubeconfig=/k/c", "--context=dev", "get", "nodes"}) {
+		t.Errorf("client command = %+v, want oc with --kubeconfig=/k/c --context=dev", got)
+	}
+
+	c.Cfg.K8s.CLI = "two words"
+	if _, err := c.Kube(); err == nil {
+		t.Error("a kubernetes.cli of two words must be refused when the client is built")
+	}
+	if err := c.apply(context.Background(), []byte("kind: Namespace\n")); err == nil {
+		t.Error("apply must return the client's refusal of the keys")
+	}
+}
+
+// TestServerCertChangedReadsMetadataOnly: the TLS annotation is read with a jsonpath on the
+// Secret's metadata, never its data, through the client's general read.
+func TestServerCertChangedReadsMetadataOnly(t *testing.T) {
+	rr := &recRunner{}
+	c := newCluster(rr)
+	_, _ = c.ServerCertChanged(context.Background())
+	for _, call := range rr.calls {
+		if strings.Contains(strings.Join(call.args, " "), ".data") {
+			t.Errorf("a Secret read must not name .data: %+v", call)
+		}
+	}
+}
+
+// TestOperatorNamespaceIsTheKeyOrTheDefault: the namespace the removal prompt names comes from
+// the env file alone, before any Cluster exists.
+func TestOperatorNamespaceIsTheKeyOrTheDefault(t *testing.T) {
+	cfg := haCfg()
+	if got := OperatorNamespace(cfg); got != defaultOperatorNS {
+		t.Errorf("OperatorNamespace = %q, want the default %q", got, defaultOperatorNS)
+	}
+	cfg.K8s.Operator.Namespace = "op-ns"
+	if got := OperatorNamespace(cfg); got != "op-ns" {
+		t.Errorf("OperatorNamespace = %q, want the configured op-ns", got)
 	}
 }

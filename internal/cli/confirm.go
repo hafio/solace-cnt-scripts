@@ -9,12 +9,16 @@ import (
 // confirm.go is the confirmation gates, built on the shared confirm package, and the
 // layer registry the destructive commands gate on.
 //
-// It is its own file because the rule is stated once, in confirm.Prompter.Gate, rather
+// It is its own file because the rule is stated once, in confirm.Prompter.Confirm, rather
 // than re-derived per call site: a human is present when stdin is a terminal (a
 // character device). Without one, and without --no-prompt, a gate fails at once with an
 // error naming --no-prompt, and a pipe is never read. A reply of `n` is a decision and
 // declines quietly; end of input at a terminal is an error. See App.Interactive/PromptIn
 // for the seams.
+
+// noPromptWay is the whole way out of every gate --no-prompt answers, worded as
+// confirm.Prompter.Confirm's instead.
+const noPromptWay = "pass --" + confirm.NoPromptName
 
 // layer describes the one thing a removal keeps by default: the part that is expensive to
 // recreate and impossible to get back. Both removals ask about theirs the same way,
@@ -56,9 +60,9 @@ func confirmLayer(a *App, l layer) (bool, error) {
 	if !a.deleteLayer {
 		return false, nil
 	}
-	return a.prompter().Gate(a.noPrompt, confirm.Strict, fmt.Sprintf(
+	return a.prompter().Confirm(fmt.Sprintf(
 		"Also delete %s? %s.\nThis cannot be undone. Type 'yes' to delete, anything else keeps it: ",
-		l.what, l.why), "the deletion of "+l.what)
+		l.what, l.why), confirm.Strict, a.noPrompt, "the deletion of "+l.what, noPromptWay)
 }
 
 // confirmDelete gates every command that destroys something. --no-prompt confirms
@@ -77,8 +81,8 @@ func confirmDelete(a *App, what string) (bool, error) {
 // misdescribes its own action is worse than no prompt. title leads the question;
 // lower is the same verb inside the error sentence.
 func confirmAction(a *App, title, lower, what string) (bool, error) {
-	return a.prompter().Gate(a.noPrompt, confirm.Lenient, fmt.Sprintf("%s %s? [y/N] ", title, what),
-		lower+" "+what)
+	return a.prompter().Confirm(fmt.Sprintf("%s %s? [y/N] ", title, what), confirm.Lenient,
+		a.noPrompt, lower+" "+what, noPromptWay)
 }
 
 // confirmActionStrict is confirmAction with the strict form: a lenient "y" is not
@@ -95,9 +99,9 @@ func confirmAction(a *App, title, lower, what string) (bool, error) {
 // --no-prompt still answers it, so `import-config <file> --no-prompt` is what a fully
 // unattended overwrite looks like -- reading exactly as `--delete-data --no-prompt` does.
 func confirmActionStrict(a *App, title, lower, what string) (bool, error) {
-	return a.prompter().Gate(a.noPrompt, confirm.Strict,
+	return a.prompter().Confirm(
 		fmt.Sprintf("%s %s?\nType 'yes' to proceed, anything else aborts: ", title, what),
-		lower+" "+what)
+		confirm.Strict, a.noPrompt, lower+" "+what, noPromptWay)
 }
 
 // confirmRedeploy gates a container deploy that would restart or recreate a running
@@ -110,7 +114,7 @@ func confirmActionStrict(a *App, title, lower, what string) (bool, error) {
 //
 // ops_container wires it to Manager.Confirm as a closure.
 func confirmRedeploy(a *App, question string) (bool, error) {
-	return a.prompter().Gate(a.noPrompt, confirm.Lenient, question+" [y/N] ", "the redeploy")
+	return a.prompter().Confirm(question+" [y/N] ", confirm.Lenient, a.noPrompt, "the redeploy", noPromptWay)
 }
 
 // confirmRestart asks whether a running Kubernetes broker may be rolled to serve a renewed
@@ -137,7 +141,8 @@ func confirmRestart(a *App, question string) bool {
 // two versions being weighed were already shown by the warning printed just before
 // this is asked, and a run with neither a terminal nor the flag fails naming it.
 func confirmDowngrade(a *App, question string) (bool, error) {
-	return a.prompter().Gate(a.noPrompt, confirm.Lenient, question+" [y/N] ", "the operator downgrade")
+	return a.prompter().Confirm(question+" [y/N] ", confirm.Lenient, a.noPrompt,
+		"the operator downgrade", noPromptWay)
 }
 
 // confirmScope asks whether the operator may watch EVERY namespace in the cluster. It
@@ -146,15 +151,10 @@ func confirmDowngrade(a *App, question string) (bool, error) {
 // input ends unanswered, it is an error that names the env-file setting that chooses
 // the watched namespaces instead.
 func confirmScope(a *App, question string) (bool, error) {
-	yes, answered, err := a.prompter().Ask(question+" [y/N] ", confirm.Lenient)
-	if err == nil && !answered {
-		err = confirm.Unanswered()
-	}
-	if err != nil {
-		return false, fmt.Errorf("letting the operator watch every namespace needs a terminal, and --no-prompt does not "+
-			"answer it: %w; name the namespaces to watch in kubernetes.operator.watchNamespaces in the env file instead", err)
-	}
-	return yes, nil
+	return a.prompter().Confirm(question+" [y/N] ", confirm.Lenient, false,
+		"letting the operator watch every namespace",
+		"--"+confirm.NoPromptName+" does not answer it; name the namespaces to watch in "+
+			"kubernetes.operator.watchNamespaces in the env file")
 }
 
 // No command takes a role or a platform as a positional argument: the platform is

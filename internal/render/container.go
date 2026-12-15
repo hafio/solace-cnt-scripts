@@ -7,15 +7,10 @@ import (
 	"github.com/hafio/go-deploy-utility/containerart/compose"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containerart/workload"
-	"github.com/hafio/go-deploy-utility/containerart/writer"
 	"github.com/hafio/go-deploy-utility/envblock"
 
 	"solace/internal/config"
 )
-
-// teardownImage is the image ComposeTeardown's one service names. Compose takes no service
-// without an image, and `down` never pulls, runs or reads it.
-const teardownImage = "scratch"
 
 // containerSpec builds the module's description of the broker container of platform p (docker
 // or podman) for the node id: the one workload.Spec that compose.File and quadlet.Unit both
@@ -138,8 +133,9 @@ func Compose(c *config.Config, id config.NodeIdentity) ([]byte, error) {
 // container by its project and service and removes it with the project's network; the
 // configs and secrets the deployed file declares are content and environment, which leave
 // nothing on the engine to remove, so this file declares none and `down` reads no
-// credential. The module's compose.File writes only a full, checked service, so this file
-// stays the tool's own until the down form is settled (step 3 of the adoption round).
+// credential. The module's compose.Teardown writes it; the two names are checked here first
+// so that a refusal names the env-file key (docker.projectName, docker.name) rather than the
+// module's own field.
 func ComposeTeardown(c *config.Config) ([]byte, error) {
 	cb := c.ContainerBlock(config.Docker)
 	var errs []error
@@ -154,22 +150,14 @@ func ComposeTeardown(c *config.Config) ([]byte, error) {
 	if len(errs) > 0 {
 		return nil, Problems("compose teardown file", errors.Join(errs...))
 	}
-	service := writer.Map(
-		writer.KV("image", writer.Str(teardownImage)),
-		writer.KV("container_name", writer.Str(cb.Name)),
-	)
-	b, err := writer.Marshal(writer.Map(
-		writer.KV("name", writer.Str(project)),
-		writer.KV("services", writer.Map(writer.DataKV(cb.Name, service))),
-	), writer.Compose)
+	b, err := compose.Teardown(project, cb.Name)
 	return b, Problems("compose teardown file", err)
 }
 
 // Quadlet writes the podman systemd .container unit for this host, through the module's
 // quadlet.Unit. The unit carries the deploy digest label DeployDigestLabel, the sha256 of
-// the unit text without that line; the deploy still compares the unit on disk byte for byte
-// (container.Manager.unitChanged) until the clients take the running-container compare over
-// (step 3 of the adoption round).
+// the unit text without that line; the deploy compares it, and the secret IDs the running
+// container recorded, with the store (QuadletFile, podman.Changed).
 //
 // Memory and the cpuset ride PodmanArgs=, since quadlet has no key for a cpuset and Memory=
 // needs podman 5.5; the extra hosts are AddHost=, which needs podman 5.3 (podman.Floor) and is
@@ -177,9 +165,17 @@ func ComposeTeardown(c *config.Config) ([]byte, error) {
 // tool supports (TestQuadletKeysAreWithinTheFloor). The error is the module's problems, one per
 // line (Problems); nothing partial is returned.
 func Quadlet(c *config.Config, id config.NodeIdentity) ([]byte, error) {
+	f, err := QuadletFile(c, id)
+	return f.Content, err
+}
+
+// QuadletFile is Quadlet with the whole module's file: the unit text and its Digest, the
+// sha256 the deploy compares against the label the running container carries
+// (podman.Changed). The Content is nil with an error.
+func QuadletFile(c *config.Config, id config.NodeIdentity) (quadlet.File, error) {
 	s, err := containerSpec(c, id, config.Podman)
 	if err != nil {
-		return nil, Problems("quadlet unit", err)
+		return quadlet.File{}, Problems("quadlet unit", err)
 	}
 	s.Digest = workload.DigestLabel{Key: DeployDigestLabel}
 	f, err := quadlet.Unit{
@@ -188,7 +184,7 @@ func Quadlet(c *config.Config, id config.NodeIdentity) ([]byte, error) {
 		Rootful:     c.Podman.Rootful,
 	}.Render()
 	if err != nil {
-		return nil, Problems("quadlet unit", err)
+		return quadlet.File{}, Problems("quadlet unit", err)
 	}
-	return f.Content, nil
+	return f, nil
 }

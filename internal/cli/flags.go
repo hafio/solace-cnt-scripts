@@ -4,10 +4,12 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/watch"
 	"github.com/spf13/cobra"
 
 	"solace/internal/broker"
+	"solace/internal/config"
 )
 
 // flags.go registers the command-local flags and reads them back.
@@ -53,6 +55,17 @@ func addRemoveFlags(c *cobra.Command, app *App, l *layer) {
 	if l != nil {
 		c.Flags().BoolVar(&app.deleteLayer, l.flag, false, l.usage)
 	}
+}
+
+// addDeleteNamespaceFlag wires --delete-namespace onto `broker remove`: the namespace is
+// deleted without a question only when this and --no-prompt are both given, and --no-prompt
+// alone keeps it (kube/nsgate Decide). At a terminal the flag changes nothing: the question
+// and the typed namespace name are asked either way.
+func addDeleteNamespaceFlag(c *cobra.Command, app *App) {
+	c.Flags().BoolVar(&app.delNS, nsgate.DeleteNamespaceName, false,
+		"with --no-prompt, delete the namespace too once nothing of anyone else's is left in it; "+
+			"--no-prompt alone keeps it")
+	flagOnlyOn(c, nsgate.DeleteNamespaceName, config.K8s)
 }
 
 // addApplyRemoveFlags wires the direction pair for a `broker configure` leaf whose
@@ -221,39 +234,4 @@ func addOutFlags(c *cobra.Command, app *App) {
 func addRestartFlag(c *cobra.Command, app *App) {
 	c.Flags().BoolVar(&app.restart, "restart", false,
 		"restart or recreate an already-running broker without asking, for a changed artifact, secret or server certificate and also for an unchanged one (otherwise docker/podman ask, and fail with no terminal unless --no-prompt is given; Kubernetes asks only about a renewed certificate)")
-}
-
-// addAllowCommandFlag wires --allow-command onto one command that executes. It is the
-// operator's escape hatch for the execution-guard allowlist (config/execguard.go): a
-// binary this tool does not drive by default -- a `microk8s kubectl`, a site wrapper --
-// runs only when the person at the keyboard names it, for that one invocation. It cannot
-// approve a privilege-escalation wrapper at all: elevate this tool when you run it
-// (`sudo solace-util ...`), never through an env file.
-//
-// It is a CLI flag and NOTHING else on purpose. There is no config key for it, no
-// environment variable, and no binding layer that could give an env file a way to set it:
-// an env file that could approve its own binary would make the allowlist decorative.
-// wireExec adds it to each command that runs something rather than to root, so
-// `solace-util convert --allow-command ...` is a usage error too.
-func addAllowCommandFlag(c *cobra.Command, app *App) {
-	c.Flags().StringArrayVar(&app.AllowCommand, "allow-command", nil,
-		"approve one extra binary for the config's platform command, for this run only "+
-			"(repeatable; a bare name, never a path). The env file cannot grant this")
-	// No file completion: the value is a bare binary name, and offering paths would
-	// coach exactly the mistake the help text above warns against.
-	registerFlagCompletion(c, "allow-command", cobra.NoFileCompletions)
-}
-
-// checkAllowCommand rejects --allow-command on an invocation that cannot execute
-// anything. Silently accepting it there would teach the flag as harmless boilerplate
-// -- exactly the habit that gets it pasted into a wrapper script, where it then
-// applies to runs that DO execute. Hand-rolled rather than cobra's flag groups for
-// the same reason checkGenFlags is: the flag is declared on the platform command and
-// validated against the leaf that inherited it, which lets the error name the leaf.
-func checkAllowCommand(cmd *cobra.Command, app *App) error {
-	if len(app.AllowCommand) == 0 || app.willExecute(cmd) {
-		return nil
-	}
-	return exitcode.Usagef("--allow-command is only valid on a command that runs something, and %q renders "+
-		"without executing; drop the flag", cmd.CommandPath())
 }

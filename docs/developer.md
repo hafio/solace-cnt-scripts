@@ -223,15 +223,15 @@ git tag v0.1.0 && git push origin v0.1.0
 and add this tool's own keys beside them (`monitorCpuset`, `dataDir`, `ulimits`, the
 `loadBalancer` keys, the storage and operator blocks, and the rest). The module's other
 packages the config package imports are `containerart/workload` (name, port and cpu-set
-rules), `kube` (the cluster client's check), `tilde` (a leading `~`), `abbrev`, `execguard`,
-`envref` and `podman`. `config` still never imports `convert` or `render`.
+rules), `kube` (the cluster client's check), `tilde` (a leading `~`), `abbrev`, `charset` (the
+character checks, U+0085 included), `envref` and `podman`. `config` still never imports `convert` or `render`.
 
 The load order is the contract (`load` in `internal/config/load.go`):
 
 1. `DecodeStrict`: an unknown key is refused by its full path and line, with a hint naming
    `docs/configuration.md` and `docs/migration.md`; a wrong kind of value is named by its key.
 2. `resolveSecretRefs`: the `...Env` references, `image.userEnv` and `image.passEnv` included.
-3. `AllowCommands`, then `ApplyDefaults` -- this tool's defaults, filled **before** the shared
+3. `ApplyDefaults` -- this tool's defaults, filled **before** the shared
    check, which fills none of its own. A default that must not be written (`network.mode`) is
    left empty.
 4. `expandHomePaths`: `tilde.Expand` on every path key; `resolveQuadletDir`.

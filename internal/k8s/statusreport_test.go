@@ -337,6 +337,80 @@ func TestClusterReportStillSurfacesAFailingCondition(t *testing.T) {
 	}
 }
 
+// ownedBrokerListJSON is one broker with no label, no part of "solace" in its name and no
+// image: the kind alone puts it in the listing.
+const ownedBrokerListJSON = `{"items":[{"metadata":{"name":"dev-broker","namespace":"solace"},` +
+	`"status":{"broker":{"haDeployment":"false"}}}]}`
+
+// TestClusterReportAsksForEveryNamespaceThroughTheFind: --all is one read of the broker kind
+// across every namespace, with no selector and no key filter -- the kind already holds every
+// broker the operator runs, so an old unlabelled broker is listed.
+func TestClusterReportAsksForEveryNamespaceThroughTheFind(t *testing.T) {
+	rr := &recRunner{outQueue: [][]byte{[]byte(ownedBrokerListJSON)}}
+	buf := &bytes.Buffer{}
+	c := NewCluster(rr, loadK8s(t), nil, buf)
+	if err := c.ClusterReport(context.Background(), false); err != nil {
+		t.Fatalf("ClusterReport: %v", err)
+	}
+	want := []string{"get", "pubsubpluseventbrokers", "--all-namespaces", "-o", "json"}
+	if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, want) {
+		t.Errorf("calls = %+v, want one read %v and no selector", rr.calls, want)
+	}
+	if !strings.Contains(buf.String(), "dev-broker") {
+		t.Errorf("the listed broker is missing:\n%s", buf)
+	}
+}
+
+// TestClusterReportFallsBackToTheNamespaceWhenTheClusterListIsRefused: an identity that may not
+// list every namespace gets a warning and the env file's own namespace, found the same way.
+func TestClusterReportFallsBackToTheNamespaceWhenTheClusterListIsRefused(t *testing.T) {
+	rr := &recRunner{
+		outErrQueue: []error{exitFailure{"exit status 1"}, nil},
+		stderrQueue: []string{forbiddenGet},
+		outQueue:    [][]byte{nil, []byte(ownedBrokerListJSON)},
+	}
+	log, logs := logBuf()
+	buf := &bytes.Buffer{}
+	c := NewCluster(rr, loadK8s(t), log, buf)
+	if err := c.ClusterReport(context.Background(), false); err != nil {
+		t.Fatalf("ClusterReport: %v", err)
+	}
+	if len(rr.calls) != 2 || !eqArgs(rr.calls[1].args, []string{"get", "pubsubpluseventbrokers", "-n", "solace", "-o", "json"}) {
+		t.Errorf("calls = %+v, want the cluster-wide read and then the namespace's", rr.calls)
+	}
+	if !strings.Contains(logs.String(), "was refused") || !strings.Contains(logs.String(), "listing namespace solace only") {
+		t.Errorf("the refusal must be warned about:\n%s", logs)
+	}
+	if !strings.Contains(buf.String(), "dev-broker") {
+		t.Errorf("the namespace's broker is missing:\n%s", buf)
+	}
+}
+
+// TestClusterReportFailsWhenNeitherListIsAnswered: a failure that is not a refusal, or a
+// refusal of the namespace too, is an error that says what --all needs.
+func TestClusterReportFailsWhenNeitherListIsAnswered(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rr     *recRunner
+		reads  int
+		wantIn string
+	}{
+		{"unreachable", &recRunner{outErr: errFake}, 1, "listing brokers across the cluster"},
+		{"refused twice", &recRunner{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}, 2, "--all needs list on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewCluster(tc.rr, loadK8s(t), nil, &bytes.Buffer{})
+			err := c.ClusterReport(context.Background(), false)
+			if err == nil || !strings.Contains(err.Error(), tc.wantIn) {
+				t.Fatalf("ClusterReport = %v, want an error containing %q", err, tc.wantIn)
+			}
+			if len(tc.rr.calls) != tc.reads {
+				t.Errorf("made %d reads, want %d: %+v", len(tc.rr.calls), tc.reads, tc.rr.calls)
+			}
+		})
+	}
+}
+
 func TestClusterReportWithNoBrokers(t *testing.T) {
 	f := &fixtureRunner{missing: map[string]bool{"pubsubpluseventbrokers": true}}
 	c, buf := reportCluster(t, f)
@@ -674,16 +748,17 @@ func TestOperatorReportWhenTheDeploymentListIsEmpty(t *testing.T) {
 	}
 }
 
-// TestBrokerReportPreviewStopsAtAnUnapprovedCommand: a preview echoes the reads it would make, and
-// the execution guard still applies to them -- an env file naming a command nobody approved
-// fails the preview with the guard's own message and echoes nothing, rather than printing a
-// `+ microk8s kubectl get ...` line that reads as something this tool would have run.
-func TestBrokerReportPreviewStopsAtAnUnapprovedCommand(t *testing.T) {
+// TestBrokerReportPreviewStopsAtARefusedKey: a preview echoes the reads it would make, and the
+// client's own refusal of kubernetes.cli still applies to them -- an env file naming a program
+// of two words fails the preview with the client's message and echoes nothing, rather than
+// printing a line that reads as something this tool would have run.
+func TestBrokerReportPreviewStopsAtARefusedKey(t *testing.T) {
 	var buf bytes.Buffer
-	c := NewCluster(runner.Echo{W: &buf}, unapprovedCfg(), nil, &buf)
-	err := c.BrokerReport(context.Background(), true)
-	if err == nil || !strings.Contains(err.Error(), "--allow-command microk8s") {
-		t.Fatalf("BrokerReport under Echo err = %v, want the guard to name the escape hatch", err)
+	cfg := haCfg()
+	cfg.K8s.CLI = "two words"
+	c := NewCluster(runner.Echo{W: &buf}, cfg, nil, &buf)
+	if err := c.BrokerReport(context.Background(), true); err == nil {
+		t.Fatal("BrokerReport under Echo with a refused kubernetes.cli must fail")
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a refused command must echo nothing, got:\n%s", buf.String())

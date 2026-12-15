@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
 
@@ -24,28 +23,26 @@ import (
 // missing namespace gets, which names the command to run.
 func TestKubeHelpersGuardTheCommand(t *testing.T) {
 	ctx := context.Background()
-	get := func(base []string) runner.Cmd { return kube.GetNamespace(base, "solace") }
 	refusal := rbac.Check(rbac.Probe{Verb: "create", Resource: "namespaces"}, "no\n", "", nil)
 	for _, tc := range []struct {
 		name string
 		call func(c *Cluster) error
 	}{
-		{"runKube", func(c *Cluster) error { return c.runKube(ctx, get) }},
-		{"outKube", func(c *Cluster) error { _, err := c.outKube(ctx, get); return err }},
-		{"teeKube", func(c *Cluster) error { _, err := c.teeKube(ctx, get); return err }},
-		{"outTeeKube", func(c *Cluster) error { _, _, err := c.outTeeKube(ctx, get); return err }},
-		{"getJSONTee", func(c *Cluster) error {
+		{"runKube", func(c *Cluster) error { return c.runKube(ctx, "get", "namespace", "solace") }},
+		{"getRaw", func(c *Cluster) error { _, err := c.getRaw(ctx, getRead{what: []string{"pods"}}); return err }},
+		{"getJSON", func(c *Cluster) error {
 			var v any
-			_, err := c.getJSONTee(ctx, &v, getRead{what: []string{"pods"}})
-			return err
+			return c.getJSON(ctx, &v, getRead{what: []string{"pods"}})
 		}},
+		{"apply", func(c *Cluster) error { return c.apply(ctx, []byte("kind: Namespace\n")) }},
+		{"deleteManifest", func(c *Cluster) error { return c.deleteManifest(ctx, []byte("kind: Namespace\n"), false) }},
 		{"preflight", func(c *Cluster) error { return c.PreflightAll(ctx, rbac.Probe{Verb: "create", Resource: "secrets"}) }},
 		{"missingNamespace", func(c *Cluster) error { return c.missingNamespace("solace", refusal) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rr := &recRunner{}
 			c := newCluster(rr)
-			c.Cfg.K8s.CLI = "curl"
+			c.Cfg.K8s.CLI = "sudo"
 			err := tc.call(c)
 			var refused *rbac.RefusedError
 			if err == nil || errors.As(err, &refused) {
@@ -60,7 +57,7 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 
 // TestCreateNamespaceRefusesANamespaceThatIsNotALabel: Load refuses such a namespace
 // first; a Config that skipped Load still gets no manifest, since kube.NamespaceManifest
-// refuses the name after the read and the probe and before any apply.
+// refuses the name before any apply (and the client's namespace read refuses it before it runs).
 func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	rr := &recRunner{}
 	c := newCluster(rr)
@@ -68,8 +65,9 @@ func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	if err := c.CreateNamespace(context.Background()); err == nil || !strings.Contains(err.Error(), `"Bad_NS"`) {
 		t.Fatalf("CreateNamespace = %v, want an error naming the namespace", err)
 	}
-	if len(rr.calls) != 2 || rr.calls[1].method == "RunInput" {
-		t.Errorf("calls = %+v, want the read and the probe, and no apply", rr.calls)
+	// The client refuses the name before the read runs, so the probe is the one call.
+	if len(rr.calls) != 1 || !isCanI(rr.calls[0].args) {
+		t.Errorf("calls = %+v, want the probe alone, and no read or apply", rr.calls)
 	}
 }
 
@@ -133,7 +131,7 @@ func TestDeleteNamespace(t *testing.T) {
 		t.Fatalf("DeleteNamespace made %d calls, want 1 delete and nothing else: %+v", len(rr.calls), rr.calls)
 	}
 	got := rr.calls[0]
-	want := []string{"delete", "namespace", "solace", "--ignore-not-found"}
+	want := []string{"delete", "namespace", "solace", "--ignore-not-found", "--timeout=300s"}
 	if got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, want) {
 		t.Errorf("DeleteNamespace argv = %+v, want Run kubectl %v", got, want)
 	}
@@ -342,7 +340,7 @@ func TestDeleteSecrets(t *testing.T) {
 			t.Fatalf("DeleteSecrets made %d calls after the probe, want %d", len(calls), len(wantNames))
 		}
 		for i, name := range wantNames {
-			want := []string{"delete", "secret", name, "-n", "solace", "--ignore-not-found"}
+			want := []string{"delete", "secret", name, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 			if got := calls[i]; got.method != "Run" || !eqArgs(got.args, want) {
 				t.Errorf("delete[%d] = %+v, want Run kubectl %v", i, got, want)
 			}
@@ -408,7 +406,7 @@ func TestDeleteSecrets(t *testing.T) {
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		want := []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found"}
+		want := []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
 		for _, call := range rr.afterPreflight(t, "delete", "secrets") {
 			if eqArgs(call.args, want) {
@@ -430,7 +428,7 @@ func TestDeleteSecrets(t *testing.T) {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
 		calls := rr.afterPreflight(t, "delete", "secrets")
-		want := []string{"delete", "secret", "dev-broker-image-pull", "-n", "solace", "--ignore-not-found"}
+		want := []string{"delete", "secret", "dev-broker-image-pull", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
 		for _, call := range calls {
 			if eqArgs(call.args, want) {
@@ -494,7 +492,7 @@ func TestDeleteSecretsLeavesAReferencedAdminSecret(t *testing.T) {
 		if strings.Contains(strings.Join(call.args, " "), "byo-admin") {
 			t.Fatalf("a referenced admin Secret must never be deleted: %+v", call)
 		}
-		if eqArgs(call.args, []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found"}) {
+		if eqArgs(call.args, []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}) {
 			sawTLS = true
 		}
 	}
@@ -1273,5 +1271,59 @@ func TestServerCertChangedFailsWhenTheCertificateFilesCannotBeRead(t *testing.T)
 	}
 	if len(rr.calls) != 0 {
 		t.Errorf("nothing to compare means the cluster is not asked; got %+v", rr.calls)
+	}
+}
+
+// TestEveryClusterOperationRefusesAClientTheModuleRefuses: each place the cluster builds its client
+// returns the client's refusal of a privilege-escalation kubernetes.cli, and nothing runs. The
+// transport holds the same rule on every method, since it builds its client per call.
+func TestEveryClusterOperationRefusesAClientTheModuleRefuses(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		call func(c *Cluster) error
+	}{
+		{"Reachable", func(c *Cluster) error { return c.Reachable(ctx) }},
+		{"outputKube", func(c *Cluster) error { _, err := c.outputKube(ctx, "get", "ns"); return err }},
+		{"Logs", func(c *Cluster) error { return c.Logs(ctx, config.Primary, runner.LogOptions{}) }},
+		{"OperatorLogs", func(c *Cluster) error { return c.OperatorLogs(ctx, runner.LogOptions{}) }},
+		{"interactiveExec", func(c *Cluster) error { return c.interactiveExec(ctx, config.Primary, "bash") }},
+		{"waitRollout", func(c *Cluster) error { return c.waitRollout(ctx, "statefulset", "x", "solace") }},
+		{"scale", func(c *Cluster) error { return c.scale(ctx, "x", 1) }},
+		{"deleteNamed", func(c *Cluster) error { return c.deleteNamed(ctx, "pvc", "x") }},
+		{"DeleteNamespace", func(c *Cluster) error { return c.DeleteNamespace(ctx) }},
+		{"NamespaceOccupants", func(c *Cluster) error { _, _, err := c.NamespaceOccupants(ctx); return err }},
+		{"Transport.Run", func(c *Cluster) error {
+			return NewTransport(c.R, c.Cfg).Run(ctx, config.Primary, "ls")
+		}},
+		{"Transport.Output", func(c *Cluster) error {
+			_, err := NewTransport(c.R, c.Cfg).Output(ctx, config.Primary, "ls")
+			return err
+		}},
+		{"Transport.OutputInput", func(c *Cluster) error {
+			_, err := NewTransport(c.R, c.Cfg).OutputInput(ctx, config.Primary, nil, "ls")
+			return err
+		}},
+		{"Transport.Upload", func(c *Cluster) error {
+			return NewTransport(c.R, c.Cfg).Upload(ctx, config.Primary, []byte("x"), "/tmp/x")
+		}},
+		{"Transport.UploadFile", func(c *Cluster) error {
+			return NewTransport(c.R, c.Cfg).UploadFile(ctx, config.Primary, "x", "/tmp/x")
+		}},
+		{"Transport.Download", func(c *Cluster) error {
+			return NewTransport(c.R, c.Cfg).Download(ctx, config.Primary, "/tmp/x", "x")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := &recRunner{}
+			c := newCluster(rr)
+			c.Cfg.K8s.CLI = "sudo"
+			if err := tc.call(c); err == nil {
+				t.Fatal("a privilege-escalation kubernetes.cli must be refused")
+			}
+			if len(rr.calls) != 0 {
+				t.Errorf("nothing may run before the refusal: %+v", rr.calls)
+			}
+		})
 	}
 }

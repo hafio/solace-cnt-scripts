@@ -4,20 +4,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/hafio/go-deploy-utility/exitcode"
-	"github.com/hafio/go-deploy-utility/systemd"
+	"github.com/hafio/go-deploy-utility/rootless"
 
 	"solace/internal/config"
 )
 
 // --- fixtures ---------------------------------------------------------------
 
-// The variables rootless.UserSession derives and the Manager exports. The tests read
-// them back through fakeEnv by name.
+// The variables rootless.Host.UserSession derives and the Manager hands the clients as Env.
+// The tests read them back through sessionVars by name.
 const (
 	xdgRuntimeDir  = "XDG_RUNTIME_DIR"
 	dbusSessionBus = "DBUS_SESSION_BUS_ADDRESS"
@@ -34,8 +35,6 @@ const (
 func healthyRootlessOut(nrOpen string) func(name string, args []string) []byte {
 	return func(name string, args []string) []byte {
 		switch {
-		case name == "id":
-			return []byte("solace\n")
 		case name == "loginctl":
 			return []byte("Linger=yes\n")
 		// Before the Version row: both are `systemctl show`, and only this one asks
@@ -50,12 +49,11 @@ func healthyRootlessOut(nrOpen string) func(name string, args []string) []byte {
 			return []byte(nrOpen)
 		case name == "sh" && slices.Contains(args, "ulimit -Hn"):
 			return []byte(healthySessionNoFile)
-		case name == "cat" && slices.Contains(args, "/proc/self/limits"):
-			return []byte(procLimits(healthySessionCore))
 		case slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings"):
 			// 0:1 is this user mapped to container root; 1:65536 is the subuid
-			// range, which is what covers ctrCfg's runAs of 1000:0.
-			return []byte("0:1 1:65536 \n")
+			// range, which is what covers ctrCfg's runAs of 1000:0. The client asks for
+			// the uid map and the gid map in one call, joined by '|'.
+			return []byte("0:1 1:65536 |0:1 1:65536 \n")
 		}
 		return nil
 	}
@@ -73,18 +71,72 @@ func lingerOff(nrOpen string) func(name string, args []string) []byte {
 	}
 }
 
-// fakeEnv replaces the Manager's environment seams with a map, so a test can seed
-// XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS and read back what ensureUserSession
-// wrote -- without touching the test binary's own environment, which os.Setenv
-// would leak into every test after it.
-func fakeEnv(m *Manager, initial map[string]string) map[string]string {
-	env := map[string]string{}
+// fakeHost is the rootless.Host a test hands the Manager in place of the real one, so no
+// test reads this machine's environment, /proc or account database. Every field a test may
+// vary is here: the environment, whether the runtime directory exists, the error a stat
+// answers with, the files read, and the account name.
+type fakeHost struct {
+	env      map[string]string
+	noDir    bool
+	statErr  error
+	files    map[string]string
+	account  string
+	lookErr  error
+	statted  []string
+	readFile []string
+}
+
+type dirInfo struct{ fs.FileInfo }
+
+func (dirInfo) IsDir() bool        { return true }
+func (dirInfo) Name() string       { return "dir" }
+func (dirInfo) ModTime() time.Time { return time.Time{} }
+
+// fakeEnv gives the Manager a fakeHost seeded with initial as the environment, a healthy
+// /proc/self/limits and sub-id files, and the account "solace". Nothing touches the test
+// binary's own environment.
+func fakeEnv(m *Manager, initial map[string]string) *fakeHost {
+	h := &fakeHost{env: map[string]string{}, account: "solace", files: map[string]string{
+		"/proc/self/limits": procLimits(healthySessionCore),
+		"/etc/subuid":       "solace:100000:65536\n",
+		"/etc/subgid":       "solace:100000:65536\n",
+	}}
 	for k, v := range initial {
-		env[k] = v
+		h.env[k] = v
 	}
-	m.Getenv = func(k string) string { return env[k] }
-	m.Setenv = func(k, v string) error { env[k] = v; return nil }
-	return env
+	m.Host = rootless.Host{
+		Getenv: func(k string) string { return h.env[k] },
+		Stat: func(name string) (fs.FileInfo, error) {
+			h.statted = append(h.statted, name)
+			switch {
+			case h.statErr != nil:
+				return nil, h.statErr
+			case h.noDir:
+				return nil, fs.ErrNotExist
+			}
+			return dirInfo{}, nil
+		},
+		ReadFile: func(name string) ([]byte, error) {
+			h.readFile = append(h.readFile, name)
+			if body, ok := h.files[name]; ok {
+				return []byte(body), nil
+			}
+			return nil, fs.ErrNotExist
+		},
+		LookupID: func(int) (string, error) { return h.account, h.lookErr },
+		Linux:    true,
+	}
+	return h
+}
+
+// sessionVars is what ensureUserSession handed the clients as their Env, by name.
+func sessionVars(m *Manager) map[string]string {
+	vars := map[string]string{}
+	for _, kv := range m.sessionEnv {
+		k, v, _ := strings.Cut(kv, "=")
+		vars[k] = v
+	}
+	return vars
 }
 
 // rootlessMgr is the healthy rootless podman Manager every case below starts from
@@ -143,7 +195,7 @@ func TestCheckPodmanHostHealthyReportsEveryRow(t *testing.T) {
 		// withUser, not a hardcoded --user: the token comes from the config knob
 		// ApplyDefaults derives, so the assertion tracks the wiring rather than
 		// restating it.
-		{"systemctl", withUser(m.Cfg, "show", "--property=Version")},
+		{"systemctl", withUser(m.Cfg, "show", "-p", "Version")},
 		{"sh", []string{"-c", nearestWritableScript, "/opt/solace/data"}},
 	} {
 		if !hasCall(rr, want.name, want.args) {
@@ -250,37 +302,39 @@ func TestCheckPodmanHostEUIDMismatchProbesNothing(t *testing.T) {
 // --- the user session -------------------------------------------------------
 
 func TestEnsureUserSessionDerivesBothWhenUnset(t *testing.T) {
-	m, rr, buf := rootlessMgr()
-	env := fakeEnv(m, nil)
+	m, _, buf := rootlessMgr()
+	h := fakeEnv(m, nil)
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("checkPodmanHost: %v", err)
 	}
-	if got := env[xdgRuntimeDir]; got != "/run/user/1000" {
+	vars := sessionVars(m)
+	if got := vars[xdgRuntimeDir]; got != "/run/user/1000" {
 		t.Errorf("%s = %q, want it derived from the euid", xdgRuntimeDir, got)
 	}
-	if got := env[dbusSessionBus]; got != "unix:path=/run/user/1000/bus" {
+	if got := vars[dbusSessionBus]; got != "unix:path=/run/user/1000/bus" {
 		t.Errorf("%s = %q, want it derived from the runtime dir", dbusSessionBus, got)
 	}
-	if !hasCall(rr, "sh", []string{"-c", `test -d "$0"`, "/run/user/1000"}) {
-		t.Errorf("the runtime dir must be proven to exist before it is exported:\n%+v", rr.calls)
+	if !slices.Contains(h.statted, "/run/user/1000") {
+		t.Errorf("the runtime dir must be proven to exist before it is exported: %v", h.statted)
 	}
 	if !strings.Contains(buf.String(), "(derived)") {
 		t.Errorf("the report must say a value was invented here:\n%s", buf)
 	}
 }
 
-// TestEnsureUserSessionNeverOverwritesInherited: an operator who set one meant it.
+// TestEnsureUserSessionNeverOverwritesInherited: an operator who set one meant it, so
+// nothing inherited is handed to a client as its own Env.
 func TestEnsureUserSessionNeverOverwritesInherited(t *testing.T) {
 	m, _, buf := rootlessMgr()
-	env := fakeEnv(m, map[string]string{
+	fakeEnv(m, map[string]string{
 		xdgRuntimeDir:  "/custom/run",
 		dbusSessionBus: "unix:path=/custom/bus",
 	})
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("checkPodmanHost: %v", err)
 	}
-	if env[xdgRuntimeDir] != "/custom/run" || env[dbusSessionBus] != "unix:path=/custom/bus" {
-		t.Errorf("an inherited value must survive untouched, got %v", env)
+	if vars := sessionVars(m); len(vars) != 0 {
+		t.Errorf("an inherited value must be left alone, not passed again, got %v", vars)
 	}
 	if !strings.Contains(buf.String(), "(inherited)") {
 		t.Errorf("the report must distinguish an inherited value from a derived one:\n%s", buf)
@@ -291,12 +345,16 @@ func TestEnsureUserSessionNeverOverwritesInherited(t *testing.T) {
 // ground where one variable survives and the other does not.
 func TestEnsureUserSessionDerivesEachHalfIndependently(t *testing.T) {
 	m, _, buf := rootlessMgr()
-	env := fakeEnv(m, map[string]string{xdgRuntimeDir: "/custom/run"})
+	fakeEnv(m, map[string]string{xdgRuntimeDir: "/custom/run"})
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("checkPodmanHost: %v", err)
 	}
-	if env[dbusSessionBus] != "unix:path=/custom/run/bus" {
-		t.Errorf("the derived bus must be built from the INHERITED runtime dir, got %q", env[dbusSessionBus])
+	vars := sessionVars(m)
+	if vars[dbusSessionBus] != "unix:path=/custom/run/bus" {
+		t.Errorf("the derived bus must be built from the INHERITED runtime dir, got %q", vars[dbusSessionBus])
+	}
+	if _, ok := vars[xdgRuntimeDir]; ok {
+		t.Errorf("the inherited runtime dir is not passed again, got %v", vars)
 	}
 	out := buf.String()
 	if !strings.Contains(out, "(inherited)") || !strings.Contains(out, "(derived)") {
@@ -309,21 +367,15 @@ func TestEnsureUserSessionDerivesEachHalfIndependently(t *testing.T) {
 // there turns "you are under sudo, or this user has no session" into an obscure
 // systemctl failure several rows later.
 func TestEnsureUserSessionExportsNothingWhenTheDirIsMissing(t *testing.T) {
-	m, rr, buf := rootlessMgr()
-	env := fakeEnv(m, nil)
-	// Exit status 1 is `test -d` saying the directory is not there.
-	rr.outFail = func(name string, args []string) error {
-		if name == "sh" && slices.Contains(args, `test -d "$0"`) {
-			return exitcode.Exited("sh", 1)
-		}
-		return nil
-	}
+	m, _, buf := rootlessMgr()
+	h := fakeEnv(m, nil)
+	h.noDir = true
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("a missing user runtime directory must fail the block")
 	}
-	if len(env) != 0 {
-		t.Errorf("nothing may be exported once the directory is known absent, got %v", env)
+	if len(m.sessionEnv) != 0 {
+		t.Errorf("nothing may be exported once the directory is known absent, got %v", m.sessionEnv)
 	}
 	for _, want := range []string{"sudo", "enable-linger", "/run/user/1000"} {
 		if !strings.Contains(err.Error(), want) {
@@ -342,16 +394,14 @@ func TestEnsureUserSessionExportsNothingWhenTheDirIsMissing(t *testing.T) {
 	}
 }
 
-// TestEnsureUserSessionReportsAProbeThatCannotRun: only exit status 1 from the
-// `test -d` probe means the directory is absent. Any other failure is a probe that
-// could not run, and saying "does not exist" about it would send the operator to fix
-// a session that may be fine.
+// TestEnsureUserSessionReportsAProbeThatCannotRun: only a missing path means the
+// directory is absent. Any other failure of the stat is a probe that could not run, and
+// saying "does not exist" about it would send the operator to fix a session that may be
+// fine.
 func TestEnsureUserSessionReportsAProbeThatCannotRun(t *testing.T) {
-	m, rr, _ := rootlessMgr()
-	env := fakeEnv(m, nil)
-	failOnCall(rr, func(name string, args []string) bool {
-		return name == "sh" && slices.Contains(args, `test -d "$0"`)
-	})
+	m, _, _ := rootlessMgr()
+	h := fakeEnv(m, nil)
+	h.statErr = errors.New("boom")
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("a probe that cannot run must fail the block")
@@ -364,44 +414,42 @@ func TestEnsureUserSessionReportsAProbeThatCannotRun(t *testing.T) {
 	if strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("a failed probe is not a missing directory: %v", err)
 	}
-	if len(env) != 0 {
-		t.Errorf("nothing may be exported when the directory could not be checked, got %v", env)
+	if len(m.sessionEnv) != 0 {
+		t.Errorf("nothing may be exported when the directory could not be checked, got %v", m.sessionEnv)
 	}
 }
 
-// TestEnsureUserSessionProbesOncePerRun: every systemctl call funnels through it,
+// TestEnsureUserSessionProbesOncePerRun: every systemd call funnels through it,
 // so it must cost one probe per run rather than one per command.
 func TestEnsureUserSessionProbesOncePerRun(t *testing.T) {
-	m, rr, _ := rootlessMgr()
-	fakeEnv(m, nil)
+	m, _, _ := rootlessMgr()
+	h := fakeEnv(m, nil)
 	ctx := context.Background()
 	for range 3 {
-		if _, err := m.systemctlOutput(ctx, systemd.IsActive(true, "sol-pod.service")); err != nil {
-			t.Fatalf("systemctlOutput: %v", err)
+		if _, err := m.systemdClient(ctx); err != nil {
+			t.Fatalf("systemdClient: %v", err)
 		}
 	}
-	n := 0
-	for _, c := range rr.calls {
-		if c.name == "sh" && slices.Contains(c.args, `test -d "$0"`) {
-			n++
-		}
-	}
-	if n != 1 {
-		t.Errorf("the session probe ran %d times, want exactly 1:\n%+v", n, rr.calls)
+	if n := len(h.statted); n != 1 {
+		t.Errorf("the session probe ran %d times, want exactly 1: %v", n, h.statted)
 	}
 }
 
-// TestSystemctlCarriesTheSessionWithoutPrepHost is why the memoised call lives on
-// systemctl rather than only in the readiness block: `broker start`/`stop`/
-// `restart`/`remove`/`status` drive systemd without ever calling PrepHost.
-func TestSystemctlCarriesTheSessionWithoutPrepHost(t *testing.T) {
+// TestSystemdClientCarriesTheSessionWithoutPrepHost is why the memoised call lives on
+// the clients rather than only in the readiness block: `broker start`/`stop`/
+// `restart`/`remove`/`status` drive systemd without ever calling PrepHost. The variables
+// ride the call's own environment, never this process's.
+func TestSystemdClientCarriesTheSessionWithoutPrepHost(t *testing.T) {
 	m, rr, _ := rootlessMgr()
-	env := fakeEnv(m, nil)
-	if err := m.systemctl(context.Background(), systemd.Start(true, "sol-pod.service")); err != nil {
-		t.Fatalf("systemctl: %v", err)
+	fakeEnv(m, nil)
+	if err := m.unitStart(context.Background()); err != nil {
+		t.Fatalf("unitStart: %v", err)
 	}
-	if env[xdgRuntimeDir] == "" {
-		t.Errorf("a systemctl path with no PrepHost must still get a user session:\n%+v", rr.calls)
+	if sessionVars(m)[xdgRuntimeDir] == "" {
+		t.Errorf("a systemd path with no PrepHost must still get a user session:\n%+v", rr.calls)
+	}
+	if !hasCall(rr, "systemctl", []string{"--user", "start", "sol-pod.service"}) {
+		t.Errorf("the unit must be started on the user manager:\n%+v", rr.calls)
 	}
 }
 
@@ -413,7 +461,7 @@ func TestCheckIDMappingRefusesAnUnmappedRunUser(t *testing.T) {
 	// A range that stops well below the configured runUser of 1000:0.
 	rr.outFor = func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
-			return []byte("0:1 1:10 ")
+			return []byte("0:1 1:10 |0:1 1:10 ")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
@@ -440,8 +488,8 @@ func TestCheckIDMappingPassesGidZeroWithAnEmptyGIDMap(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
 	rr.outFor = func(name string, args []string) []byte {
-		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings.GIDMap") {
-			return nil // no subgid allocation at all
+		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
+			return []byte("0:1 1:65536 |") // no subgid allocation at all
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
@@ -477,7 +525,7 @@ func TestCheckIDMappingRefusesWhenNothingIsAllocated(t *testing.T) {
 	fakeEnv(m, nil)
 	rr.outFor = func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
-			return nil
+			return []byte("|")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
@@ -500,13 +548,13 @@ func TestCheckIDMappingRefusesWhenNothingIsAllocated(t *testing.T) {
 // ends up running it rather than to the account that needs the range.
 func TestIDMappingCommandsNameTheAccountLiterally(t *testing.T) {
 	m, rr, _ := rootlessMgr()
-	fakeEnv(m, nil)
+	h := fakeEnv(m, nil)
+	h.account = "solace-svc"
+	// No range is allocated yet, in either file, so the proposal starts at the floor.
+	h.files["/etc/subuid"], h.files["/etc/subgid"] = "", ""
 	rr.outFor = func(name string, args []string) []byte {
-		if name == "id" {
-			return []byte("solace-svc\n")
-		}
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
-			return []byte("0:1 1:10 ") // too small for the 1000:0 default
+			return []byte("0:1 1:10 |0:1 1:10 ") // too small for the 1000:0 default
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
@@ -544,14 +592,10 @@ func TestSuggestSubIDRangeAvoidsExistingAllocations(t *testing.T) {
 		// it -- which is what the image's own uid would ask for.
 		{"a large need widens the block", "", 1000002, 100000, 1100001},
 	} {
-		m, rr, _ := rootlessMgr()
-		rr.outFor = func(name string, args []string) []byte {
-			if name == "sh" && slices.Contains(args, "cat /etc/subuid /etc/subgid 2>/dev/null") {
-				return []byte(tc.etc)
-			}
-			return nil
-		}
-		start, end, computed := m.suggestSubIDRange(context.Background(), tc.need)
+		m, _, _ := rootlessMgr()
+		h := fakeEnv(m, nil)
+		h.files["/etc/subuid"], h.files["/etc/subgid"] = tc.etc, tc.etc
+		start, end, computed := m.suggestSubIDRange(tc.need)
 		if !computed {
 			t.Errorf("%s: a readable /etc/subuid must yield a computed range", tc.name)
 		}
@@ -569,16 +613,13 @@ func TestSuggestSubIDRangeAvoidsExistingAllocations(t *testing.T) {
 // otherwise an administrator applies an overlapping range believing it was checked.
 func TestSuggestSubIDRangeSaysWhenItIsGuessing(t *testing.T) {
 	m, rr, _ := rootlessMgr()
-	fakeEnv(m, nil)
+	delete(fakeEnv(m, nil).files, "/etc/subuid")
 	rr.outFor = func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
-			return nil // no allocation at all
+			return []byte("|") // no allocation at all
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
-	failOnCall(rr, func(name string, args []string) bool {
-		return name == "sh" && slices.Contains(args, "cat /etc/subuid /etc/subgid 2>/dev/null")
-	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("no allocation must still fail when the suggestion cannot be computed")
@@ -592,15 +633,13 @@ func TestSuggestSubIDRangeSaysWhenItIsGuessing(t *testing.T) {
 // operator actually forwards.
 func TestIDMappingErrProposesTheNextFreeBlock(t *testing.T) {
 	m, rr, _ := rootlessMgr()
-	fakeEnv(m, nil)
+	h := fakeEnv(m, nil)
+	h.account = "solace-svc"
+	h.files["/etc/subuid"] = "alice:100000:65536\n"
 	rr.outFor = func(name string, args []string) []byte {
 		switch {
-		case name == "id":
-			return []byte("solace-svc\n")
-		case name == "sh" && slices.Contains(args, "cat /etc/subuid /etc/subgid 2>/dev/null"):
-			return []byte("alice:100000:65536\n")
 		case slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings"):
-			return nil
+			return []byte("|")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
 	}
@@ -617,13 +656,14 @@ func TestIDMappingErrProposesTheNextFreeBlock(t *testing.T) {
 	}
 }
 
-// TestHostUserNameFallsBackToTheUID: `id -un` is the authoritative answer (it sees
-// directory accounts that a /etc/passwd read would miss), but usermod takes a
-// numeric uid too, so a failed lookup still yields a usable command.
+// TestHostUserNameFallsBackToTheUID: the shared Host's lookup (then $LOGNAME and $USER) is
+// the answer, but usermod takes a numeric uid too, so a failed lookup still yields a usable
+// command.
 func TestHostUserNameFallsBackToTheUID(t *testing.T) {
-	m, rr, _ := rootlessMgr()
-	failOnCall(rr, func(name string, _ []string) bool { return name == "id" })
-	if got := m.hostUserName(context.Background(), 1000); got != "1000" {
+	m, _, _ := rootlessMgr()
+	h := fakeEnv(m, nil)
+	h.account, h.lookErr = "", errors.New("no such account")
+	if got := m.hostUserName(1000); got != "1000" {
 		t.Errorf("hostUserName = %q, want the uid as a fallback", got)
 	}
 }

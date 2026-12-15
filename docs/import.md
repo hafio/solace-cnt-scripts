@@ -15,7 +15,7 @@ This file is GENERATED from `internal/broker/sections.go` by
 section by section, using the broker's own `! Configure X` / `! Create X` comments
 as the unit. The classification is compiled in -- there is no config key and no
 flag -- because an artifact that chose what to execute would be untrusted input
-doing what `internal/config/execguard.go` exists to prevent.
+doing what the checks of the client keys (`cli`, `compose`, `context`) exist to prevent.
 
 A section marked **skip** is REMOVED by `export-config` -- the artifact never contains
 it, and records the omission as a `! solace-util-omitted:` line -- and cannot be opted

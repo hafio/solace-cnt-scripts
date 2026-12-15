@@ -453,6 +453,6 @@ func (c *Cluster) setWatch(ctx context.Context, opNS string, list []string) erro
 	}
 	value := strings.Join(list, ",")
 	c.logf("narrowing the operator watch list to %s", value)
-	return c.kubectl(ctx, "set", "env", operatorDeployRef, "-n", opNS,
+	return c.runKube(ctx, "set", "env", operatorDeployRef, "-n", opNS,
 		watchEnvVar+"="+value)
 }

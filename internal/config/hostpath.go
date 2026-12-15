@@ -9,13 +9,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/charset"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/tilde"
 )
 
 // A host path is not a command token, and the difference is the whole reason this
-// file exists beside execguard.go.
+// file exists beside the shared module's charset package.
 //
 // A Command-typed field becomes argv. A host-path field becomes a value
 // CONCATENATED into an artifact some other program parses -- a quadlet
@@ -26,7 +26,7 @@ import (
 // splits. So the two charsets differ, and they differ in one direction only: a
 // path admits three characters a token refuses.
 //
-// The set is DERIVED from execguard.UnsafeChars by removal rather than typed out again,
+// The set is DERIVED from charset.UnsafeChars by removal rather than typed out again,
 // which is what stops the two drifting apart when one is edited.
 // TestHostPathCharsetIsDerivedFromTheTokenCharset pins the derivation itself.
 //
@@ -36,12 +36,12 @@ import (
 // so the bare-name rule that motivates the token ban does not apply.
 //
 // The tilde is not removed here, because the token charset does not carry it: a command
-// token's tilde is refused POSITIONALLY (the shared execguard token check refuses a leading one
+// token's tilde is refused POSITIONALLY (the shared token check refuses a leading one
 // and admits an embedded one), which is the rule host paths already used. That is what
 // lets an 8.3 short name through -- `C:\Users\RUNNER~1\...` is what a GitHub Windows
 // runner really hands out.
 //
-// A colon needs no removal: execguard.UnsafeChars never contained one, because
+// A colon needs no removal: charset.UnsafeChars never contained one, because
 // `--server=https://host:6443` is a legitimate command token. It is called out here
 // because a colon in a host path is NOT harmless the way a backslash is -- both
 // container artifacts write a mount as `source:target:options`, so a drive-letter
@@ -52,13 +52,13 @@ var hostPathUnsafe = strings.Map(func(r rune) rune {
 		return -1
 	}
 	return r
-}, execguard.UnsafeChars)
+}, charset.UnsafeChars)
 
 // hostPathAdmits are the token-charset characters a host path is allowed to carry.
 // Named so the test can assert the relationship against one definition instead of
 // repeating the list.
 //
-// It is just the backslash. The tilde is not in execguard.UnsafeChars at all -- a command
+// It is just the backslash. The tilde is not in charset.UnsafeChars at all -- a command
 // token's tilde is refused POSITIONALLY (the shared token check refuses a leading one, admits an 8.3
 // short name's embedded one) -- so there is nothing to remove here.
 const hostPathAdmits = `\`
@@ -82,17 +82,17 @@ func CheckHostPath(field, p string) error {
 	if !utf8.ValidString(p) {
 		return fmt.Errorf("%s = %q is not valid UTF-8; re-save the env file as UTF-8", field, p)
 	}
-	if j := strings.IndexFunc(p, execguard.IsControl); j >= 0 {
+	if j := strings.IndexFunc(p, charset.IsControl); j >= 0 {
 		return fmt.Errorf("%s contains a control character (0x%02x) at offset %d: %q", field, p[j], j, p)
 	}
-	if j := strings.IndexFunc(p, execguard.IsInvisible); j >= 0 {
+	if j := strings.IndexFunc(p, charset.IsInvisible); j >= 0 {
 		return fmt.Errorf("%s = %q contains an invisible formatting character at offset %d; it cannot be "+
 			"seen in a review or a log line, so it is not allowed in a path", field, p, j)
 	}
 	// Whitespace is refused for a narrower reason than in a token: both container
 	// artifacts write a mount as `<src>:<dst>:<opts>` on one line, the quadlet form
 	// unquoted, so a space in the source is a field this tool cannot delimit.
-	if j := strings.IndexFunc(p, isSpace); j >= 0 {
+	if j := strings.IndexFunc(p, charset.IsSpace); j >= 0 {
 		return fmt.Errorf("%s = %q contains whitespace at offset %d; a mount line is written as "+
 			"source:target:options on a single line, so a path with a space in it cannot be delimited",
 			field, p, j)
@@ -196,7 +196,7 @@ func safeDataDir(dir string, windows bool) bool {
 // copy-from paths, filepath.Base in the CLI-script upload, and a hand-rolled
 // strings.ContainsAny(file, "/\\") in two command files.
 func BaseName(p string) string {
-	if i := strings.LastIndexAny(p, execguard.PathSeparators); i >= 0 {
+	if i := strings.LastIndexAny(p, charset.PathSeparators); i >= 0 {
 		return p[i+1:]
 	}
 	return p
@@ -209,14 +209,14 @@ func BaseName(p string) string {
 // take -- and it must answer the same way on both operating systems for the same
 // env file.
 func HasPathSeparator(p string) bool {
-	return strings.ContainsAny(p, execguard.PathSeparators)
+	return strings.ContainsAny(p, charset.PathSeparators)
 }
 
 // isPathSep is the same question about ONE byte, for the callers examining a known
 // position rather than searching. Both read the separator set from the one constant
-// (execguard.PathSeparators), so a path rule and a command rule cannot come to
+// (charset.PathSeparators), so a path rule and a command rule cannot come to
 // disagree about what a separator is.
-func isPathSep(b byte) bool { return strings.IndexByte(execguard.PathSeparators, b) >= 0 }
+func isPathSep(b byte) bool { return strings.IndexByte(charset.PathSeparators, b) >= 0 }
 
 // BaseDir is the directory of the env file this Config was loaded from, or empty
 // for a Config that never went through Load. Exported for error messages and for

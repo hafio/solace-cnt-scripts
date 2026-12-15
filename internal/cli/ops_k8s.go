@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 
@@ -748,10 +749,7 @@ func opK8sRemoveBroker(a *App) error {
 // the second, more cautious, warning. The command shown is this env file's own cluster CLI,
 // so the context or kubeconfig file of the kubernetes block reaches the same cluster.
 func warnWhereTheAdminPasswordIs(a *App) {
-	cli := "kubectl"
-	if cmd, err := a.Cfg.ClusterCommand(); err == nil {
-		cli = cmd.String()
-	}
+	cli := clusterCLILine(a.Cfg)
 	name, ns, gen := a.Cfg.K8s.Name, a.Cfg.K8s.Namespace, a.Cfg.OperatorAdminSecretName()
 	if live, found, err := k8sCluster(a).LiveAdminSecret(bg()); err == nil && found && live != "" && live != gen {
 		warn("broker %s's CR keeps its admin password in the Secret %s, which this env file no longer names. "+
@@ -775,16 +773,20 @@ func warnWhereTheAdminPasswordIs(a *App) {
 // removal's delete set at all. The gate is the shared one (kube/nsgate), in its order:
 //
 //  1. the protected namespaces are never touched;
-//  2. the namespace is listed, and what is left is judged: the broker CR and what it owns
+//  2. nsgate.Decide reads the two flags and the terminal and, before anything is read or
+//     probed, keeps the namespace when nobody can say yes: --no-prompt alone keeps it,
+//     and so does a run with no terminal; both flags (--no-prompt --delete-namespace)
+//     delete it without asking, and a terminal asks;
+//  3. the namespace is listed, and what is left is judged: the broker CR and what it owns
 //     (its StatefulSets, Pods and Services by ownerReference, and the Secrets this env
 //     file built), what is being deleted, and what Kubernetes puts in every namespace are
 //     discounted; anything else -- retained data PVCs, a second broker's objects -- is
-//     listed and the namespace kept, on every path including --no-prompt, since a warning
+//     listed and the namespace kept, on every path including both flags, since a warning
 //     an operator can act on beats a prompt whose yes would destroy someone else's work;
-//  3. `delete namespaces` is probed BEFORE the question, so nobody is asked and then refused;
-//  4. the question (--no-prompt approves it); a decline keeps the namespace, and so does a
-//     run with no terminal and no --no-prompt;
-//  5. the delete, whose failure is a warning too.
+//  4. `delete namespaces` is probed BEFORE the question, so nobody is asked and then refused;
+//  5. the questions, when Decide said to ask: a yes, then the namespace's name typed in
+//     full; a decline, a wrong name or a failed prompt keeps the namespace;
+//  6. the delete, whose failure is a warning too.
 //
 // A check that cannot run keeps the namespace. That direction is the safety property: a
 // namespace wrongly reported empty gets cascade-deleted, while one wrongly reported
@@ -793,6 +795,12 @@ func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
 	ns := a.Cfg.K8s.Namespace
 	if nsgate.Protected(ns) {
 		warn("namespace %q is a Kubernetes namespace and is never removed by this tool", ns)
+		return
+	}
+	action, why := nsgate.Decide(nsgate.Facts{Terminal: a.prompter().Terminal(), NoPrompt: a.noPrompt,
+		DeleteNamespace: a.delNS})
+	if action == nsgate.Keep {
+		warn("namespace %q kept: %s", ns, why)
 		return
 	}
 	occupants, answered, err := c.NamespaceOccupants(bg())
@@ -807,21 +815,47 @@ func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
 		c.ReportNamespaceOccupied(occupants)
 		return
 	}
-	if err := c.PreflightAll(bg(), nsgate.DeleteProbe()); err != nil {
+	if err := c.PreflightAll(bg(), nsgate.DeleteProbeFor(ns)); err != nil {
 		warn("namespace %q kept: %v", ns, err)
 		return
 	}
-	ok, err := confirmDelete(a, "the now-empty namespace "+ns+k8sContext(a))
-	if err != nil {
-		warn("namespace %q kept: %v", ns, err)
-		return
-	}
-	if !ok {
-		return
+	if action == nsgate.Ask {
+		ok, err := askDeleteNamespace(a, ns)
+		if err != nil {
+			warn("namespace %q kept: %v", ns, err)
+			return
+		}
+		if !ok {
+			return
+		}
 	}
 	if err := c.DeleteNamespace(bg()); err != nil {
 		warn("namespace %q kept: could not delete it: %v", ns, err)
 	}
+}
+
+// askDeleteNamespace is the two questions of the namespace gate: a yes, then the name of
+// the namespace typed in full. A "no" keeps the namespace quietly; a name that does not
+// match keeps it and says so. The way out of the first, which a no-terminal run never
+// reaches because Decide keeps the namespace first, is the two flags.
+func askDeleteNamespace(a *App, ns string) (bool, error) {
+	p := a.prompter()
+	yes, err := p.Confirm("Delete the now-empty namespace "+ns+k8sContext(a)+"? [y/N] ", confirm.Lenient,
+		false, "the namespace removal", "pass --"+confirm.NoPromptName+" --"+nsgate.DeleteNamespaceName)
+	if err != nil || !yes {
+		return false, err
+	}
+	matched, answered, err := p.AskName("This deletes everything in it. Type the namespace name ("+ns+
+		") to confirm, anything else keeps it: ", ns)
+	switch {
+	case err != nil:
+		return false, err
+	case !answered:
+		return false, confirm.Unanswered()
+	case !matched:
+		return false, fmt.Errorf("the name typed is not %q", ns)
+	}
+	return true, nil
 }
 
 // k8sWhat labels a destructive Kubernetes target the way containerWhat labels a

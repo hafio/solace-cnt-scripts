@@ -134,10 +134,6 @@ solace-util
 
 - **Global flags are inherited by every command** and are listed once, under
   [Global flags](#global-flags), rather than repeated in each command's flag table.
-- **`--allow-command` approves one extra binary** for the env file's platform command,
-  for that run only; it is repeatable and takes a bare name, never a path. It is listed
-  on every command that executes something, and refused with a named error by the ones
-  that only render.
 - **A verb that owns more than one kind of object never acts when run bare.** Its entry
   below says "Runs nothing on its own" and names the objects instead; you pick one to
   make it do anything. `remove` alone removes nothing.
@@ -362,7 +358,6 @@ solace-util broker cli [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -415,7 +410,6 @@ Also available as: dr
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
@@ -435,7 +429,6 @@ solace-util broker configure default-users [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--disable` | `false` | shut it down (the default; accepted explicitly so a script can say so) |
 | `--enable` | `false` | start it back up instead of shutting it down |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
@@ -456,7 +449,6 @@ solace-util broker configure default-vpn [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--disable` | `false` | shut it down (the default; accepted explicitly so a script can say so) |
 | `--enable` | `false` | start it back up instead of shutting it down |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
@@ -479,7 +471,6 @@ solace-util broker configure domain-certs [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--apply` | `false` | apply what the env file configures (the default; accepted explicitly so a script can say so) |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
@@ -501,7 +492,6 @@ solace-util broker configure product-keys [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--apply` | `false` | apply what the env file configures (the default; accepted explicitly so a script can say so) |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
@@ -524,7 +514,6 @@ solace-util broker configure server-certs [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--apply` | `false` | apply what the env file configures (the default; accepted explicitly so a script can say so) |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
@@ -561,7 +550,6 @@ solace-util broker copy from files... [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -579,7 +567,6 @@ solace-util broker copy into files... [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--dir` | (none) | destination directory inside the broker |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
@@ -604,7 +591,6 @@ Reads the whole env file and runs the full check. Every other command needs only
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask (docker/podman only) |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
 | `--restart` | `false` | restart or recreate an already-running broker without asking, for a changed artifact, secret or server certificate and also for an unchanged one (otherwise docker/podman ask, and fail with no terminal unless --no-prompt is given; Kubernetes asks only about a renewed certificate) |
@@ -625,13 +611,12 @@ solace-util broker generate [flags]
 
 Also available as: gen
 
-Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is nothing here for it to approve.
+Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, and runs no preflight.
 
 Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | answer yes to the --out overwrite question (no effect without --out) |
 | `-o`, `--out` | (none) | write the artifact to this file instead of stdout |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
@@ -652,7 +637,6 @@ Also available as: lg
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `-f`, `--follow` | `false` | keep streaming new lines instead of exiting |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 | `-p`, `--previous` | `false` | read the PREVIOUS container's logs instead of the current one (kubernetes only) |
@@ -703,7 +687,6 @@ solace-util broker perform assert-leader [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask (docker/podman only) |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
 
@@ -723,7 +706,6 @@ solace-util broker perform cli-script <file> [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -747,7 +729,6 @@ Also available as: dr
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
@@ -768,7 +749,6 @@ solace-util broker perform export-config [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--broker-only` | `false` | capture only broker-level configuration, and no message-VPN at all |
 | `--no-prompt` | `false` | answer yes to the --out overwrite question (no effect without --out) |
 | `-o`, `--out` | (none) | write the artifact to this file instead of stdout |
@@ -794,7 +774,6 @@ Also available as: gd
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--days` | `1` | days of logs/diagnostics to gather (at least 1) |
 | `--encrypt` | `false` | encrypt the bundle for Solace support (.tgz.p7m); by default it is gathered unencrypted (.tgz) |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
@@ -817,7 +796,6 @@ solace-util broker perform import-config <file> [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
@@ -838,7 +816,6 @@ solace-util broker perform redundancy-test [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
 
 
@@ -858,7 +835,6 @@ solace-util broker perform semp-login-check [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -877,7 +853,6 @@ solace-util broker perform shell-script <file> [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -890,6 +865,10 @@ Removes the deployed broker and its secrets on every platform.
 This permanently deletes the broker; add --delete-data (with its own
 confirmation) to also destroy its persistent data.
 
+On Kubernetes the namespace is removed too, after a yes and its typed name,
+only when nothing of anyone else's is left in it. --no-prompt alone keeps
+it; --no-prompt --delete-namespace deletes it without asking.
+
 ```
 solace-util broker remove [flags]
 ```
@@ -898,8 +877,8 @@ Also available as: rm
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--delete-data` | `false` | delete the broker's persistent data too (Kubernetes PVCs, or the contents of the container data directory). Without it the data is kept |
+| `--delete-namespace` | `false` | with --no-prompt, delete the namespace too once nothing of anyone else's is left in it; --no-prompt alone keeps it (kubernetes only) |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask. It does not RAISE a question -- without --delete-data, persistent data is still kept |
 
 
@@ -923,7 +902,6 @@ Also available as: rs
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
@@ -946,7 +924,6 @@ Also available as: sh
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 
 
@@ -961,12 +938,8 @@ Kubernetes starts primary, then backup, then monitor, waiting for each
 rollout.
 
 ```
-solace-util broker start [flags]
+solace-util broker start
 ```
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util broker status
@@ -988,7 +961,6 @@ Also available as: sts
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--all` | `false` | report every Solace broker found, not just the one this env file describes (Kubernetes: across all namespaces; docker/podman: every Solace container on this host) |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--detail` | `false` | include the static artifacts, not just the running ones (Kubernetes: secrets, configmaps and PVCs; docker/podman: mounts, which is also where secrets appear) |
 | `--interval` | (none) | how often --watch refreshes, as a duration such as 5s or 1m (default 5s, at least 1s, at most 1h) |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
@@ -1005,12 +977,8 @@ deleting anything.
 This takes messaging down until `broker start` brings it back.
 
 ```
-solace-util broker stop [flags]
+solace-util broker stop
 ```
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util broker validate
@@ -1023,16 +991,12 @@ Reports every problem it finds in one pass, rather than stopping at the
 first.
 
 ```
-solace-util broker validate [flags]
+solace-util broker validate
 ```
 
 Also available as: vld
 
 Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util convert
@@ -1143,7 +1107,6 @@ Reads the whole env file and runs the full check. Every other command needs only
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | approve an operator downgrade without asking; never approves widening the watch to every namespace |
 
 
@@ -1165,13 +1128,12 @@ Also available as: gen
 
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
 
-Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, runs no preflight, and refuses `--allow-command` -- there is nothing here for it to approve.
+Renders to stdout and changes nothing: it runs no external command, so it needs no cluster or runtime, and runs no preflight.
 
 Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | answer yes to the --out overwrite question (no effect without --out) |
 | `-o`, `--out` | (none) | write the artifact to this file instead of stdout |
 
@@ -1193,7 +1155,6 @@ Applies to: kubernetes. On any other platform this command fails rather than doi
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `-f`, `--follow` | `false` | keep streaming new lines instead of exiting |
 | `--since` | (none) | read only lines newer than this duration (e.g. 30s, 5m, 2h) |
 | `--tail` | (none) | print only this many trailing lines (a count, or `all`) |
@@ -1220,7 +1181,6 @@ Applies to: kubernetes. On any other platform this command fails rather than doi
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--delete-crd` | `false` | delete the operator's CustomResourceDefinitions too. Without it they are kept, so existing brokers survive |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask. It does not RAISE a question -- without --delete-crd, the operator CRDs is still kept |
 
@@ -1236,16 +1196,12 @@ This briefly interrupts reconciliation for every broker the operator
 watches.
 
 ```
-solace-util operator restart [flags]
+solace-util operator restart
 ```
 
 Also available as: rs
 
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util operator start
@@ -1258,14 +1214,10 @@ rollout.
 Reconciliation resumes for every namespace the operator watches.
 
 ```
-solace-util operator start [flags]
+solace-util operator start
 ```
 
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util operator status
@@ -1287,7 +1239,6 @@ Applies to: kubernetes. On any other platform this command fails rather than doi
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--detail` | `false` | include the full description of the operator deployment |
 | `--interval` | (none) | how often --watch refreshes, as a duration such as 5s or 1m (default 5s, at least 1s, at most 1h) |
 | `--watch` | `false` | re-run the report every --interval until Ctrl-C; on a terminal the screen is redrawn in place |
@@ -1310,7 +1261,6 @@ Applies to: kubernetes. On any other platform this command fails rather than doi
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 | `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 
 
@@ -1325,7 +1275,7 @@ Every value is read live from the cluster, since the operator is shared
 and may already watch namespaces this env file never named.
 
 ```
-solace-util operator validate [flags]
+solace-util operator validate
 ```
 
 Also available as: vld
@@ -1333,10 +1283,6 @@ Also available as: vld
 Applies to: kubernetes. On any other platform this command fails rather than doing nothing.
 
 Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util validate
@@ -1350,16 +1296,12 @@ Read-only; a [WARN] (such as an operator not installed yet) does not
 fail it, only a [FAIL] does.
 
 ```
-solace-util validate [flags]
+solace-util validate
 ```
 
 Also available as: vld
 
 Reads the whole env file and runs the full check. Every other command needs only the keys it uses, so it runs from a file that holds just those.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--allow-command` | `[]` | approve one extra binary for the config's platform command, for this run only (repeatable; a bare name, never a path). The env file cannot grant this |
 
 
 ### solace-util version

@@ -11,7 +11,7 @@ import (
 // newExamplesCmd builds `solace-util examples`, the only way to get a starting env file
 // out of a binary with no checkout beside it. A bare literal like newVersionCmd, not leaf:
 // it needs no *App and must NOT load an env file -- it emits one. Not calling wireExec is
-// the whole opt-out, and is also why --allow-command never appears here: nothing runs.
+// the whole opt-out: nothing runs, so no env file is loaded.
 //
 // It stays at the top level because it acts on no deployment: there is no cluster, no
 // runtime and no existing env file, so every ancestor a noun would give it is dead weight.

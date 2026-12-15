@@ -802,20 +802,19 @@ func TestOpsK8sStatusBrokerStopsAtTheFirstFailedRead(t *testing.T) {
 	})
 }
 
-// TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects reaches the executor's own
-// copy of the execution guard from the CLI handler. The cluster command is re-checked
-// immediately before argv is built, because an executor is handed a Config directly and may
-// never have seen config.Load; a privilege-escalation wrapper in kubernetes.cli must
-// therefore fail the command with the guard's message and issue nothing at all, even over a
-// runner that would only have echoed it.
+// TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects reaches the client's own
+// check of kubernetes.cli from the CLI handler. The client is built from a Config handed
+// to the executor directly, which may never have seen config.Load; a privilege-escalation
+// wrapper in kubernetes.cli must therefore fail the command and issue nothing at all, even
+// over a runner that would only have echoed it.
 func TestOpsK8sStatusOperatorRefusesAClusterCommandTheGuardRejects(t *testing.T) {
 	cfg := writeK8sDeployAllEnv(t, "false")
 	cfg.K8s.CLI = "sudo"
 	var echoed strings.Builder
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: runner.Echo{W: &echoed}}
 	_, _, err := opsK8sRun(t, func() error { return opK8sStatusOperator(a) })
-	if err == nil || !strings.Contains(err.Error(), "kubernetes.cli") || !strings.Contains(err.Error(), "privilege-escalation wrapper (sudo)") {
-		t.Fatalf("opK8sStatusOperator err = %v, want the guard's refusal naming kubernetes.cli and the sudo wrapper", err)
+	if err == nil {
+		t.Fatal("opK8sStatusOperator err = nil, want the refusal of a privilege-escalation wrapper as kubernetes.cli")
 	}
 	if echoed.Len() != 0 {
 		t.Errorf("a command the guard refused was issued anyway: %q", echoed.String())
@@ -832,8 +831,8 @@ func TestOpsK8sLogsPreviousIsSetByTheKubernetesHandler(t *testing.T) {
 		previous bool
 		want     []string
 	}{
-		{"the current container", false, []string{"logs", "pod/dev-broker-pubsubplus-b-0", "-n", "solace", "--tail", "20"}},
-		{"--previous adds -p", true, []string{"logs", "pod/dev-broker-pubsubplus-b-0", "-n", "solace", "-p", "--tail", "20"}},
+		{"the current container", false, []string{"logs", "dev-broker-pubsubplus-b-0", "-n", "solace", "--tail", "20"}},
+		{"--previous adds -p", true, []string{"logs", "dev-broker-pubsubplus-b-0", "-n", "solace", "-p", "--tail", "20"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -875,7 +874,7 @@ func TestOpsK8sOperatorLogsRefusesAnUnparseableSince(t *testing.T) {
 		if err != nil {
 			t.Fatalf("opK8sOperatorLogs err = %v, want nil", err)
 		}
-		want := []string{"logs", "deployment/pubsubplus-eventbroker-operator", "-n", k8s.OperatorNamespace(cfg), "--tail", "10", "--since", "5m0s"}
+		want := []string{"logs", "deployment/pubsubplus-eventbroker-operator", "-n", k8s.OperatorNamespace(cfg), "--tail", "10", "--since", "300s"}
 		if len(rr.calls) != 1 || !slices.Equal(rr.calls[0].args, want) {
 			t.Errorf("calls = \n%s\nwant one kubectl run with %q", rr.dump(), want)
 		}
@@ -1124,7 +1123,8 @@ func TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete(t *testing.T) {
 // configuration. Each broader read it cannot make becomes a warning or a [SKIP] row and none
 // fails the command, and it never applies a Namespace it could not patch. `broker status
 // --all`, which asks for the whole cluster, is refused; so is deleting the namespace a
-// removal empties, which takes a cluster-wide grant: it is probed, warned about and kept.
+// removal empties when the identity holds no `delete` on it: asked in the namespace itself,
+// probed, warned about and kept.
 func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 	newApp := func(t *testing.T) (*App, *opRunner) {
 		t.Helper()
@@ -1142,19 +1142,22 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 			},
 			output: func(c opCall) []byte {
 				switch {
-				case opCanI(c) && opArgvMatch(c, "--all-namespaces"):
+				// The namespace delete is asked in the namespace itself (nsgate.DeleteProbeFor), so
+				// this identity is refused it by name: it may not delete the namespace it works in.
+				case opCanI(c) && (opArgvMatch(c, "--all-namespaces") || opArgvMatch(c, "namespaces/solace")):
 					return []byte("no\n")
 				case len(c.args) > 2 && c.args[0] == "get" && c.args[1] == "namespace":
 					return []byte("namespace/solace\n")
-				case c.method == "Output" && opArgvMatch(c, "persistentvolumeclaims,secrets,configmaps"):
+				case opNsRead(c, "") != nil:
 					// Its own namespace lists by name-scoped rights: only what Kubernetes puts there.
-					return []byte(`{"items":[{"kind":"ServiceAccount","metadata":{"name":"default"}}]}`)
+					return opNsRead(c, opNsList(opNsItem("ServiceAccount", "default")))
 				}
 				return nil
 			},
 		}
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 		opsK8sSilenced(a)
+		a.delNS = true // the gate asks for the delete permission only when it may delete
 		return a, rr
 	}
 	for _, tc := range []struct {
@@ -1266,22 +1269,30 @@ func TestOpsK8sRemoveBrokerRefusesBeforeTheFirstDelete(t *testing.T) {
 	}
 }
 
+// opsK8sBoth is an App seam for `--no-prompt --delete-namespace` with nobody at the terminal:
+// the one combination that deletes an empty namespace without asking.
+func opsK8sBoth(a *App) {
+	opsK8sSilenced(a)
+	a.delNS = true
+}
+
 // TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt pins when the namespace is
 // offered for deletion, which is only when nothing else is in it, and that the gate never
-// fails the removal that ran it. A Kubernetes namespace is never removed; a listing that
-// cannot run, cannot be read or comes back empty from a silent runner, an occupant, a refused
-// `delete namespaces`, a declined or unanswerable question and a failed delete each keep the
-// namespace with a warning (or, for a silent runner, a skipped-check row) -- on every path,
-// --no-prompt included, because a namespace wrongly reported empty is cascade-deleted while
-// one wrongly reported occupied merely stays. The permission is asked BEFORE the question,
-// so nobody is asked and then refused. Only a yes deletes.
+// fails the removal that ran it. A Kubernetes namespace is never removed; --no-prompt alone
+// and a run with no terminal keep it before anything is read or probed; a listing that
+// cannot run, cannot be read or comes back from a silent runner, an occupant, a refused
+// `delete namespaces`, a declined question, a name that does not match, input that ends and
+// a failed delete each keep the namespace with a warning -- on every path, both flags
+// included, because a namespace wrongly reported empty is cascade-deleted while one wrongly
+// reported occupied merely stays. The permission is asked BEFORE the question, so nobody is
+// asked and then refused. Only a yes and the typed name, or both flags, delete.
 func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
-	const listing = "persistentvolumeclaims,secrets,configmaps"
-	const empty = `{"items":[{"kind":"ServiceAccount","metadata":{"name":"default"}}]}`
+	empty := opNsList(opNsItem("ServiceAccount", "default"))
 	cases := []struct {
 		name         string
 		namespace    string
-		list         string // the listing the runner answers; "" answers nothing, as Echo does
+		list         string // the listing the runner answers
+		silent       bool   // the runner answers nothing at all, as a runner that cannot read does
 		listFails    bool
 		refuseDelete bool // `auth can-i delete namespaces` answers no
 		deleteFails  bool
@@ -1291,35 +1302,47 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 		probed       bool // the delete permission was asked about
 		asked        bool // the question was put
 		stderr       string
-		stdout       string
 	}{
-		{name: "a Kubernetes namespace is never removed, even under --no-prompt", namespace: "kube-system",
-			set: opsK8sSilenced, noCalls: true,
+		{name: "a Kubernetes namespace is never removed, even under both flags", namespace: "kube-system",
+			set: opsK8sBoth, noCalls: true,
 			stderr: `namespace "kube-system" is a Kubernetes namespace and is never removed by this tool`},
-		{name: "a listing that cannot run keeps the namespace, even under --no-prompt", namespace: "solace",
-			listFails: true, set: opsK8sSilenced, stderr: "could not list what is left in namespace"},
-		{name: "a listing that is not JSON keeps the namespace", namespace: "solace", list: "NAME READY\n",
-			set: opsK8sSilenced, stderr: "the namespace listing is not JSON"},
-		{name: "a runner that answers nothing keeps it quietly, with a skipped-check row", namespace: "solace",
-			set: opsK8sSilenced, stdout: "check skipped (no answer from the runner)"},
+		{name: "--no-prompt alone keeps the namespace before anything is read", namespace: "solace",
+			set: opsK8sSilenced, noCalls: true,
+			stderr: `namespace "solace" kept: --no-prompt alone never deletes a namespace; ` +
+				"pass --no-prompt --delete-namespace to delete it"},
+		{name: "no terminal and no flags keeps the namespace before anything is read", namespace: "solace",
+			set: opsK8sUnattended, noCalls: true,
+			stderr: `namespace "solace" kept: there is no terminal to ask at; ` +
+				"pass --no-prompt --delete-namespace to delete it"},
+		{name: "--delete-namespace without --no-prompt and no terminal keeps it", namespace: "solace",
+			set: func(a *App) { opsK8sUnattended(a); a.delNS = true }, noCalls: true,
+			stderr: "there is no terminal to ask at"},
+		{name: "a listing that cannot run keeps the namespace, even under both flags", namespace: "solace",
+			listFails: true, set: opsK8sBoth, stderr: "could not list what is left in namespace"},
+		{name: "a listing that is not the namespace listing keeps the namespace", namespace: "solace",
+			list: "NAME READY\n", set: opsK8sBoth, stderr: "the answer is not the namespace listing"},
+		{name: "a runner that answers nothing keeps the namespace with a warning", namespace: "solace",
+			silent: true, set: opsK8sBoth, stderr: "could not list what is left in namespace"},
 		{name: "an occupant keeps the namespace without asking or probing", namespace: "solace",
-			list: `{"items":[{"kind":"Deployment","metadata":{"name":"someone-elses-app"}}]}`,
-			set:  opsK8sSilenced, stderr: `namespace "solace" kept: 1 object(s) still in it`},
+			list: opNsList(opNsItem("Deployment", "someone-elses-app")),
+			set:  opsK8sBoth, stderr: `namespace "solace" kept: 1 object(s) still in it`},
 		{name: "a refused delete permission keeps the namespace before any question", namespace: "solace",
-			list: empty, refuseDelete: true, set: opsK8sAnswer("y\n"), probed: true,
+			list: empty, refuseDelete: true, set: opsK8sAnswer("y\nsolace\n"), probed: true,
 			stderr: "not allowed to delete namespaces"},
 		{name: "an empty namespace the operator declines stays", namespace: "solace", list: empty,
 			set: opsK8sAnswer("n\n"), probed: true, asked: true, stderr: "Delete the now-empty namespace solace? [y/N] "},
-		{name: "an empty namespace with no terminal and no --no-prompt stays, warning that names the flag",
-			namespace: "solace", list: empty, set: opsK8sUnattended, probed: true,
-			stderr: opsK8sGate("delete the now-empty namespace solace")},
-		{name: "an empty namespace the operator accepts is deleted", namespace: "solace", list: empty,
-			set: opsK8sAnswer("y\n"), deleted: true, probed: true, asked: true,
-			stderr: "Delete the now-empty namespace solace? [y/N] "},
-		{name: "--no-prompt deletes an empty namespace without asking", namespace: "solace", list: empty,
-			set: opsK8sSilenced, deleted: true, probed: true},
+		{name: "a yes with another name typed keeps the namespace", namespace: "solace", list: empty,
+			set: opsK8sAnswer("y\nother\n"), probed: true, asked: true,
+			stderr: `namespace "solace" kept: the name typed is not "solace"`},
+		{name: "a yes and then end of input keeps the namespace", namespace: "solace", list: empty,
+			set: opsK8sAnswer("y\n"), probed: true, asked: true, stderr: `namespace "solace" kept: reading input`},
+		{name: "an empty namespace the operator accepts, and names, is deleted", namespace: "solace", list: empty,
+			set: opsK8sAnswer("y\nsolace\n"), deleted: true, probed: true, asked: true,
+			stderr: "Type the namespace name (solace) to confirm"},
+		{name: "--no-prompt --delete-namespace deletes an empty namespace without asking", namespace: "solace",
+			list: empty, set: opsK8sBoth, deleted: true, probed: true},
 		{name: "a failed delete is a warning, not a failed removal", namespace: "solace", list: empty,
-			deleteFails: true, set: opsK8sSilenced, deleted: true, probed: true,
+			deleteFails: true, set: opsK8sBoth, deleted: true, probed: true,
 			stderr: `namespace "solace" kept: could not delete it`},
 	}
 	for _, tc := range cases {
@@ -1329,7 +1352,7 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 			rr := &opRunner{
 				fail: func(c opCall) error {
 					switch {
-					case tc.listFails && c.method == "Output" && opArgvMatch(c, listing):
+					case tc.listFails && c.method == "Output" && opArgvMatch(c, "go-template="):
 						return errors.New("injected listing failure")
 					case tc.deleteFails && len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "namespace":
 						return errors.New("injected delete failure")
@@ -1340,15 +1363,15 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 					switch {
 					case opCanI(c) && tc.refuseDelete:
 						return []byte("no\n")
-					case c.method == "Output" && opArgvMatch(c, listing):
-						return []byte(tc.list)
+					case tc.silent:
+						return nil
 					}
-					return nil
+					return opNsRead(c, tc.list)
 				},
 			}
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 			tc.set(a)
-			out, errOut, err := opsK8sRun(t, func() error { removeNamespaceIfEmpty(a, k8sCluster(a)); return nil })
+			_, errOut, err := opsK8sRun(t, func() error { removeNamespaceIfEmpty(a, k8sCluster(a)); return nil })
 			if err != nil {
 				t.Fatalf("err = %v: the gate never fails the removal", err)
 			}
@@ -1368,19 +1391,13 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 				t.Errorf("`delete namespaces` probed = %v, want %v:\n%s", probed, tc.probed, rr.dump())
 			}
 			if tc.noCalls && len(rr.calls) != 0 {
-				t.Errorf("a protected namespace must not even be listed:\n%s", rr.dump())
+				t.Errorf("a namespace the gate keeps first must not even be listed:\n%s", rr.dump())
 			}
 			if asked := strings.Contains(errOut, "[y/N]"); asked != tc.asked {
 				t.Errorf("a question was asked = %v, want %v:\n%s", asked, tc.asked, errOut)
 			}
 			if !strings.Contains(errOut, tc.stderr) {
 				t.Errorf("stderr = %q, want it to carry %q", errOut, tc.stderr)
-			}
-			if !strings.Contains(out, tc.stdout) {
-				t.Errorf("stdout = %q, want it to carry %q", out, tc.stdout)
-			}
-			if tc.stdout == "" && strings.Contains(out, "check skipped") {
-				t.Errorf("a runner that answered must not report a skipped check:\n%s", out)
 			}
 		})
 	}
@@ -1462,12 +1479,12 @@ func TestOpsK8sClusterConfirmScopeNeedsATerminal(t *testing.T) {
 			&App{noPrompt: true, Interactive: func() bool { return true }, PromptIn: strings.NewReader("n\n")}, false, true, nil},
 		{"--no-prompt does not widen the watch with no terminal",
 			&App{noPrompt: true, Interactive: func() bool { return false }}, false, false,
-			[]string{"needs a terminal", "--no-prompt does not answer it", "stdin is not a terminal", key}},
+			[]string{"--no-prompt does not answer it", "stdin is not a terminal", key}},
 		{"no terminal and no flag is refused naming the setting",
-			&App{Interactive: func() bool { return false }}, false, false, []string{"needs a terminal", key}},
+			&App{Interactive: func() bool { return false }}, false, false, []string{key}},
 		{"nobody answering at a terminal is refused naming the setting",
 			&App{Interactive: func() bool { return true }, PromptIn: strings.NewReader("")}, false, true,
-			[]string{"needs a terminal", "reading input: EOF", key}},
+			[]string{"reading input: EOF", key}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

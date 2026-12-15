@@ -610,7 +610,7 @@ func TestOperatorDelete(t *testing.T) {
 	}
 	got := calls[0]
 	if got.method != "RunInput" || got.name != "kubectl" ||
-		!eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found"}) {
+		!eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 		t.Errorf("OperatorDelete\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found]", got)
 	}
 	if !strings.Contains(got.stdin, "kind: Deployment") {
@@ -644,7 +644,7 @@ func TestOperatorDeleteWithCRDs(t *testing.T) {
 	first, rest, list, crds := calls[0], calls[1], calls[2], calls[3]
 	for _, call := range []rrCall{rest, crds} {
 		if call.method != "RunInput" || call.name != "kubectl" ||
-			!eqArgs(call.args, []string{"delete", "-f", "-", "--ignore-not-found"}) {
+			!eqArgs(call.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 			t.Errorf("delete call = %+v, want RunInput kubectl [delete -f - --ignore-not-found]", call)
 		}
 	}
@@ -786,7 +786,7 @@ func TestOperatorDeleteProbesCRDsOnlyWhenDeletingThem(t *testing.T) {
 func TestOperatorDeleteRefusesAnUnreadableBrokerListBeforeAnyDelete(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{outErr: errors.New("exit status 1"), stderr: forbiddenGet}
+	rr := &recRunner{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}
 	err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), true)
 	for _, want := range []string{"refusing to delete the operator CRDs", "Nothing was deleted: the operator is still installed"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -905,7 +905,7 @@ func TestOperatorLogsArgs(t *testing.T) {
 	cfg.K8s.Operator.Namespace = "op-ns"
 	rr := &recRunner{}
 	c := NewCluster(rr, cfg, nil, nil)
-	if err := c.OperatorLogs(context.Background(), kube.LogOptions{Follow: true, Tail: "10"}); err != nil {
+	if err := c.OperatorLogs(context.Background(), runner.LogOptions{Follow: true, Tail: 10}); err != nil {
 		t.Fatalf("OperatorLogs: %v", err)
 	}
 	got := rr.last()
@@ -921,24 +921,61 @@ func TestOperatorLogsArgs(t *testing.T) {
 // sibling (TestOperatorLogsArgs, TestOperatorDescribe); a typo in the label selector
 // or resource name would otherwise ship silently.
 func TestOperatorStatus(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
+	t.Run("success lists the pods by name, not by label", func(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
-		rr := &recRunner{}
+		// The two `get` views stream (Run); only the pod names are read back (Output).
+		rr := &recRunner{outQueue: [][]byte{
+			[]byte("pod/pubsubplus-eventbroker-operator-7d9f8c6b5-abcde\npod/other-pod-1\n"),
+		}}
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.OperatorStatus(context.Background()); err != nil {
 			t.Fatalf("OperatorStatus: %v", err)
 		}
-		if len(rr.calls) != 2 {
-			t.Fatalf("OperatorStatus made %d calls, want 2 (deployment + pods)", len(rr.calls))
+		if len(rr.calls) != 3 {
+			t.Fatalf("OperatorStatus made %d calls, want 3 (deployment, pod names, pods)", len(rr.calls))
 		}
 		wantDeploy := []string{"get", "deployment", "pubsubplus-eventbroker-operator", "-n", "op-ns", "-o", "wide"}
-		if got := rr.calls[0]; got.method != "Run" || !eqArgs(got.args, wantDeploy) {
-			t.Errorf("deployment get argv = %+v, want Run kubectl %v", got, wantDeploy)
+		if got := rr.calls[0]; !eqArgs(got.args, wantDeploy) {
+			t.Errorf("deployment get argv = %+v, want %v", got, wantDeploy)
 		}
-		wantPods := []string{"get", "pods", "-n", "op-ns", "-l", "control-plane=controller-manager", "-o", "wide"}
-		if got := rr.calls[1]; got.method != "Run" || !eqArgs(got.args, wantPods) {
-			t.Errorf("pods get argv = %+v, want Run kubectl %v", got, wantPods)
+		wantNames := []string{"get", "pods", "-n", "op-ns", "-o", "name"}
+		if got := rr.calls[1]; !eqArgs(got.args, wantNames) {
+			t.Errorf("pod names argv = %+v, want %v", got, wantNames)
+		}
+		wantPods := []string{"get", "pods", "-n", "op-ns", "-o", "wide", "pubsubplus-eventbroker-operator-7d9f8c6b5-abcde"}
+		if got := rr.calls[2]; !eqArgs(got.args, wantPods) {
+			t.Errorf("pods get argv = %+v, want %v", got, wantPods)
+		}
+		for _, call := range rr.calls {
+			if strings.Contains(strings.Join(call.args, " "), "control-plane") {
+				t.Errorf("no call may select by label: %+v", call)
+			}
+		}
+	})
+	t.Run("no pods found says so", func(t *testing.T) {
+		cfg := loadK8s(t)
+		cfg.K8s.Operator.Namespace = "op-ns"
+		rr := &recRunner{outQueue: [][]byte{[]byte("pod/unrelated-1\n")}}
+		log, buf := logBuf()
+		c := NewCluster(rr, cfg, log, nil)
+		if err := c.OperatorStatus(context.Background()); err != nil {
+			t.Fatalf("OperatorStatus: %v", err)
+		}
+		if len(rr.calls) != 2 {
+			t.Errorf("made %d calls, want 2 (no pod read when none was found)", len(rr.calls))
+		}
+		if !strings.Contains(buf.String(), "no pods found for deployment/pubsubplus-eventbroker-operator") {
+			t.Errorf("want the no-pods message:\n%s", buf.String())
+		}
+	})
+	t.Run("a refused pod listing is returned with the deployment named", func(t *testing.T) {
+		cfg := loadK8s(t)
+		cfg.K8s.Operator.Namespace = "op-ns"
+		rr := &recRunner{outErrQueue: []error{errFake}}
+		err := NewCluster(rr, cfg, nil, nil).OperatorStatus(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "listing the pods of deployment/"+operatorDeployment) {
+			t.Errorf("OperatorStatus = %v, want the pod listing failure named", err)
 		}
 	})
 	t.Run("stops after the deployment get fails", func(t *testing.T) {

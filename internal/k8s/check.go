@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
+
 	"solace/internal/engine"
 )
 
@@ -37,7 +40,13 @@ func (c *Cluster) Check(ctx context.Context) error { return c.Validate(ctx) }
 // to an actual server round-trip). The Echo runner returns no error, so a preview
 // passes this and shows the command it would have run.
 func (c *Cluster) Reachable(ctx context.Context) error {
-	if _, err := c.kubectlOutput(ctx, "version", "-o", "json"); err != nil {
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	// Under the Echo runner a read has no answer, which is no failure: a preview
+	// passes this check, as it always has.
+	if _, _, err := kc.ServerVersion(ctx); err != nil && !(c.isEcho() && errors.Is(err, runner.ErrUnanswered)) {
 		return fmt.Errorf("cannot reach the Kubernetes API server (check kubeconfig/context): %w", err)
 	}
 	return nil
@@ -79,7 +88,7 @@ func (c *Cluster) resolveStorageClass(ctx context.Context) (string, error) {
 	if c.Cfg.K8s.Storage.Class != "" {
 		return c.Cfg.K8s.Storage.Class, nil
 	}
-	out, err := c.kubectlOutput(ctx, "get", "sc", "-o", defaultSCJSONPath)
+	out, err := c.outputKube(ctx, "get", "sc", "-o", defaultSCJSONPath)
 	if err != nil {
 		return "", fmt.Errorf("resolving default StorageClass: %w", err)
 	}
@@ -93,11 +102,22 @@ func (c *Cluster) resolveStorageClass(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+// outputKube is the client's general Output for a read M's Get does not take (a
+// custom-columns or an all-kind jsonpath over a list), with stderr on this process's.
+func (c *Cluster) outputKube(ctx context.Context, args ...string) ([]byte, error) {
+	kc, err := c.Kube()
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := kc.Output(ctx, args, kube.RunOptions{})
+	return out, err
+}
+
 // scColumn reads one field of a StorageClass via custom-columns. kubectl prints
 // "<none>" (not empty) for an absent field, which is preserved so the caller can
 // report it rather than mistaking it for a missing class.
 func (c *Cluster) scColumn(ctx context.Context, name, field string) (string, error) {
-	out, err := c.kubectlOutput(ctx, "get", "sc", name, "-o", "custom-columns=V:"+field, "--no-headers")
+	out, err := c.outputKube(ctx, "get", "sc", name, "-o", "custom-columns=V:"+field, "--no-headers")
 	if err != nil {
 		return "", err
 	}

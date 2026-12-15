@@ -363,7 +363,7 @@ func TestValidateMovedSharedKeys(t *testing.T) {
 		{Podman, "image.passEnv", func(c *Config) { c.Image.PassEnv = "1BAD" }},
 		{Podman, "timezone", func(c *Config) { c.Timezone = "Not A Zone" }},
 
-		{Docker, "docker.cli", func(c *Config) { c.Docker.CLI = "podman" }},
+		{Docker, "docker.cli", func(c *Config) { c.Docker.CLI = "doas" }},
 		{Docker, "docker.compose", func(c *Config) { c.Docker.Compose = "v2" }},
 		{Docker, "docker.context", func(c *Config) { c.Docker.Context = "-ctx" }},
 		{Docker, "docker.projectName", func(c *Config) { c.Docker.ProjectName = "Bad Project" }},
@@ -404,7 +404,7 @@ func TestValidateMovedSharedKeys(t *testing.T) {
 			c.Podman.HealthCheck.StartPeriod = "-5s"
 		}},
 
-		{K8s, "kubernetes.cli", func(c *Config) { c.K8s.CLI = "helm" }},
+		{K8s, "kubernetes.cli", func(c *Config) { c.K8s.CLI = "sudo" }},
 		{K8s, "kubernetes.contextFile", func(c *Config) { c.K8s.ContextFile = "-kubeconfig" }},
 		{K8s, "kubernetes.context", func(c *Config) { c.K8s.Context = "two words" }},
 		{K8s, "kubernetes.name", func(c *Config) { c.K8s.Name = "Bad_Name" }},

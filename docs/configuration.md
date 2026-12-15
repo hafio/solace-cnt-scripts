@@ -165,10 +165,10 @@ kubernetes:
   contextFile: ~/solace/kubecontext
 ```
 
-The program keys take no path at all: `kubernetes.cli` is `kubectl` or `oc` and `docker.cli`
-is `docker`, each a bare name found on `PATH` -- see
+A `cli` key (`kubernetes.cli`, `docker.cli`, `podman.cli`) names one program, a bare name
+found on `PATH` or an absolute path -- see
 [the client keys](#the-client-keys-are-executable-content). A value such as `~/bin/oc` is
-refused there.
+refused there: the tool expands a `~` in a path key, never in a program.
 
 A `~` value is the one thing in this schema that does **not travel**. Every other host path
 either is absolute or resolves against the env file's own directory, so the same file
@@ -242,10 +242,10 @@ Common optional knobs:
 | `kubernetes.storage.monNodeSize` | `5Gi` | Monitor-node PVC size, a Kubernetes quantity like `msgNodeSize`. The monitor holds no message spool, so it needs far less than `msgNodeSize` |
 | `kubernetes.serviceAccount` | none | ServiceAccount the broker pods run as, a DNS-1123 subdomain. Unset lets the operator use the namespace default |
 | `kubernetes.updateStrategy` | `automatedRolling` | `automatedRolling` or `manualPodRestart` |
-| `kubernetes.cli` | `kubectl` | The cluster CLI program: `kubectl` or `oc`, found on `PATH`. A wrapper such as `microk8s kubectl` has no key: put a `kubectl` on `PATH` that runs it. **Restricted** -- see [The client keys are executable content](#the-client-keys-are-executable-content) |
+| `kubernetes.cli` | `kubectl` | The cluster CLI program: any single program, a bare name found on `PATH` or an absolute path, such as `oc`, `microk8s.kubectl` or `/opt/bin/kubectl`. It is run directly, never through a shell, with the arguments `kubectl` takes, and the tool says when it is neither `kubectl` nor `oc`. It takes no arguments of its own: a wrapper such as `microk8s kubectl` is a single program only when something on `PATH` is named that way. A privilege-escalation wrapper is refused -- see [The client keys are executable content](#the-client-keys-are-executable-content) |
 | `kubernetes.contextFile` | -- | The kubeconfig file, passed to the CLI as `--kubeconfig`. A leading `~` expands to the home directory of the user running the tool |
 | `kubernetes.context` | -- | A context of that file, passed as `--context` |
-| `docker.cli` | `docker` | The engine program: `docker`, found on `PATH`. Restricted like `kubernetes.cli` |
+| `docker.cli` | `docker` | The engine program, held to the same rules as `kubernetes.cli` and run with `docker`'s arguments; the tool says when it is not `docker`. A program that is not `docker` must accept the same arguments |
 | `docker.compose` | `plugin` | `plugin` (`docker compose`, the default) or `standalone` (the v1 `docker-compose` binary, for a host that carries only that). The compose file goes to it on stdin (`-f -`), with `--project-directory` set to the env file's directory, and is never written to disk. `standalone` has no `--context` flag, so it cannot be combined with `docker.context` |
 | `docker.context` | -- | The docker context every docker and compose command runs against, passed as `--context` |
 | `docker.projectName` *(step 2)* | `solace-event-brokers` | The compose project name: lower-case letters, digits, `_` and `-`, starting with a letter or digit. Written as the compose file's `name:`. An earlier build derived the project from `docker.name`, lower-cased with anything outside `[a-z0-9_-]` folded to `-`, so **take the old project down first** -- see [migration.md](migration.md#before-you-start-take-the-old-compose-project-down) |
@@ -259,6 +259,7 @@ Common optional knobs:
 | `tls.cert` / `tls.certKey` | -- | The server certificate and its private key, as two separate host files. **Inseparable on every platform**: setting one without the other is refused at load, in both directions. On docker and podman the broker reads the certificate as ONE file containing the key, the certificate, then the `tls.cas` chain, and this tool builds that file from them. Kubernetes takes them as two keys in a Secret and lets the operator assemble them -- a Secret carrying only `tls.crt` is one the broker cannot start a listener over |
 | `tls.cas` | -- | The CA chain the broker presents after its server certificate -- intermediates first, in the order listed. Part of the server certificate on every platform: appended to the docker/podman secret, to the Kubernetes TLS Secret's `tls.crt`, and to what `broker configure server-certs` loads, and covered by the certificate's digest, so a renewed CA is noticed like a renewed certificate. **Not** trusted CAs: those are `broker.domainCerts`, which `broker configure domain-certs` loads |
 | `<docker\|podman>.name` | `solace` | The container's name, and the stem of every derived name (the podman unit and service, the host-side secret names). A DNS label: lower-case letters, digits and `-`, starting with a letter or digit, at most 63 characters. A name that YAML would read as a boolean or number (`yes`, `off`, `0123`) is legal here and quoted in the generated compose file, so it stays the string you wrote. The compose **project** name is a separate key, `docker.projectName` (above) |
+| `podman.cli` | `podman` | The program of this tool's own podman calls: secrets, inspect, logs, ps and the version check. Held to the same rules as `kubernetes.cli`; the tool says when it is not `podman`. It must be the same file as the podman systemd runs the unit with (the quadlet generator's own): a secret this tool creates is not seen by the other podman unless both share a store. Deploy checks it after the unit is written and systemd reloaded, and before any secret is created or anything started; a different file, or a program systemd does not print, refuses the deploy naming both. The certificate update (`broker configure server-certs`) runs the same check before writing its secret. A preview skips the check |
 | `podman.rootful` | `false` | Which podman this file deploys. **Rootless is the default**: omit the key (or `false`) for the unit under `$XDG_CONFIG_HOME/containers/systemd` (else `$HOME/.config/containers/systemd`) loaded by `systemctl --user`, `runAs` defaulting to `1000:0`, and ownership applied through `podman unshare`. `true` asks for the **rootful** engine -- the unit under `/etc/containers/systemd`, the system systemd, `runAs` `1000001:0` -- and needs root. The unit directory follows from this key and is not a setting of its own; a rootless one is worked out when the file loads, so a relative `XDG_CONFIG_HOME` or a home directory that cannot be resolved is a load error (exit 2). **Declared, then checked against the account you run as**: every podman command except `generate` refuses when they disagree -- `rootful: true` as an ordinary user (it needs root), or root **without** it (rootful is never assumed; run as the rootless user itself, without `sudo`) -- so a mistyped `sudo` is a refusal rather than a second, rootful deployment. `generate` is exempt because one file must render one artifact from any account. See [Rootless podman prerequisites](operations.md#rootless-podman-prerequisites) |
 | `kubernetes.secrets.imagePull.existing` | -- | Name of an image-pull Secret that already exists; the CR references it and nothing here builds or deletes it. With `image.user`/`image.pass` set (or their `*Env` equivalents) this tool builds the Secret instead, as `<kubernetes.name>-image-pull`, applies it alongside the operator's fixed-name `regcred`, and removes both on teardown; naming one as well is an error. With neither, the CR names no pull Secret. docker and podman use the credentials for `<command> login`, having no operator and no `regcred` |
 | `kubernetes.imagePullPolicy` | `IfNotPresent` | `Always` \| `IfNotPresent` \| `Never` |
@@ -637,7 +638,7 @@ replication:
 | `endpoints[].host` / `.port` | The address, port 1-65535. Against an **appliance** mate every endpoint must carry the same host and a distinct transport: that grammar has one `connect-via` address and one non-repeatable `connect-port` per transport, so a second host or a second port of the same transport is refused when the lines are rendered rather than silently dropped |
 | `endpoints[].transport` | `plainText` (what an omitted transport means), `compressed` or `ssl`. `encrypted` is the routing name for the same thing and is refused by name, pointing at `ssl` |
 | `sites[].via` | How **this tool** reaches that site when it is the mate. Exactly one child, `kubernetes:` or `semp:` -- the key present IS the mechanism, so a `via` cannot name one thing and configure another. Read only from the OTHER site's entry: a broker takes its own access from this file's `kubernetes:`/`docker:`/`podman:` section like every other command |
-| `via.kubernetes.cli` / `.contextFile` / `.context` | The cluster client this tool runs to reach that site: the same three keys as the `kubernetes` section -- `cli` (`kubectl` or `oc`, default `kubectl`), the mate's `contextFile` (a leading `~` expands) and a `context` of it. Carry the mate's cluster in them rather than beside them. **Restricted** -- see [The client keys are executable content](#the-client-keys-are-executable-content). Replaces the single `command` string |
+| `via.kubernetes.cli` / `.contextFile` / `.context` | The cluster client this tool runs to reach that site: the same three keys as the `kubernetes` section -- `cli` (any program, default `kubectl`), the mate's `contextFile` (a leading `~` expands) and a `context` of it. Carry the mate's cluster in them rather than beside them. **Restricted** -- see [The client keys are executable content](#the-client-keys-are-executable-content). Replaces the single `command` string |
 | `via.kubernetes.namespace` / `.name` | The mate's namespace, and its PubSubPlusEventBroker name, which its pod is named after |
 | `via.semp.host` / `.port` | The mate's SEMP address. **Not derived from `endpoints`**: replication runs over the message backbone, so a reachable replication endpoint proves nothing about SEMP reachability |
 | `via.semp.tls` / `.insecure` | `https` rather than `http`, and whether to skip certificate verification for a self-signed mate. Declared, never inferred from this broker's own posture -- this hop is a WAN rather than a rack |
@@ -661,18 +662,20 @@ half-configured switchover waiting to happen.
 ## The client keys are executable content
 
 `kubernetes.cli`, `kubernetes.contextFile`, `kubernetes.context`, `docker.cli`,
-`docker.compose`, `docker.context` and the same three keys of each
+`docker.compose`, `docker.context`, `podman.cli` and the same three keys of each
 `replication.sites[].via.kubernetes` build the command line this tool runs **on your
 machine**. Env files travel -- repositories, pull requests, shared
 archives -- so the person who wrote one is routinely not the person who runs it. Treat an
 env file the way you would treat a script someone sent you: **read the client keys before
 running anything with it.**
 
-To make that review short, the keys are restricted. The command line built from them is
-accepted only when:
+The tool does not keep a list of programs it approves, because the file can always name a
+different `kubectl` on `PATH`. It holds each key to rules that keep what it runs visible and
+inert, runs the program directly, and **says aloud** when it is not the standard one. The
+command line built from the keys is accepted only when:
 
-1. **Every token is inert and visible.** No control characters (C0, DEL and the C1 range),
-   no invalid UTF-8, no whitespace inside a single
+1. **Every token is inert and visible.** No control characters (C0, DEL and the C1 range,
+   U+0085 included), no invalid UTF-8, no whitespace inside a single
    argument (any Unicode whitespace, not just the ASCII space), no invisible formatting
    characters (zero-width spaces and joiners, bidirectional overrides), no quotes, no
    backslash, no backtick, and none of `$ ; | & < > ( ) * ? [ ] { } # !`. Nothing is ever
@@ -685,81 +688,67 @@ accepted only when:
    [path key](#relative-paths-resolve-against-the-env-file-not-the-current-directory).
    A tilde anywhere else in a token is an ordinary character (an 8.3 short name such as
    `C:/Users/RUNNER~1/.kube/config` is what expansion itself produces on Windows), and a `~`
-   that is still leading when the guard runs is refused -- nothing downstream would expand it.
-3. **The program is a bare name from the allowlist.** The `cli` keys hold no `/` or `\` and no
-   leading `~` -- a path would run a file the env file chose, such as a `./kubectl` unpacked
-   beside it, rather than the one on your `PATH`. One optional `.exe` is stripped, then the
-   name must be:
-
-   | Platform | Allowed |
-   | --- | --- |
-   | Kubernetes | `kubectl`, `oc` |
-   | Docker | `docker`, `docker-compose`, `nerdctl` |
-   | Podman | `podman` |
-
-   A replication site's `via.kubernetes` line is always held to the **Kubernetes** row
-   whatever platform this end runs on: the mate may sit in a cluster while the local broker
-   runs on docker, and the program being run is a cluster CLI either way.
-
-   The shared check is stricter than this list and runs first: `kubernetes.cli` takes
-   `kubectl` or `oc` only, `docker.cli` takes `docker` only, and `docker.compose: standalone`
-   runs `docker-compose`.
-
+   that is still leading when the program is run is refused -- nothing downstream would
+   expand it. A `cli` key is never expanded.
+3. **The program is one token: a bare name or an absolute path.** A `cli` key names a single
+   program, with no whitespace, no shell or control character and no leading `-`. A bare
+   name is found on `PATH` and never in the current directory; an absolute path is run as it
+   is. A relative path such as `./kubectl` is refused, since it would run a file unpacked
+   beside the env file. The program is run directly, never through a shell, and the
+   arguments are the platform's own: this tool appends `get`, `apply` and the rest itself.
+   `docker.compose: standalone` runs `docker-compose`, and `docker.context` cannot be
+   combined with it.
 4. **Nothing after it is a bare word.** This tool builds the line itself --
-   `<cli> [--kubeconfig <contextFile>] [--context <context>]`, or `docker [--context
+   `<cli> [--kubeconfig <contextFile>] [--context <context>]`, or `<cli> [--context
    <context>] compose` -- so everything you supply is a flag's value, and a context name that
-   starts with `-` is refused by the shared check. No key carries a free-form flag or
-   subcommand, and the literal `--` is refused as well.
+   starts with `-` is refused. No key carries a free-form flag or subcommand, and the
+   literal `--` is refused as well.
 
-A wrapper such as `microk8s kubectl` or `lima nerdctl`, or a site-specific shim, has no key:
-put a `kubectl` or `docker` on `PATH` that runs it. `--allow-command` is still accepted -- it
-takes a bare name, never a path, exists **only** as a command-line flag, and is rejected on
-any `generate` command, where nothing executes -- but the `cli` keys are held to the programs
-above before the guard runs, so it no longer approves a wrapper. There is deliberately no
-env-file key, environment variable, or any other way for a config to widen its own allowlist:
-the authority to run something unusual belongs to the person who can see what they are
-approving.
+**When the program is not the standard one, the tool says so.** Once per run, before any
+work starts, it prints one info line naming it, such as `running /opt/bin/kubectl in place of
+kubectl` (Kubernetes), `... in place of docker` or `... in place of podman`. The tool then
+goes on: nothing is asked, because the file's author may be you. Beside it each program this
+env file names is resolved and printed as `==> using <name>: <resolved path>`.
 
-**Privilege escalation is never approvable**, by the config or by you: `sudo`, `sudoedit`,
+A wrapper such as `microk8s kubectl` or `lima nerdctl` is two tokens and has no key: name a
+single program instead, one that is on `PATH` under that name (`microk8s.kubectl`) or an
+absolute path to a script that runs it. Whatever program a key names must take the platform's
+own arguments. `--allow-command` is gone -- there is nothing left to approve. See
+[migration.md](migration.md#the-client-programs-and---allow-command).
+
+**Privilege escalation is never accepted**, in any client key: `sudo`, `sudoedit`,
 `doas`, `su`, `pkexec`, `run0`, `runuser`, `sg`, `systemd-run`, `machinectl`, `setpriv`,
 `capsh`, `unshare`, `nsenter`, `chroot`, `gosu`, `su-exec`, `setuidgid`, `s6-setuidgid`,
-`chpst`, `runas` and `gsudo` are refused as `--allow-command` values and in any client
-key, in any casing
-(`Sudo` and `SUDO.exe` too -- Windows and a default macOS filesystem resolve those to the same
-binary, so matching them exactly would have let a capital letter through a floor that is
-supposed to stop everyone). The allowlist in rule 2 above is the opposite: it stays
-case-sensitive on purpose, because `KUBECTL` is a genuinely different file where filesystems
-say it is, and a positive match that folded case would approve a binary nobody listed. This is
-not a
+`chpst`, `runas` and `gsudo` are refused, in any casing (`Sudo` and `SUDO.exe` too --
+Windows and a default macOS filesystem resolve those to the same binary). This is not a
 ban on running as root -- rootful podman needs it. It is about *where* you elevate. A
-a program in front of the engine would elevate every command this tool issues, for the whole
-life of an env
-so the privilege belongs to one invocation you chose:
+program in front of the engine would elevate every command this tool issues, for the whole
+life of an env file, so the privilege belongs to one invocation you chose:
 
 ```sh
 sudo solace-util broker deploy -e prod.yaml   # yes (prod.yaml is a podman env file)
 # sudo in front of the engine, set in the env file   # never: no key exists for it
 ```
 
-The rules above are the shared `execguard` package's, the same ones solmq-conn-util applies,
-so both tools refuse the same things in the same words. The same check runs twice -- once when the env file is loaded, and again immediately before
-any command line is built -- from a single implementation, so a hostile file is inert even
-on a path that skipped validation.
+The rules above are the shared module's, the same ones solmq-conn-util applies, so both
+tools refuse the same things in the same words. The check runs when the env file is loaded
+and again when the client is built, so a hostile file is inert even on a path that skipped
+validation.
 
 **What this does not protect against.** Two things are out of scope, and no amount of
 parsing would fix either:
 
 - **A compromised machine.** If an attacker has already put a trojan `kubectl` on your
   `PATH`, they own the host; nothing this tool checks can help. What it does do is make the
-  binary's real location visible -- before any work starts, each binary this env file names
-  (the client keys) is resolved and
-  printed as `==> using <name>: <resolved path>`, and `-v/--verbose` prints every command as
-  it runs -- and refuse to resolve a bare name from the current directory.
+  program's real location visible -- before any work starts, each program this env file names
+  is resolved and printed, and `-v/--verbose` prints every command as it runs -- and refuse
+  to resolve a bare name from the current directory.
 - **Config that is malicious but perfectly legitimate in form.** `kubernetes.namespace: production`,
   or a valid `kubectl --context` aimed at the wrong cluster, is a review problem. So is a
   flag's *value*: `contextFile` and `context` reach the CLI as the values of `--kubeconfig`
-  and `--context`, and no check can tell a kubeconfig you meant from one you did not. The hard
-  guarantee covers the program and every bare word -- not those values.
+  and `--context`, and no check can tell a kubeconfig you meant from one you did not. So is
+  the program itself: an absolute path to a program that is not `kubectl` runs whatever that
+  file does. The hard guarantee covers the shape of every token -- not what they name.
 
 Rendering executes nothing: every `generate` command only ever calls the templating package,
 never an external command, so pointing one at an env file you did not write cannot run
@@ -830,11 +819,12 @@ privileged one and says so; raise it per user as needed.
 
 `KUBE` converts to the client keys: `oc` becomes `cli: oc`; `kubectl --kubeconfig <file>`
 becomes `cli: kubectl` and `contextFile`; `kubectl --context <name>` becomes `cli: kubectl` and
-`context`; anything else -- a wrapper such as `microk8s kubectl`, a path to the binary, other
-flags -- becomes `cli: kubectl` with a warning naming what was dropped, so put a `kubectl` on
-`PATH` that does what the old value did. `KUBE=echo` is dropped with a warning. A
-`CONTAINER_RUNTIME` other than the platform's own engine has no key and is dropped with a
-warning too.
+`context`; the program may be any single one (a path to the binary included); anything else -- a
+wrapper such as `microk8s kubectl` or `sudo kubectl`, other flags -- becomes `cli: kubectl` with a
+warning naming what was dropped, so put a `kubectl` on `PATH` that does what the old value did.
+`KUBE=echo` is dropped with a warning. `CONTAINER_RUNTIME` becomes the platform's `cli` when it is
+one program (`nerdctl`, `/opt/bin/docker`); the other engine's name, two words or a
+privilege-escalation wrapper are dropped with a warning.
 
 **`SOLBK_MSGNODE_CPU` and `DOCKER_MODE="run"` are dropped with a warning.** Broker CPU is fixed by
 the scaling tier rather than set by hand (see [Scaling](#scaling)), and docker always deploys

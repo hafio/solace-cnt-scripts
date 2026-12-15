@@ -9,6 +9,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/systemd"
 
 	"solace/internal/config"
 	"solace/internal/engine"
@@ -103,7 +104,7 @@ func (m *Manager) checkLimits(ctx context.Context, fix bool) error {
 	// in for them.
 	user := ""
 	if m.rootlessPodman() {
-		user = m.hostUserName(ctx, m.Geteuid())
+		user = m.hostUserName(m.Geteuid())
 	}
 	nrOpen := m.checkNrOpen(ctx, fix)
 	userMgr := m.checkUserManagerLimits(ctx, user)
@@ -182,22 +183,34 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 	}
 	r := m.report()
 	unit := fmt.Sprintf("user@%d.service", m.Geteuid())
-	// m.R.Output directly, NOT m.systemctl: that helper prepends --user when
-	// rootless, and this is a question for the SYSTEM manager about a system unit.
-	out, err := engine.Output(ctx, m.R, runner.Cmd{Argv: []string{"systemctl", "show", unit,
-		"-p", "LimitNOFILE", "-p", "LimitNOFILESoft", "-p", "LimitMEMLOCK", "-p", "LimitCORE",
-		"-p", "DelegateControllers"}})
+	// ShowOptions.System, NOT the client's own manager: that one is --user when rootless,
+	// and this is a question for the SYSTEM manager about a system unit.
+	sc, err := m.systemdClient(ctx)
 	if err != nil {
 		r.Fail("user manager: cannot read %s limits", unit)
 		return fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err)
 	}
-	if len(strings.TrimSpace(string(out))) == 0 {
+	got, _, err := sc.Show(ctx, unit, systemd.ShowOptions{System: true}, "LimitNOFILE", "LimitNOFILESoft",
+		"LimitMEMLOCK", "LimitCORE", "DelegateControllers")
+	var rerr *runner.Error
+	if errors.As(err, &rerr) && rerr.Kind == runner.ErrUnanswered && rerr.Code == 0 {
 		// Nothing to read rather than a short limit: same position as a probe that
 		// could not run, so it skips rather than refusing a host it cannot judge.
 		r.Skip("user manager: skipped (%s reported nothing)", unit)
 		return nil
 	}
-	props := parseUnitProps(out)
+	if err != nil {
+		r.Fail("user manager: cannot read %s limits", unit)
+		return fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err)
+	}
+	// A property systemd cannot answer is omitted rather than guessed at, so the loop
+	// below fails loud on it.
+	props := map[string]string{}
+	for k, v := range got {
+		if v != "" {
+			props[k] = v
+		}
+	}
 	cb := m.Cfg.ContainerBlock(m.P)
 	coreMin := m.coreFloor()
 	var short []string
@@ -327,8 +340,7 @@ func (m *Manager) checkSessionNoFile(ctx context.Context, user string) error {
 // the user manager and then fails every broker cli, shell, configure and perform command
 // with crun's `setrlimit RLIMIT_CORE: Operation not permitted`.
 //
-// The read and the comparison are the shared rootless.ProcLimits, HardLimit and
-// CheckCore; the drop-in that grants the limit, and the ulimits.core key that lowers
+// The read and the comparison are the shared rootless.Host.HardLimit and CheckCore; the drop-in that grants the limit, and the ulimits.core key that lowers
 // the ask, are this tool's and follow the shared refusal.
 func (m *Manager) checkSessionCore(ctx context.Context, user string) error {
 	if !m.rootlessPodman() {
@@ -336,7 +348,7 @@ func (m *Manager) checkSessionCore(ctx context.Context, user string) error {
 	}
 	r := m.report()
 	want := m.coreFloor()
-	got, err := m.sessionCoreLimit(ctx)
+	got, err := m.sessionCoreLimit()
 	if errors.Is(err, errLimitUnreadable) {
 		r.Skip("session core: skipped (/proc/self/limits answered nothing)")
 		return nil
@@ -360,24 +372,19 @@ func (m *Manager) checkSessionCore(ctx context.Context, user string) error {
 }
 
 // sessionCoreLimit reads this session's HARD core limit, in bytes, from
-// /proc/self/limits (rootless.ProcLimits, run through the runner so it asks the host
-// the runner reaches). Not `ulimit -Hc`: the shell reports that in blocks whose size
-// depends on which shell sh is, while /proc/self/limits always says bytes, the unit
-// ulimits.core is written in. The cat inherits the session's limits, so its own entry
-// is the session's.
+// /proc/self/limits through the shared Host (rootless.Host.HardLimit; this process's own
+// file, so its entry is the session's). Not `ulimit -Hc`: the shell reports that in blocks
+// whose size depends on which shell sh is, while /proc/self/limits always says bytes, the
+// unit ulimits.core is written in.
 //
-// A probe that cannot run, or answers nothing, is errLimitUnreadable (no /proc here: a
-// host this cannot see into). An answer that does not parse is an anomaly and is not.
-func (m *Manager) sessionCoreLimit(ctx context.Context) (int, error) {
-	probe := rootless.ProcLimits()
-	out, err := engine.Output(ctx, m.R, probe)
-	if err != nil {
-		return 0, fmt.Errorf("%w (`%s`): %w", errLimitUnreadable, strings.Join(probe.Argv, " "), err)
+// A file that cannot be read, or is empty, is errLimitUnreadable (no /proc here: a host
+// this cannot see into). An answer that does not parse is an anomaly and is not.
+func (m *Manager) sessionCoreLimit() (int, error) {
+	got, err := m.Host.HardLimit("Max core file size")
+	if errors.Is(err, rootless.ErrNoLimits) {
+		return 0, fmt.Errorf("%w: %w", errLimitUnreadable, err)
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		return 0, fmt.Errorf("%w (`%s` printed nothing)", errLimitUnreadable, strings.Join(probe.Argv, " "))
-	}
-	return rootless.HardLimit(string(out), "Max core file size")
+	return got, err
 }
 
 // hostLimit reads one number out of a shell probe. Through a shell for the reason
@@ -393,20 +400,6 @@ func (m *Manager) hostLimit(ctx context.Context, script string) (int, error) {
 		return 0, fmt.Errorf("%w (`sh -c %q` printed nothing)", errLimitUnreadable, script)
 	}
 	return rootless.ParseLimit(got, script)
-}
-
-// parseUnitProps reads systemd's KEY=value output. A property systemd cannot
-// answer is omitted rather than guessed at, so the caller fails loud on it.
-func parseUnitProps(out []byte) map[string]string {
-	props := map[string]string{}
-	for _, line := range strings.Split(string(out), "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok || v == "" {
-			continue
-		}
-		props[k] = v
-	}
-	return props
 }
 
 // missingControllers reports which of delegatedControllers a DelegateControllers

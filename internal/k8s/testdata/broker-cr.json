@@ -4,7 +4,10 @@
       "metadata": {
         "name": "dev-broker",
         "namespace": "solace",
-        "creationTimestamp": "2026-08-21T09:24:04Z"
+        "creationTimestamp": "2026-08-21T09:24:04Z",
+        "labels": {
+          "app.kubernetes.io/managed-by": "solace-util"
+        }
       },
       "status": {
         "broker": {

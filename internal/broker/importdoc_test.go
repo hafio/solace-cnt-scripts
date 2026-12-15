@@ -104,7 +104,7 @@ func renderImportDocs() []byte {
 	b.WriteString("section by section, using the broker's own `! Configure X` / `! Create X` comments\n")
 	b.WriteString("as the unit. The classification is compiled in -- there is no config key and no\n")
 	b.WriteString("flag -- because an artifact that chose what to execute would be untrusted input\n")
-	b.WriteString("doing what `internal/config/execguard.go` exists to prevent.\n\n")
+	b.WriteString("doing what the checks of the client keys (`cli`, `compose`, `context`) exist to prevent.\n\n")
 	b.WriteString("A section marked **skip** is REMOVED by `export-config` -- the artifact never contains\n")
 	b.WriteString("it, and records the omission as a `! solace-util-omitted:` line -- and cannot be opted\n")
 	b.WriteString("into. `import-config` ignores such a section if an older or hand-edited artifact still\n")

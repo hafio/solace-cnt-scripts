@@ -47,12 +47,8 @@ func AdminSecretInUse(cfg *config.Config) string {
 // the reader replication already uses, and adds the next step that fits whichever Secret
 // it was.
 func ReadAdminPassword(r runner.Runner, cfg *config.Config) (string, error) {
-	cmd, err := cfg.ClusterCommand()
-	if err != nil {
-		return "", err
-	}
 	name := AdminSecretInUse(cfg)
-	pass, err := readSecretKey(r, cmd, cfg.K8s.Namespace, name, adminPassKey, fmt.Sprintf("broker %q", cfg.K8s.Name))
+	pass, err := readSecretKey(r, cfg.KubeConfig(), cfg.K8s.Namespace, name, adminPassKey, fmt.Sprintf("broker %q", cfg.K8s.Name))
 	if err == nil {
 		return pass, nil
 	}
@@ -89,9 +85,8 @@ func ReadAdminPassword(r runner.Runner, cfg *config.Config) (string, error) {
 // already needs to confirm its own apply -- rather than `list`, which a Role written for
 // this tool's own operations need not grant.
 func (c *Cluster) LiveAdminSecret(ctx context.Context) (name string, found bool, err error) {
-	raw, err := c.outKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true, Output: "json"}, brokerResource, c.Cfg.K8s.Name)
-	})
+	raw, err := c.getRaw(ctx, getRead{kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true},
+		[]string{brokerResource, c.Cfg.K8s.Name}})
 	if err != nil {
 		return "", false, err
 	}
@@ -132,7 +127,7 @@ func (c *Cluster) LiveAdminSecret(ctx context.Context) (name string, found bool,
 //
 // Both reads are BY NAME -- this broker's CR, and its own data claims -- so each needs
 // only `get` on its kind. Neither is probed first: a read is not a requirement, so each is
-// simply made, and a read the cluster REFUSES (kube.Forbidden on kubectl's own words) is
+// simply made, and a read the cluster REFUSES (kube.IsForbidden) is
 // told apart from every other failure. A refused CR read is not fatal: the deploy's own
 // apply, not this check, is what needs that grant, and the data check below decides. A
 // refused claims read is a WARNING naming what went unchecked and the way to settle it, and
@@ -174,8 +169,8 @@ func (c *Cluster) AdminPasswordPreflight(ctx context.Context) error {
 		want[pvcName(c.Cfg, role)] = true
 		what = append(what, pvcName(c.Cfg, role))
 	}
-	stderr, err := c.getJSONTee(ctx, &pvcs, getRead{kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true}, what})
-	if err != nil && kube.Forbidden(stderr) {
+	err := c.getJSON(ctx, &pvcs, getRead{kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true}, what})
+	if err != nil && kube.IsForbidden(err) {
 		c.progress().Warn("not checked: whether namespace %s holds an earlier broker's data -- this identity may "+
 			"not get persistentvolumeclaims there. If broker %s was removed with its data kept, set semp.adminPass "+
 			"to its admin password (or kubernetes.secrets.credentials.existing to a Secret holding it) before "+

@@ -281,7 +281,7 @@ body{font-family:'Inter',system-ui,sans-serif;font-size:.88rem;color:var(--tp);b
       <div class="f"><label>Namespace (mandatory)</label><input id="i-kns" value="solace" oninput="gen()"></div>
     </div>
     <div class="fr">
-      <div class="f"><label>Cluster CLI</label><select id="i-kcli" onchange="gen()"><option value="">default (kubectl)</option><option>kubectl</option><option>oc</option></select><div class="h">Found on PATH. A wrapper such as <code>microk8s kubectl</code> has no key: put a kubectl on PATH that runs it.</div></div>
+      <div class="f"><label>Cluster CLI</label><select id="i-kcli" onchange="gen()"><option value="">default (kubectl)</option><option>kubectl</option><option>oc</option></select><div class="h">kubectl or oc. Any other single program (a bare name or an absolute path) is set as <code>cli</code> in the generated file by hand.</div></div>
       <div class="f"><label>Service account</label><input id="i-ksa" placeholder="(namespace default)" oninput="gen()"></div>
     </div>
     <div class="fr">

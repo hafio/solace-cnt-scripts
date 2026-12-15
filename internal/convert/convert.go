@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/containercli"
+	kubeclient "github.com/hafio/go-deploy-utility/kube"
+
 	"solace/internal/config"
 )
 
@@ -89,11 +92,11 @@ func Convert(src []byte, source string, platform config.Platform) (Result, error
 	}
 	if err := validateOutput(body, p); err != nil {
 		// "will not load as-is" rather than "is incomplete": the failure is usually a
-		// mandatory field the source never set, but it can equally be a legacy
-		// KUBE/CONTAINER_RUNTIME the execution guard refuses (a wrapper such as
-		// `microk8s kubectl`, which now needs --allow-command). Both are the same
-		// thing to the user -- edit the file or approve the binary before running it
-		// -- and the wrapped error names which one it was.
+		// mandatory field the source never set, but it can equally be another value the
+		// shared module's check refuses. Both are the same thing to the user -- edit the file
+		// before running it -- and the wrapped error names which one it was. (KUBE and
+		// CONTAINER_RUNTIME never cause it: a value the client rules refuse is dropped with
+		// its own warning.)
 		warns = append(warns, fmt.Sprintf("the converted file will not load as-is: %v", err))
 	}
 	return Result{YAML: []byte(body), Platform: p, Warnings: warns}, nil
@@ -508,16 +511,32 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 					"), which has no "+string(p)+" equivalent -- dropped")
 			}
 		}
-		// CONTAINER_RUNTIME named the engine binary. docker.cli takes only docker, and
-		// podman's engine is always podman, so anything else has no home (answer 7A, the
-		// same as KUBE): the default is written and the warning says what to do.
+		// CONTAINER_RUNTIME named the engine binary. docker.cli and podman.cli take any single
+		// program, so a value that is one is written as the platform's cli. The name of the
+		// other engine, or a value the client rules refuse (two words, a wrapper such as sudo),
+		// has no home: the default is left and the warning says what to do.
 		cli := ""
-		if rt := strings.TrimSpace(v.s("CONTAINER_RUNTIME")); rt != "" && rt != string(p) {
-			warns = append(warns, fmt.Sprintf("CONTAINER_RUNTIME=%q has no %s key: the engine is %s, found on "+
-				"PATH, so it was dropped -- put a %s on PATH that runs what you need (a link, or a two-line "+
-				"script)", rt, string(p), string(p), string(p)))
-		} else if rt == "docker" && p == config.Docker {
-			cli = "docker"
+		if rt := strings.TrimSpace(v.s("CONTAINER_RUNTIME")); rt != "" {
+			engine := containercli.Docker
+			if p == config.Podman {
+				engine = containercli.Podman
+			}
+			other := containercli.Podman
+			if p == config.Podman {
+				other = containercli.Docker
+			}
+			switch err := (containercli.Config{Engine: engine, CLI: rt}).Check(); {
+			case rt == string(other):
+				warns = append(warns, fmt.Sprintf("CONTAINER_RUNTIME=%q names the %s engine, but this file is "+
+					"converted for %s, so it was dropped -- the %s key takes the program of %s's own commands",
+					rt, other, p, string(p)+".cli", p))
+			case err != nil:
+				warns = append(warns, fmt.Sprintf("CONTAINER_RUNTIME=%q cannot be the %s.cli key (one program, "+
+					"no arguments, no privilege-escalation wrapper), so it was dropped -- put a program on PATH "+
+					"that runs what you need (a link, or a two-line script)", rt, p))
+			default:
+				cli = rt
+			}
 		}
 		d.sectionMarker(string(p), func(d *doc) {
 			d.kv("cli", cli)
@@ -611,11 +630,14 @@ type kubeCLI struct{ cli, contextFile, context string }
 //	oc                            cli: oc
 //	kubectl --kubeconfig <file>   cli: kubectl, contextFile: <file>
 //	kubectl --context <name>      cli: kubectl, context: <name>
+//	/opt/bin/kubectl              cli: /opt/bin/kubectl
 //	anything else                 cli: kubectl, and a warning naming what was dropped
 //
-// "Anything else" is a wrapper (`microk8s kubectl`), a path to the binary, or another
-// flag: none has a key, so the file gets the plain kubectl and the warning says to put a
-// kubectl on PATH that does what the old value did.
+// The program is any single one the client rules take (`oc`, `/opt/bin/kubectl`); a
+// privilege-escalation wrapper (`sudo kubectl`) is refused, as is a wrapper that was two
+// words (`microk8s kubectl`), and another flag has no key either: the file then gets the
+// plain kubectl and the warning says to put a kubectl on PATH that does what the old value
+// did.
 //
 // It is read unconditionally, even on a container platform, so the variable is
 // consumed silently there instead of being reported unmapped.
@@ -636,7 +658,9 @@ func kubeClient(v *vars) (kubeCLI, []string) {
 	}
 	words := strings.Fields(kube)
 	out := kubeCLI{cli: words[0]}
-	ok := words[0] == "kubectl" || words[0] == "oc"
+	// Any single program the client rules take is the cli; two words such as
+	// `microk8s kubectl` fail below, where the second word is no flag.
+	ok := (kubeclient.Config{CLI: words[0]}).Check() == nil
 	for i := 1; ok && i < len(words); i++ {
 		flag, val, inline := strings.Cut(words[i], "=")
 		if !inline {

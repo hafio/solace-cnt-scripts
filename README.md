@@ -45,7 +45,7 @@ needs and is safe to re-run.
 | This file | Install, quick start, the commands you type most |
 | [docs/commands.md](docs/commands.md) | Every command and every flag, generated from the command tree |
 | [docs/abbreviation.md](docs/abbreviation.md) | Every short form -- commands, roles, `--platform`, flag shorthands -- and how each is resolved |
-| [docs/configuration.md](docs/configuration.md) | The env file: keys, platform detection, scaling, secrets, replication, the client-key allowlist, `convert` |
+| [docs/configuration.md](docs/configuration.md) | The env file: keys, platform detection, scaling, secrets, replication, the client keys, `convert` |
 | [docs/operations.md](docs/operations.md) | Day-2: preflight, config order, HA mechanics, re-deploying, removal, data replication, upgrades, troubleshooting |
 | [docs/developer.md](docs/developer.md) | Build, dev-script tasks, gates, goldens, releases, repo layout |
 | [docs/migration.md](docs/migration.md) | Moving an env file from an earlier release: old and new key paths, keys that went, new defaults, the Secret change |
@@ -216,9 +216,11 @@ earlier release needs its keys moved first: [docs/migration.md](docs/migration.m
 
    The namespace is only offered for deletion once nothing of anyone else's is left in it
    (this broker and what it owns are not counted). If anything you did not deploy is still
-   there, it is listed and the namespace is kept -- on every path, `--no-prompt` included. A
-   refused `delete namespaces`, a "no", no terminal or a failed delete keeps it too, with a
-   warning; the removal itself still succeeds.
+   there, it is listed and the namespace is kept -- on every path, both flags included. At a
+   terminal it asks a yes and then the namespace's name typed in full. `--no-prompt` alone
+   keeps the namespace; `broker remove --no-prompt --delete-namespace` deletes an empty one
+   without asking. A refused `delete` on the namespace, a "no", a wrong name, no terminal or a
+   failed delete keeps it too, with a warning; the removal itself still succeeds.
 
 ### Docker / Podman
 
@@ -292,9 +294,9 @@ The full surface -- every command, argument, and flag with its default -- is
 | `operator deploy` | kubernetes | Install the cluster-scoped operator. Re-run from another env file and its watch list grows |
 | `operator remove` | kubernetes | Remove it, or narrow its watch list if other namespaces still need it |
 | `broker deploy` | all | Prerequisites and the broker, idempotent (`--restart`, and `--no-prompt` on docker/podman; `--pod` names this host) |
-| `broker remove` | all | Remove the broker. Data kept unless `--delete-data`; the namespace only if nothing else is in it |
+| `broker remove` | all | Remove the broker. Data kept unless `--delete-data`; the namespace (Kubernetes) only if nothing else is in it, and only after a yes and its typed name, or `--no-prompt --delete-namespace` |
 | `broker generate` | all | Print what `broker deploy` would apply, without applying it |
-| `broker status` | all | Pods/services/statefulset, or the local container. `--all`, `--detail`, `--pod`, `--watch`/`--interval` |
+| `broker status` | all | Pods/services/statefulset, or the local container. `--all` (every broker: by the tool's label, a part of the name and the image's own name on docker/podman; every broker resource on Kubernetes), `--detail`, `--pod`, `--watch`/`--interval` |
 | `broker logs` | all | Read the broker's logs. `--follow`, `--tail`, `--since`, `--pod` |
 | `broker cli` / `broker shell` | all | Open an interactive Solace CLI or shell (`--pod` picks the pod) |
 | `broker copy from` / `into` | all | Copy files out of or into the broker |
@@ -354,9 +356,10 @@ command that cannot use it is refused by name rather than quietly ignored.
 | `--platform <name>` | -- | Platform to drive: `kubernetes` (`kube`), `docker` (`dk`) or `podman` (`pm`). Default: the one the env file declares, or a prompt if it declares several |
 | `-v`, `--verbose` | `false` | Announce every external command as it runs (`==> exec: <resolved path> <args>`). By default the binaries this env file names are resolved and listed once, up front |
 
-Every command that executes something also takes `--allow-command <name>`, which approves
-one extra binary for this env file's platform command for that run only. It is rejected on
-the `generate` tree, where nothing executes. See [The client keys are
+The program a command runs is named by the env file's `cli` keys (`kubernetes.cli`,
+`docker.cli`, `podman.cli`): any single program, a bare name or an absolute path, run
+directly. When it is not the standard one the tool says so once, up front, and goes on; there
+is no `--allow-command`. See [The client keys are
 executable content](docs/configuration.md#the-client-keys-are-executable-content).
 
 There is no global `--yes` and no `--dry-run`. Confirmation is per-command: only the

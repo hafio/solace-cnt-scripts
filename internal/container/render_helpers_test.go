@@ -27,3 +27,14 @@ func mustQuadlet(t testing.TB, c *config.Config, id config.NodeIdentity) []byte 
 	}
 	return b
 }
+
+// mustQuadletDigest is the digest the deploy label of this Config's unit carries, the value a
+// running container created from it reports (podman.Changed compares it with the new unit's).
+func mustQuadletDigest(t testing.TB, c *config.Config, id config.NodeIdentity) string {
+	t.Helper()
+	f, err := render.QuadletFile(c, id)
+	if err != nil {
+		t.Fatalf("render.QuadletFile: %v", err)
+	}
+	return f.Digest
+}

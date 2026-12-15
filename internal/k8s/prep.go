@@ -10,7 +10,6 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
-	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
 	"solace/internal/render"
@@ -32,7 +31,7 @@ func (c *Cluster) out() io.Writer {
 // Confirm func seam rather than a writer. Every other confirmation lives in
 // internal/cli, which owns the terminal.
 
-// readNamespace asks whether ns exists, BY NAME (kube.GetNamespace). That is a question a
+// readNamespace asks whether ns exists, BY NAME (kube.Client.NamespaceState). That is a question a
 // namespace-scoped identity can answer: a RoleBinding in ns whose role reads namespaces
 // -- the built-in view, edit and admin all do -- authorizes `get namespace <ns>`, because
 // a request about one namespace is evaluated in that namespace. `create namespaces` never
@@ -40,7 +39,7 @@ func (c *Cluster) out() io.Writer {
 // there refused exactly the identity this tool most often runs as.
 //
 // Only the exact `namespace/<ns>` line counts as existing and only an empty answer as
-// absent (kube.ParseNamespace); a failed read, or anything else on stdout, is unknown and
+// absent (NamespaceState reads both); a failed read, or anything else on stdout, is unknown and
 // leaves the decision to the create probe. Under the Echo runner the read is echoed and
 // answers nothing, so a preview takes the first-deploy path.
 //
@@ -49,11 +48,15 @@ func (c *Cluster) out() io.Writer {
 // PATCHes a namespace that lacks its last-applied annotation, and that needs `patch` on
 // namespaces, which the built-in admin and edit roles do not grant.
 func (c *Cluster) readNamespace(ctx context.Context, ns string) kube.NamespaceState {
-	out, err := c.outKube(ctx, func(b []string) runner.Cmd { return kube.GetNamespace(b, ns) })
+	kc, err := c.Kube()
 	if err != nil {
 		return kube.NamespaceUnknown
 	}
-	return kube.ParseNamespace(string(out), ns)
+	state, _, err := kc.NamespaceState(ctx, ns)
+	if err != nil {
+		return kube.NamespaceUnknown
+	}
+	return state
 }
 
 // missingNamespace words a failed create probe for a namespace known to be absent. The
@@ -65,11 +68,11 @@ func (c *Cluster) missingNamespace(ns string, err error) error {
 	if !errors.As(err, &refused) {
 		return err
 	}
-	base, baseErr := c.base()
-	if baseErr != nil {
-		return baseErr
+	kc, kcErr := c.Kube()
+	if kcErr != nil {
+		return kcErr
 	}
-	return kube.MissingNamespace(base, ns, err)
+	return kc.MissingNamespace(ns, err)
 }
 
 // CreateNamespace makes sure the broker namespace exists before the first namespaced
@@ -114,7 +117,7 @@ func (c *Cluster) CreateNamespace(ctx context.Context) error {
 }
 
 // DeleteNamespace removes the broker namespace and everything left in it (111), through
-// kube.DeleteNamespace: --ignore-not-found makes a repeat teardown a no-op rather than an
+// the client's DeleteNamespace: --ignore-not-found makes a repeat teardown a no-op rather than an
 // error.
 //
 // Whether it should be is not this method's decision -- it is already made by the time
@@ -126,7 +129,12 @@ func (c *Cluster) CreateNamespace(ctx context.Context) error {
 // probes again: a second copy of either is a second list to keep aligned with the gate.
 func (c *Cluster) DeleteNamespace(ctx context.Context) error {
 	c.logf("deleting namespace %s", c.ns())
-	return c.runKube(ctx, func(b []string) runner.Cmd { return kube.DeleteNamespace(b, c.ns()) })
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	_, err = kc.DeleteNamespace(ctx, c.ns(), 0)
+	return err
 }
 
 // secretPreflight fails loud before any manifest is built when the certificate inputs
@@ -280,7 +288,7 @@ func (c *Cluster) DeleteSecrets(ctx context.Context) error {
 	}
 	for _, name := range names {
 		c.logf("deleting secret %s", name)
-		if err := c.kubectl(ctx, "delete", "secret", name, "-n", c.ns(), "--ignore-not-found"); err != nil {
+		if err := c.deleteNamed(ctx, "secret", name); err != nil {
 			return err
 		}
 	}
@@ -346,12 +354,12 @@ func (c *Cluster) ServerCertChanged(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	name := c.Cfg.TLSServerSecretName()
-	// jsonpath rather than -o json, so the Secret's data -- the private key -- is
-	// never read back into this process. The name line says whether it exists.
+	// jsonpath on the metadata only, so the Secret's data -- the private key -- is never
+	// read back into this process. The name line says whether it exists. The client's Get
+	// refuses a Secret read but for its names, so this goes through the general Output: the
+	// one call of this tool that reads a Secret that way, and the path holds no `.data`.
 	path := `{.metadata.name}{"\n"}{.metadata.annotations.` + strings.ReplaceAll(render.CertDigestLabel, ".", `\.`) + `}`
-	out, err := c.outKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true, Output: "jsonpath=" + path}, "secret", name)
-	})
+	out, err := c.outputKube(ctx, "get", "secret", name, "-n", c.ns(), "--ignore-not-found", "-o", "jsonpath="+path)
 	if err != nil {
 		c.progress().Warn("could not read TLS Secret %s to compare certificates (%v); treating the certificate as changed.",
 			name, err)
@@ -374,9 +382,11 @@ func (c *Cluster) ServerCertChanged(ctx context.Context) (bool, error) {
 // keeps serving the old one, so the warning says so and names the way to finish.
 func (c *Cluster) BrokerPodsExist(ctx context.Context) bool {
 	pod := podName(c.Cfg, config.Primary)
-	out, err := c.outKube(ctx, func(b []string) runner.Cmd {
-		return kube.Get(b, kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true, Output: "name"}, "pod", pod)
-	})
+	kc, err := c.Kube()
+	var out []byte
+	if err == nil {
+		out, _, err = kc.Get(ctx, kube.GetOptions{Namespace: c.ns(), IgnoreNotFound: true, Output: "name"}, "pod", pod)
+	}
 	if err != nil {
 		c.progress().Warn("could not read pod %s (that needs get on pods in %s), so no restart is offered for "+
 			"the renewed server certificate; if the broker is running it serves the previous one until its pods "+

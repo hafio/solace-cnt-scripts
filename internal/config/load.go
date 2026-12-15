@@ -37,14 +37,8 @@ func DecodeStrict(raw []byte) (*Config, error) {
 // round's: decode strictly, resolve the ...Env references, fill this tool's defaults,
 // expand a leading '~' in the path keys, the shared module's check (every problem at
 // once), then this tool's own rules (the first one fails). Validate has both halves.
-//
-// allowCommands carries the operator's --allow-command approvals. It is variadic
-// so every caller that has none stays unchanged, and it is applied BEFORE Validate
-// so the execution guard sees the same allowlist the executors will (execguard.go).
-// It arrives as a function argument rather than a schema field on purpose: nothing
-// in the file being read can put a value here.
-func Load(path string, p Platform, allowCommands ...string) (*Config, error) {
-	return load(path, p, (*Config).Validate, false, allowCommands)
+func Load(path string, p Platform) (*Config, error) {
+	return load(path, p, (*Config).Validate, false)
 }
 
 // LoadLight reads the YAML env file at path for every command but validate, deploy
@@ -53,14 +47,13 @@ func Load(path string, p Platform, allowCommands ...string) (*Config, error) {
 // Validate: the guards on the keys that reach a command line, and every value present
 // held to its grammar. A file holding only the keys a command uses loads, and a
 // variable an ...Env key names may be unset (UnsetSecret).
-func LoadLight(path string, p Platform, allowCommands ...string) (*Config, error) {
-	return load(path, p, (*Config).ValidateLight, true, allowCommands)
+func LoadLight(path string, p Platform) (*Config, error) {
+	return load(path, p, (*Config).ValidateLight, true)
 }
 
 // load is Load and LoadLight, with the check and the reading of an unset variable that
 // differ between them.
-func load(path string, p Platform, check func(*Config, Platform) error, light bool,
-	allowCommands []string) (*Config, error) {
+func load(path string, p Platform, check func(*Config, Platform) error, light bool) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read env file %q: %w", path, err)
@@ -72,9 +65,6 @@ func load(path string, p Platform, check func(*Config, Platform) error, light bo
 	// Before defaults and validation: a secret referenced through the environment
 	// must look exactly like a literal one to everything downstream.
 	if err := c.resolveSecretRefs(light); err != nil {
-		return nil, err
-	}
-	if err := c.AllowCommands(allowCommands); err != nil {
 		return nil, err
 	}
 	c.ApplyDefaults(p)
@@ -330,8 +320,8 @@ func (c *Config) ApplyDefaults(p Platform) {
 		c.Redundancy.Enabled = "false"
 	}
 
-	// kubernetes.cli is not filled: empty is kubectl (kubeCommand), which is what the
-	// module's client takes it to mean too.
+	// kubernetes.cli, docker.cli and podman.cli are not filled: empty is the standard
+	// program, which is what the module's clients take it to mean too.
 
 	// The broker-ops folders apply to every platform: `broker perform cli-script` reads the
 	// one and verify diagnostics writes the other, on kubernetes and containers
@@ -523,20 +513,6 @@ func applyEngineDefaults(e *Engine) {
 	setDefault(&e.HealthCheck.Timeout, "5s")
 	setDefault(&e.HealthCheck.StartPeriod, "60s")
 	setDefaultInt(&e.HealthCheck.Retries, 3)
-}
-
-// ContainerRuntime returns the runtime command line for the container platform p,
-// unguarded, for display: docker's from docker.cli and docker.context, and podman.
-// Executors go through RuntimeCommand, which guards it.
-func (c *Config) ContainerRuntime(p Platform) Command {
-	switch p {
-	case Docker:
-		return c.dockerCommand().argv
-	case Podman:
-		return Command{"podman"}
-	default:
-		return nil
-	}
 }
 
 // ContainerBlock returns the container settings of the platform p as one view: the name

@@ -516,25 +516,6 @@ func TestScriptCommandsOfferNoFiles(t *testing.T) {
 	}
 }
 
-// TestAllowCommandOffersNoFiles: --allow-command takes a bare binary name, never a
-// path. Offering files would coach the mistake its own help text warns against.
-// wireExec wires the flag the same way on every command that carries it, so one
-// case built through leaf (check) and one built inline (deploy) are enough to
-// prove the registration, rather than enumerating every runnable command.
-func TestAllowCommandOffersNoFiles(t *testing.T) {
-	for _, path := range [][]string{{"validate"}, {"broker", "deploy"}} {
-		t.Run(strings.Join(path, " "), func(t *testing.T) {
-			got, directive := runComplete(t, append(path, "--allow-command", "")...)
-			if len(got) != 0 {
-				t.Errorf("completions = %v, want none", got)
-			}
-			if directive != wantDirective(cobra.ShellCompDirectiveNoFileComp) {
-				t.Errorf("directive = %s, want no-file-completion", directive)
-			}
-		})
-	}
-}
-
 // TestFlagCompletionsRegistered is the drift gate: renaming a flag without moving
 // its completion registration leaves the flag completing filenames again, which no
 // other test here would notice because it fails silently at a TAB press.
@@ -547,8 +528,6 @@ func TestFlagCompletionsRegistered(t *testing.T) {
 		{nil, "env"},
 		{nil, "base-dir"},
 		{nil, "platform"},
-		{[]string{"broker", "status"}, "allow-command"},
-		{[]string{"broker", "deploy"}, "allow-command"},
 		{[]string{"broker", "cli"}, "pod"},
 		{[]string{"broker", "copy", "from"}, "pod"},
 		{[]string{"broker", "copy", "into"}, "pod"},

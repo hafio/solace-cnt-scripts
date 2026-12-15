@@ -2,10 +2,6 @@ package container
 
 import (
 	"context"
-
-	"github.com/hafio/go-deploy-utility/containercli"
-
-	"solace/internal/engine"
 )
 
 // Preflight is the read-only probe every mutating operation runs first. `<runtime>
@@ -26,25 +22,23 @@ import (
 // It never starts the daemon or logs anyone in: both are the operator's decisions,
 // made with privileges this tool should not be exercising on their behalf.
 func (m *Manager) Preflight(ctx context.Context) error {
-	rt, err := m.runtime()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
-	probe := containercli.Info(rt.Argv())
+	// The client's Info is `<runtime> info`. Under the Echo runner it is echoed so the
+	// preview shows it, and the assertion is skipped below: the Echo runner answers
+	// nothing, and there is no engine to answer.
+	_, err = cl.Info(ctx)
 	if m.isEcho() {
-		// Echo the probe so the preview shows it, then skip the assertion: the
-		// Echo runner answers nothing, and there is no engine to answer.
-		if _, err := engine.Output(ctx, m.R, probe); err != nil {
+		if err != nil {
 			return err
 		}
 		m.report().KVRow(reportKeyWidth, "engine", "skipped (preview)")
 		return nil
 	}
-	if _, err := engine.Output(ctx, m.R, probe); err != nil {
-		// The engine's own message already went to stderr (out is empty for that
-		// reason); add the one line that says what to do about it, which differs by
-		// engine and rootless mode and is shared with solmq-conn-util.
-		return containercli.InfoError(containercli.Engine(m.P), rt, !m.Cfg.Podman.Rootful, "", err)
-	}
-	return nil
+	// The engine's own message already went to stderr; the client's error adds the one line
+	// that says what to do about it, which differs by engine and rootless mode and is shared
+	// with solmq-conn-util (containercli.EngineHint).
+	return err
 }

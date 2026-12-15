@@ -2,7 +2,7 @@ package k8s
 
 import (
 	"context"
-	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -25,15 +25,13 @@ import (
 //
 // The site is addressed by its OWN kubernetes block, not by this env file's: a DR mate
 // is a different deployment, usually in a different cluster, and the cluster is carried
-// in that block's cli, contextFile and context (e.g. `context: dr`), whose command line
-// passes the execution guard exactly as the kubernetes block's does.
+// in that block's cli, contextFile and context (e.g. `context: dr`), which the shared
+// module's client holds to the same rules as the kubernetes block's.
 
 // NewMateChannel builds the channel to one replication site over its own cluster CLI.
 //
-// cfg is THIS env file -- it supplies nothing about the mate except the execution
-// guard's approved-command set, which is the operator's per-invocation
-// --allow-command list and must therefore travel with the process rather than with the
-// site. Everything about WHERE to go comes from the site entry.
+// cfg is THIS env file, which names the site; everything about WHERE to go comes from the
+// site entry.
 //
 // log is the RAW line sink Cluster, Manager and Ops all take, and for the same reason:
 // this leg cleans up after itself and a failed cleanup has to be visible without being
@@ -45,10 +43,14 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 		return nil, fmt.Errorf("replication site %q is not reached over kubernetes", site.VirtualRouterName)
 	}
 	r = engine.NoEnv(r)
-	// The guard runs HERE, not only in Validate: this channel is built straight from a
-	// *config.Config and must not assume Validate ever ran -- the same reason
-	// Cluster.cmd and kubectlTransport.cmd re-check their own command on every call.
-	cmd, err := cfg.SiteCommand(site.VirtualRouterName)
+	// The client checks the site's keys HERE, not only in Validate: this channel is built
+	// straight from a *config.Config and must not assume Validate ever ran -- the same
+	// reason Cluster.Kube and kubectlTransport re-check them on every call.
+	kcfg, err := cfg.SiteKubeConfig(site.VirtualRouterName)
+	if err != nil {
+		return nil, err
+	}
+	kc, err := kube.New(engine.Setup(r), kcfg)
 	if err != nil {
 		return nil, err
 	}
@@ -60,17 +62,12 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 	pod := podNameFor(k.Name, config.Primary)
 
 	what := fmt.Sprintf("site %s (%s/%s)", site.VirtualRouterName, k.Namespace, pod)
-	base := cmd.Argv()
-	opts := kube.ExecOptions{Namespace: k.Namespace}
+	target := kc.Pod(kube.Pod{Namespace: k.Namespace, Name: pod})
 	run := func(ctx context.Context, name, script string) ([]byte, error) {
 		// Upload on stdin, never as an argument: a replication script carries no
 		// secret today, but the body-on-stdin rule is the transport's and is not
 		// worth a local exception.
-		up, err := kube.Upload(base, pod, opts, broker.CLIScriptPath(name), []byte(script), false)
-		if err != nil {
-			return nil, fmt.Errorf("upload cli script %q to %s: %w", name, what, err)
-		}
-		if _, err := engine.Output(ctx, r, up); err != nil {
+		if _, err := target.Upload(ctx, broker.CLIScriptPath(name), []byte(script), false); err != nil {
 			return nil, fmt.Errorf("upload cli script %q to %s: %w", name, what, err)
 		}
 		// Deleted on every path out, including a failed run. The LOCAL leg has always
@@ -85,21 +82,14 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 		// not turn a successful role change into a reported failure, and the operator
 		// can see it in the warning.
 		defer func() {
-			rm, err := kube.Exec(base, pod, opts, "rm", "-f", broker.CLIScriptPath(name))
-			if err == nil {
-				_, err = engine.Output(ctx, r, rm)
-			}
+			_, _, err := target.ExecOutput(ctx, nil, "rm", "-f", broker.CLIScriptPath(name))
 			if err != nil && log != nil {
 				output.NewFunc(log).Warn("cleanup of cli script %q on %s failed: %v", name, what, err)
 			}
 		}()
 		// The CLI is handed the RELATIVE name: its working directory is the scripts
 		// folder, which is what Ops.RunCLI has always relied on.
-		runCLI, err := kube.Exec(base, pod, opts, broker.CLIBinary, "-Apes", broker.CLIArg(name))
-		if err != nil {
-			return nil, fmt.Errorf("run cli script %q on %s: %w", name, what, err)
-		}
-		out, err := engine.Output(ctx, r, runCLI)
+		out, _, err := target.ExecOutput(ctx, nil, broker.CLIBinary, "-Apes", broker.CLIArg(name))
 		if err != nil {
 			return out, fmt.Errorf("run cli script %q on %s: %w", name, what, err)
 		}
@@ -113,62 +103,57 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 //
 // It uses the SITE's own cluster CLI when it has one, so a site reached over SEMP can
 // still keep its password in a cluster this machine can see -- and falls back to this
-// env file's own runtime otherwise.
+// env file's own cluster client otherwise.
 //
-// Only the one key is fetched, with `-o jsonpath`, and decoded here rather than by a
-// shell pipeline: the value never lands in a file and never reaches argv. The kubectl
-// invocation itself goes through the execution guard, like every other command this
-// tool runs.
+// Only the one key is fetched, through the client's SecretValue (which reads the one key
+// and decodes it, so the value never lands in a file and never reaches argv or a Result).
 func ReadSecretKey(r runner.Runner, cfg *config.Config, site config.ReplSite,
 	ref *config.ReplPassSecret) (string, error) {
-	cmd, err := secretCommand(cfg, site)
+	kcfg, err := secretKubeConfig(cfg, site)
 	if err != nil {
 		return "", err
 	}
-	return readSecretKey(r, cmd, ref.Namespace, ref.Name, ref.Key,
+	return readSecretKey(r, kcfg, ref.Namespace, ref.Name, ref.Key,
 		fmt.Sprintf("replication site %q", site.VirtualRouterName))
 }
 
 // readSecretKey is the one Secret-key reader behind ReadSecretKey and ReadAdminPassword,
-// so there is one kubectl shape, one decode and one set of refusals. whose names what
-// the password is for, in the error text.
+// so there is one read, one set of refusals. whose names what the password is for, in the
+// error text.
 //
 // A value read from a cluster has not been through config's credential checks, and it
 // goes on to a `curl -K -` config on stdin, where an embedded line break starts a new
 // directive. So a control character is refused here, naming its position and never the
 // value.
-func readSecretKey(r runner.Runner, cmd config.Command, namespace, name, key, whose string) (string, error) {
+func readSecretKey(r runner.Runner, kcfg kube.Config, namespace, name, key, whose string) (string, error) {
 	// Checked here as well as in Validate, from config's one definition: this reader is
-	// handed values straight from a *config.Config and must not assume Load ran -- the
-	// reason every executor re-runs the command guard. Unchecked, a dash-led name or
-	// namespace is a kubectl flag, and the key is spliced into the jsonpath below.
+	// handed values straight from a *config.Config and must not assume Load ran.
+	// Unchecked, a dash-led name or namespace is a kubectl flag.
 	if err := config.CheckSecretKeyRef("secret ", namespace, name, key); err != nil {
 		return "", fmt.Errorf("refusing to read a secret for %s: %w", whose, err)
 	}
-	// The key is a JSON object member, so a name carrying a dot has to be escaped or
-	// jsonpath reads it as a path step and silently returns nothing.
-	jsonpath := fmt.Sprintf(`{.data.%s}`, strings.ReplaceAll(key, ".", `\.`))
-	out, err := engine.Output(context.Background(), engine.NoEnv(r),
-		kube.Get(cmd.Argv(), kube.GetOptions{Namespace: namespace, Output: "jsonpath=" + jsonpath}, "secret", name))
+	kc, err := kube.New(engine.Setup(engine.NoEnv(r)), kcfg)
 	if err != nil {
-		return "", fmt.Errorf("read secret %s/%s for %s: %w", namespace, name, whose, err)
+		return "", err
 	}
-	enc := strings.TrimSpace(string(out))
-	if enc == "" {
+	raw, _, err := kc.SecretValue(context.Background(), namespace, name, key)
+	switch {
+	case errors.Is(err, runner.ErrNotFound):
 		return "", fmt.Errorf("secret %s/%s has no key %q, so %s has no password", namespace, name, key, whose)
-	}
-	raw, err := base64.StdEncoding.DecodeString(enc)
-	if err != nil {
+	case errors.Is(err, runner.ErrUnanswered):
 		return "", fmt.Errorf("secret %s/%s key %q is not valid base64", namespace, name, key)
+	case err != nil:
+		return "", fmt.Errorf("read secret %s/%s for %s: %w", namespace, name, whose, err)
 	}
 	// A trailing newline is what `echo -n` forgets and `kubectl create secret
 	// --from-file` keeps; it would be sent as part of the password.
 	pass := strings.TrimRight(string(raw), "\r\n")
 	if pass == "" {
-		// A value that was only a line break -- `--from-file` of a blank line -- is no
-		// password, and sending an empty one fails a login for a reason in the Secret.
-		return "", fmt.Errorf("secret %s/%s key %q is empty once its trailing line break is dropped, so %s has "+
-			"no password", namespace, name, key, whose)
+		// A value that was only a line break -- `--from-file` of a blank line -- or no value
+		// at all is no password, and sending an empty one fails a login for a reason in the
+		// Secret.
+		return "", fmt.Errorf("secret %s/%s key %q is empty once its trailing line break is dropped, or "+
+			"holds no value, so %s has no password", namespace, name, key, whose)
 	}
 	for i := 0; i < len(pass); i++ {
 		if pass[i] < 0x20 || pass[i] == 0x7f {
@@ -179,11 +164,11 @@ func readSecretKey(r runner.Runner, cmd config.Command, namespace, name, key, wh
 	return pass, nil
 }
 
-// secretCommand picks the cluster CLI for a secret read: the site's own when it declares
-// one, this env file's otherwise. Both go through the execution guard.
-func secretCommand(cfg *config.Config, site config.ReplSite) (config.Command, error) {
+// secretKubeConfig picks the cluster client keys for a secret read: the site's own when it
+// declares them, this env file's otherwise.
+func secretKubeConfig(cfg *config.Config, site config.ReplSite) (kube.Config, error) {
 	if site.Via.Kubernetes != nil {
-		return cfg.SiteCommand(site.VirtualRouterName)
+		return cfg.SiteKubeConfig(site.VirtualRouterName)
 	}
-	return cfg.ClusterCommand()
+	return cfg.KubeConfig(), nil
 }

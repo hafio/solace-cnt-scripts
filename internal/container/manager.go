@@ -11,12 +11,15 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
 	"github.com/hafio/go-deploy-utility/podman"
+	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
 
+	"solace/internal/broker"
 	"solace/internal/config"
 	"solace/internal/engine"
 	"solace/internal/output"
@@ -35,8 +38,10 @@ const reportKeyWidth = 15
 // Manager's operations are node-local and the HA coordination (the redundancy
 // test) is a per-host handshake handled in package broker. Every mutating
 // command routes through the runner.Runner, so the Echo runner records without running.
-// Manager is the one holder that may pass environment to a child -- the compose deploy
-// -- so R is the runner as given; every other holder wraps its runner in engine.NoEnv.
+// Manager is the one holder that may pass environment to a child -- the compose deploy and
+// the rootless podman session variables, both handed to the clients' own Env -- so R is the
+// runner as given; every other holder wraps its runner in engine.NoEnv. The shared module's
+// clients (containercli, podman, systemd) are built from it per call, with engine.Setup.
 type Manager struct {
 	R   runner.Runner
 	Cfg *config.Config
@@ -56,19 +61,24 @@ type Manager struct {
 	// podman rootless/rootful guard is testable off a POSIX host (Windows returns
 	// -1). NewManager sets the default.
 	Geteuid func() int
-	// Getenv and Setenv are this process's own environment; seams over os.Getenv
-	// and os.Setenv so ensureUserSession's XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS
-	// derivation is testable without mutating the test binary's environment.
-	// NewManager sets the defaults.
-	Getenv func(key string) string
-	Setenv func(key, value string) error
+	// Host is what the host reads go through: the sub-id files, /proc/self/limits, the
+	// runtime directory, the account lookup and the environment, none of which starts a
+	// child. NewManager sets rootless.OSHost; a test fills the reads it needs.
+	Host rootless.Host
+	// ProgramResolver resolves a program to its real file for the podman.cli check
+	// (checkUnitProgram): nil is podman.OSResolver(), which reads the host; a test fills a
+	// fake so the comparison needs no files.
+	ProgramResolver podman.Resolver
 
 	// The memoised result of ensureUserSession (rootless.go). Every systemctl call
 	// funnels through it, so it must probe once per run rather than once per
-	// command; sessionDesc is what the `user session` report row prints.
+	// command; sessionDesc is what the `user session` report row prints and
+	// sessionEnv the variables the podman, systemd and engine clients carry (rootless
+	// podman only, and only the ones the environment did not already hold).
 	sessionOnce bool
 	sessionErr  error
 	sessionDesc string
+	sessionEnv  []string
 	// RestartApproved is --restart on `deploy broker`: it pre-approves restarting or
 	// recreating a running broker whose artifact or secrets changed, so nothing is
 	// asked, and it also recreates one that did not change. It is an approval, not
@@ -105,8 +115,7 @@ func NewManager(r runner.Runner, cfg *config.Config, p config.Platform, log func
 		Out:     out,
 		Resolve: func(host string) bool { _, err := net.LookupHost(host); return err == nil },
 		Geteuid: os.Geteuid,
-		Getenv:  os.Getenv,
-		Setenv:  os.Setenv,
+		Host:    rootless.OSHost(),
 
 		SysctlDropIn: defaultSysctlDropIn,
 	}
@@ -135,48 +144,63 @@ func (m *Manager) out() io.Writer {
 // and DNS/euid probes are previewed rather than performed.
 func (m *Manager) isEcho() bool { return engine.IsEcho(m.R) }
 
-// runtime is the guarded runtime command (docker.cli and docker.context, or podman): argv[0]
-// plus any leading arguments that precede every call's own. It re-runs
-// execguard.Check on every call -- the Manager is built straight from a
-// *config.Config, so it is the executor half of the guard's two enforcement points
-// and must not assume Validate ever ran (execguard.go).
-func (m *Manager) runtime() (config.Command, error) { return m.Cfg.RuntimeCommand(m.P) }
-func (m *Manager) name() string                     { return m.Cfg.ContainerBlock(m.P).Name }
+func (m *Manager) name() string { return m.Cfg.ContainerBlock(m.P).Name }
 
-// run executes a runtime subcommand (`<runtime> args...`) through the Runner.
-func (m *Manager) run(ctx context.Context, args ...string) error {
-	r, err := m.runtime()
-	if err != nil {
-		return err
-	}
-	return engine.Run(ctx, m.R, runner.Cmd{Argv: r.Argv(args...)})
+// previewed reports whether err is only the preview's: under the Echo runner nothing runs,
+// so a read that asks for an answer is runner.ErrUnanswered by construction, and the
+// preview carries on as it always has.
+func (m *Manager) previewed(err error) bool {
+	return m.isEcho() && errors.Is(err, runner.ErrUnanswered)
 }
 
-// base is the guarded runtime argv the containercli and podman builders extend.
-func (m *Manager) base() ([]string, error) {
-	r, err := m.runtime()
-	if err != nil {
+// setup is the runner.Setup every client of this Manager is built from.
+func (m *Manager) setup() runner.Setup { return engine.Setup(m.R) }
+
+// engineClient is the docker or podman client of the platform, built from the env file's
+// client keys (docker.cli, compose and context, or podman.cli) on every call, so what the
+// client checks is what the file says now and an executor handed a Config that never went
+// through Load is held to the same rules. For rootless podman it carries the user session's
+// variables (ensureUserSession); a session that cannot be repaired carries none, and the
+// rows and the systemctl calls that need it say so themselves.
+func (m *Manager) engineClient(ctx context.Context) (*containercli.Client, error) {
+	_ = m.ensureUserSession(ctx)
+	cfg := m.Cfg.ContainerConfig(m.P)
+	cfg.Env = m.sessionEnv
+	return containercli.New(m.setup(), cfg)
+}
+
+// podmanClient is the client of podman's own commands (secrets, version, id maps, unshare).
+func (m *Manager) podmanClient(ctx context.Context) (*podman.Client, error) {
+	_ = m.ensureUserSession(ctx)
+	cfg := m.Cfg.PodmanClientConfig()
+	cfg.Env = m.sessionEnv
+	return podman.New(m.setup(), cfg)
+}
+
+// systemdClient is the systemctl and loginctl client of the manager the unit runs under
+// (--user for rootless podman). Every podman systemd path goes through here, not just
+// validate and deploy: `broker start`/`stop`/`restart`/`remove`/`status` drive systemctl
+// without ever calling PrepHost, and on rootless they need the same user bus.
+// ensureUserSession is memoised, so this costs one read per run (rootless.go), and a
+// session that cannot be used is the error.
+func (m *Manager) systemdClient(ctx context.Context) (*systemd.Client, error) {
+	if err := m.ensureUserSession(ctx); err != nil {
 		return nil, err
 	}
-	return r.Argv(), nil
+	return systemd.New(m.setup(), systemd.Config{User: m.systemctlUser(), Env: m.sessionEnv})
 }
 
-// runCmd runs the command build makes from the guarded runtime argv, for the containercli
-// builders that take it.
-func (m *Manager) runCmd(ctx context.Context, build func(base []string) runner.Cmd) error {
-	base, err := m.base()
-	if err != nil {
-		return err
+// composeLine is the compose command as a report shows it: docker-compose for the
+// standalone binary, otherwise the engine program and `compose`.
+func (m *Manager) composeLine() string {
+	if m.Cfg.ContainerConfig(m.P).Check() != nil {
+		return "(refused)"
 	}
-	return engine.Run(ctx, m.R, build(base))
+	if m.Cfg.Docker.Compose == "standalone" {
+		return "docker-compose"
+	}
+	return m.Cfg.ContainerRuntime(config.Docker) + " compose"
 }
-
-// composeCmd is the guarded compose invocation (docker only): whatever
-// docker.compose names -- a host with only the standalone v1 binary sets it to
-// `docker-compose` -- defaulting to the runtime's own `compose` subcommand. Both the
-// derivation and the check live in config.ComposeCommand, so what runs here is
-// exactly what Validate approved.
-func (m *Manager) composeCmd() (config.Command, error) { return m.Cfg.ComposeCommand() }
 
 // projectDir is the directory compose resolves the file's relative paths against, and
 // reads a `.env` from: the directory of the env file this deployment was loaded from.
@@ -255,15 +279,15 @@ func (m *Manager) checkExtraHostsFloor(ctx context.Context, validating bool) err
 			"podman %s): %v", podman.Floor, why)
 		return nil
 	}
-	base, err := m.base()
+	pc, err := m.podmanClient(ctx)
 	if err != nil {
 		return unreadable(err)
 	}
-	out, err := engine.Output(ctx, m.R, podman.Version(base))
+	version, err := pc.Version(ctx)
 	if err != nil {
 		return unreadable(err)
 	}
-	err = podman.CheckFloor(strings.TrimSpace(string(out)), podman.Floor)
+	err = podman.CheckFloor(version, podman.Floor)
 	var below *podman.FloorError
 	switch {
 	case err == nil:
@@ -314,7 +338,7 @@ func (m *Manager) CheckEnv() {
 	if cfg.Image.User != "" || cfg.Image.Pass != "" {
 		rows = append(rows, output.KV{Key: "registry login", Value: fmt.Sprintf(
 			"user=%s password=%s (prep logs in with `%s login`)",
-			orNone(cfg.Image.User), setOrMissing(cfg.Image.Pass), cfg.ContainerRuntime(m.P).Name())})
+			orNone(cfg.Image.User), setOrMissing(cfg.Image.Pass), cfg.ContainerProgram(m.P))})
 	}
 	rows = append(rows,
 		output.KV{Key: "data dir", Value: cb.DataDir},
@@ -327,14 +351,10 @@ func (m *Manager) CheckEnv() {
 		rows = append(rows, output.KV{Key: "podman", Value: fmt.Sprintf("rootful=%t quadletDir=%s",
 			cfg.Podman.Rootful, cfg.Podman.QuadletDir)})
 	} else {
-		// The command line docker.cli, docker.compose and docker.context make, like the
-		// runtime line above. config.Load has run the execution guard over it already;
-		// Reachable (next in Check) is what fails loud if the engine refuses it.
-		compose := "(refused)"
-		if cmd, err := cfg.ComposeCommand(); err == nil {
-			compose = cmd.String()
-		}
-		rows = append(rows, output.KV{Key: "docker", Value: "compose=" + compose})
+		// The compose command docker.cli and docker.compose make, like the runtime line
+		// above. The module's client checked the keys at load; Reachable (next in Check) is
+		// what fails loud if the engine refuses them.
+		rows = append(rows, output.KV{Key: "docker", Value: "compose=" + m.composeLine()})
 	}
 	rows = append(rows, output.KV{Key: "secrets", Value: secretSummary(m.P, render.ContainerSecrets(cfg, m.P))})
 	if cfg.RedundancyEnabled() {
@@ -361,23 +381,20 @@ func (m *Manager) CheckEnv() {
 // configured compose command, since every deploy goes through it and the plugin
 // is a separate install from the engine. Under the Echo runner it only echoes.
 func (m *Manager) Reachable(ctx context.Context) error {
-	// Resolve through the guard first so a refused command reports why it is
-	// refused, rather than being reported as an unreachable runtime.
-	rt, err := m.runtime()
+	// Build the client first so a refused client key reports why it is refused, rather
+	// than being reported as an unreachable runtime.
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := engine.Output(ctx, m.R, runner.Cmd{Argv: rt.Argv("version")}); err != nil {
+	rt := m.Cfg.ContainerProgram(m.P)
+	if _, _, err := cl.Output(ctx, []string{"version"}, containercli.RunOptions{}); err != nil && !m.previewed(err) {
 		return fmt.Errorf("cannot reach the %s runtime %q (is it installed and running?): %w", platformTitle(m.P), rt, err)
 	}
 	if m.P == config.Docker {
-		c, err := m.composeCmd()
-		if err != nil {
-			return err
-		}
-		if _, err := engine.Output(ctx, m.R, runner.Cmd{Argv: c.Argv("version")}); err != nil {
+		if _, err := cl.ComposeVersion(ctx); err != nil {
 			return fmt.Errorf("cannot run the compose command %q (install the docker compose plugin, "+
-				"or set docker.compose to this host's standalone 'docker-compose' binary): %w", c, err)
+				"or set docker.compose to standalone for this host's 'docker-compose' binary): %w", m.composeLine(), err)
 		}
 	}
 	return nil
@@ -470,13 +487,17 @@ func (m *Manager) PrepHost(ctx context.Context) error {
 		// owned by that subuid, so a host-side chmod is refused outright -- and
 		// inside the namespace this user is root either way, which covers the fresh
 		// directory and the already-prepared one with one call.
-		if err := m.run(ctx, "unshare", "chmod", "775", cb.DataDir); err != nil {
+		pc, err := m.podmanClient(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := pc.Unshare(ctx, "chmod", "775", cb.DataDir); err != nil {
 			return fmt.Errorf("make data dir %q group-writable (rootless): %w%s",
 				cb.DataDir, err, m.dataDirHint(cb.DataDir))
 		}
 		// Rootless podman: the container's uid:gid maps through subuid/subgid, so
 		// enter the user namespace to apply the ownership the container will see.
-		if err := m.run(ctx, "unshare", "chown", cb.RunAs, cb.DataDir); err != nil {
+		if _, err := pc.Unshare(ctx, "chown", cb.RunAs, cb.DataDir); err != nil {
 			return fmt.Errorf("chown data dir %q (rootless): %w%s", cb.DataDir, err, m.dataDirHint(cb.DataDir))
 		}
 	} else if err := engine.Run(ctx, m.R, runner.Cmd{Argv: []string{"chown", cb.RunAs, cb.DataDir}}); err != nil {
@@ -508,11 +529,11 @@ func (m *Manager) registryLogin(ctx context.Context) error {
 		args = append(args, registry)
 	}
 	m.logf("logging in to registry %s as %s", orNone(registry), user)
-	r, err := m.runtime()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
-	if err := engine.Run(ctx, m.R, runner.Cmd{Argv: r.Argv(args...), Stdin: []byte(pass)}); err != nil {
+	if _, err := cl.Run(ctx, args, containercli.RunOptions{Stdin: []byte(pass)}); err != nil {
 		return fmt.Errorf("%s login to registry %s failed: %w", platformTitle(m.P), orNone(registry), err)
 	}
 	return nil
@@ -583,45 +604,21 @@ func (m *Manager) prepareSecrets() ([]render.ContainerSecret, error) {
 	return ResolveSecretValues(m.Cfg, m.P, m.isEcho())
 }
 
-// storedMatches reports whether podman's store already holds exactly s's value, by
-// reading it back (podman.SecretData, which needs podman 4.7: replace says the host has
-// it, as asked once per deploy) and comparing in memory (podman.SecretMatches). The value
-// arrives on stdout alone and is never printed, logged or put in an error: the runner's
-// trace shows argv only. A probe that fails, a secret that is absent, a value that
-// differs, a podman below 4.7 and the Echo runner (which probes nothing) all read as
-// "changed", which costs at most a consent-gated restart.
-func (m *Manager) storedMatches(ctx context.Context, base []string, s render.ContainerSecret, replace bool) bool {
-	if m.isEcho() || !replace {
-		return false
-	}
-	c, err := podman.SecretData(base, s.Name)
-	if err != nil {
-		return false
-	}
-	out, err := engine.Output(ctx, m.R, c)
-	if err != nil {
-		return false
-	}
-	return podman.SecretMatches(string(out), []byte(s.Value))
-}
-
-// podmanReplace asks once per deploy whether this host's podman has `secret create
-// --replace` and `secret inspect --showsecret` (both 4.7), or false when there are no
-// secrets to ask about.
-func (m *Manager) podmanReplace(ctx context.Context, base []string, secrets []render.ContainerSecret) bool {
-	return len(secrets) > 0 && m.secretReplace(ctx, base)
-}
-
 // changedSecrets is the secrets whose stored value differs from the one configured
-// now. A secret that matches is reported as left in place. A first deploy, a secret an
-// earlier build stored, an unreadable one or a podman below 4.7 counts as changed.
+// now, found by reading each back (podman.Client.SecretMatches, which needs podman 4.7).
+// A secret that matches is reported as left in place. A first deploy, a secret an
+// earlier build stored, an unreadable one, a podman below 4.7 and the Echo runner (which
+// probes nothing) all count as changed, which costs at most a consent-gated restart. The
+// value arrives on stdout alone and is never printed, logged or put in an error.
 // Nothing is written here.
-func (m *Manager) changedSecrets(ctx context.Context, base []string, secrets []render.ContainerSecret, replace bool) []render.ContainerSecret {
+func (m *Manager) changedSecrets(ctx context.Context, pc *podman.Client, secrets []render.ContainerSecret) []render.ContainerSecret {
 	var changed []render.ContainerSecret
 	for _, s := range secrets {
-		if m.storedMatches(ctx, base, s, replace) {
-			m.progress().Info("podman secret %s already holds this value, left in place.", s.Name)
-			continue
+		if !m.isEcho() {
+			if same, _, err := pc.SecretMatches(ctx, s.Name, []byte(s.Value)); err == nil && same {
+				m.progress().Info("podman secret %s already holds this value, left in place.", s.Name)
+				continue
+			}
 		}
 		changed = append(changed, s)
 	}
@@ -629,49 +626,51 @@ func (m *Manager) changedSecrets(ctx context.Context, base []string, secrets []r
 }
 
 // writePodmanSecrets loads each given secret into podman's secret store, feeding the
-// value on stdin so it never reaches an argv or the echoed command. No label is written:
-// a label rides `secret create`'s argv, which any local user can read, so the next deploy
-// compares by reading the stored value back instead (storedMatches).
-//
-// `create --replace` where replace holds (podman 4.7 and later), and remove-then-create
-// otherwise: the pair is idempotent the same way -- `rm --ignore` makes a missing secret
-// a success, so a redeploy with a rotated value works, and a first deploy with nothing in
-// the store works. The Echo runner takes the older pair, so a preview shows the argv that
-// works on every supported podman.
-//
-// A failure of the rm half is NOT warned away. --ignore already absorbs the only
-// benign case, so anything left is real -- a store this user cannot write, say --
-// and continuing would create a secret next to one that could not be removed.
-func (m *Manager) writePodmanSecrets(ctx context.Context, base []string, secrets []render.ContainerSecret, replace bool) error {
+// value on stdin so it never reaches an argv or the echoed command. The client writes the
+// five ownership labels beside it (render.Owner), which carry no secret. `create
+// --replace` on podman 4.7 and later, remove-then-create below it (the client asks the
+// host's version once); a failed remove stops before the create, so a secret is never
+// created beside one that could not be removed.
+func (m *Manager) writePodmanSecrets(ctx context.Context, pc *podman.Client, secrets []render.ContainerSecret) error {
 	for _, s := range secrets {
-		if !replace {
-			if rm, ok := podman.RemoveSecrets(base, s.Name); ok {
-				if err := engine.Run(ctx, m.R, rm); err != nil {
-					return fmt.Errorf("remove the existing podman secret %q before recreating it (from %s): %w",
-						s.Name, s.ConfigKey, err)
-				}
-			}
-		}
-		if err := engine.Run(ctx, m.R, podman.CreateSecret(base, s.Name, []byte(s.Value), replace)); err != nil {
+		if _, err := pc.CreateSecret(ctx, s.Name, []byte(s.Value), render.Owner(m.name(), "")); err != nil {
 			return fmt.Errorf("create podman secret %q from %s: %w", s.Name, s.ConfigKey, err)
 		}
 	}
 	return nil
 }
 
-// secretReplace reports whether this host's podman has `secret create --replace`, from
-// its client version (stdout alone: podman can warn on stderr first). Under the Echo
-// runner nothing is probed and the answer is no. A probe that fails is no as well, which
-// is the safe side: remove-then-create works on every podman this tool supports.
-func (m *Manager) secretReplace(ctx context.Context, base []string) bool {
+// podmanOutOfDate reports whether the running container is out of date against the unit
+// about to be deployed, and why, by the module's rule (podman.Changed): the digest label the
+// container carries against the new unit's digest, and each secret the container recorded
+// against the store's ID now, for the secrets this env file derives. A container that is
+// not there, cannot be inspected, or a store that cannot be read counts as changed, as does
+// the Echo runner (nothing is probed), so the preview shows the work a real run would do.
+func (m *Manager) podmanOutOfDate(ctx context.Context, pc *podman.Client, digest string, secrets []render.ContainerSecret) (bool, string) {
 	if m.isEcho() {
-		return false
+		return true, "preview"
 	}
-	out, err := engine.Output(ctx, m.R, podman.Version(base))
+	cl, err := m.engineClient(ctx)
 	if err != nil {
-		return false
+		return true, "the engine client was refused"
 	}
-	return podman.SupportsReplace(string(out))
+	cs, _, err := cl.Inspect(ctx, m.name())
+	if err != nil || len(cs) == 0 {
+		return true, "container not found"
+	}
+	running := podman.RunningUnit{Labels: cs[0].Labels, SecretIDs: map[string]string{}}
+	for _, ref := range cs[0].SecretRefs {
+		running.SecretIDs[ref.Name] = ref.ID
+	}
+	names := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		names = append(names, s.Name)
+	}
+	store, _, err := pc.SecretIDs(ctx, names...)
+	if err != nil {
+		store = nil
+	}
+	return podman.Changed(running, render.DeployDigestLabel, digest, store)
 }
 
 // UpdateServerCertSecret is the persistence half of `broker configure server-certs` on
@@ -706,12 +705,16 @@ func (m *Manager) UpdateServerCertSecret(ctx context.Context) error {
 			cert = append(cert, s)
 		}
 	}
-	base, err := m.base()
+	pc, err := m.podmanClient(ctx)
 	if err != nil {
 		return err
 	}
-	replace := m.podmanReplace(ctx, base, cert)
-	return m.writePodmanSecrets(ctx, base, m.changedSecrets(ctx, base, cert, replace), replace)
+	// The unit mounts this secret at its next start, so the store it lands in must be the one
+	// the podman systemd runs reads (checkUnitProgram).
+	if err := m.checkUnitProgram(ctx, "no secret was written"); err != nil {
+		return err
+	}
+	return m.writePodmanSecrets(ctx, pc, m.changedSecrets(ctx, pc, cert))
 }
 
 // unitChanged reports whether the quadlet unit at path is missing or differs from body,
@@ -724,6 +727,38 @@ func (m *Manager) unitChanged(path string, body []byte) bool {
 	}
 	existing, err := os.ReadFile(path)
 	return err != nil || !bytes.Equal(existing, body)
+}
+
+// previousUnit returns the quadlet unit at path as the last deploy left it, read before the
+// new one replaces it; nil when it is absent or unreadable, and under the Echo runner, which
+// reads nothing from disk (so a preview never names a stale secret).
+func (m *Manager) previousUnit(path string) []byte {
+	if m.isEcho() {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// removeStaleSecrets removes every secret the previous unit mounts that the new one does
+// not (podman.Client.RemoveStaleSecrets), after the new secrets are written and before the
+// start or restart: podman keeps a secret removed under a running container in that
+// container, so the order never takes one from a container still using it. A first deploy
+// (no previous unit) and an unchanged set run nothing. The names removed are reported.
+func (m *Manager) removeStaleSecrets(ctx context.Context, pc *podman.Client, previous, next []byte) error {
+	names, _, err := pc.RemoveStaleSecrets(ctx, previous, next)
+	if err != nil {
+		return fmt.Errorf("remove stale podman secrets %v the previous quadlet unit mounted: %w "+
+			"(the unit and the new secrets are written; nothing was started or restarted -- "+
+			"re-run `broker deploy`)", names, err)
+	}
+	if len(names) > 0 {
+		m.progress().Info("removed stale podman secrets the previous unit mounted: %s", strings.Join(names, ", "))
+	}
+	return nil
 }
 
 // writeArtifact writes a rendered artifact (the quadlet unit, the sysctl drop-in),
@@ -774,8 +809,10 @@ func (m *Manager) cancelled() {
 	m.progress().Info("cancelled; nothing was changed. The next deploy asks again.")
 }
 
-// deployPodman compares, asks, then writes: the unit rendered now against the file on
-// disk, and each secret's value against the one read back from the store (podman 4.7+; older counts as changed). Only a change
+// deployPodman compares, asks, then writes: the running container against the unit rendered
+// now (podman.Changed: its digest label and the IDs of the secrets it holds), the unit
+// against the file on disk, and each secret's value against the one read back from the
+// store (podman 4.7+; older counts as changed). Only a change
 // restarts the service, and only after the operator has agreed to restart a running one;
 // an unchanged deploy writes nothing and restarts nothing. secrets are the values
 // prepareSecrets resolved, so a certificate that could not be read has already aborted
@@ -800,18 +837,20 @@ func (m *Manager) cancelled() {
 func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secrets []render.ContainerSecret) error {
 	unit := filepath.ToSlash(filepath.Join(m.Cfg.Podman.QuadletDir, m.name()+".container"))
 	svc := m.name() + ".service"
-	body, err := render.Quadlet(m.Cfg, id)
+	qf, err := render.QuadletFile(m.Cfg, id)
 	if err != nil {
 		return err
 	}
+	body := qf.Content
 
-	unitChanged := m.unitChanged(unit, body)
-	base, err := m.base()
+	pc, err := m.podmanClient(ctx)
 	if err != nil {
 		return err
 	}
-	replace := m.podmanReplace(ctx, base, secrets)
-	changedSecrets := m.changedSecrets(ctx, base, secrets, replace)
+	outOfDate, _ := m.podmanOutOfDate(ctx, pc, qf.Digest, secrets)
+	previousUnit := m.previousUnit(unit)
+	unitChanged := outOfDate || m.unitChanged(unit, body)
+	changedSecrets := m.changedSecrets(ctx, pc, secrets)
 	changed := unitChanged || len(changedSecrets) > 0
 	active := m.serviceActive(ctx)
 
@@ -833,32 +872,74 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 		}
 	}
 
-	if err := m.writePodmanSecrets(ctx, base, changedSecrets, replace); err != nil {
-		return err
-	}
+	// The unit first, then systemd's own reading of it: a secret created with a podman other
+	// than the one systemd runs for the unit would sit in a store the unit never reads, so
+	// podman.cli is held to that program before any secret is created or anything started.
 	if unitChanged {
 		if _, err := m.writeArtifact(unit, body, "quadlet unit", 0o755); err != nil {
 			return err
 		}
 	}
-	user := m.systemctlUser()
 	if changed {
-		if err := m.systemctl(ctx, systemd.DaemonReload(user)); err != nil {
+		if err := m.daemonReload(ctx); err != nil {
 			return err
 		}
 	}
+	outcome := "the quadlet unit on this host is unchanged, but no secret was created and nothing was started"
+	if unitChanged {
+		outcome = "the quadlet unit was written and systemd reloaded, but no secret was created and nothing was started"
+	}
+	if err := m.checkUnitProgram(ctx, outcome); err != nil {
+		return err
+	}
+	if err := m.writePodmanSecrets(ctx, pc, changedSecrets); err != nil {
+		return err
+	}
+	if err := m.removeStaleSecrets(ctx, pc, previousUnit, body); err != nil {
+		return err
+	}
 	if !active {
-		return m.systemctl(ctx, systemd.Start(user, svc))
+		return m.unitStart(ctx)
 	}
 	if changed {
-		return m.systemctl(ctx, systemd.Restart(user, svc))
+		return m.unitRestart(ctx)
 	}
 	if m.RestartApproved {
 		m.progress().Info("unit and secrets unchanged; restarting %s because --restart was given.", svc)
-		return m.systemctl(ctx, systemd.Restart(user, svc))
+		return m.unitRestart(ctx)
 	}
 	m.progress().Info("%s is already active on this unit and these secrets -- unchanged, left running.", svc)
 	m.progress().Info("`broker restart` (or deploy with --restart) restarts it anyway.")
+	return nil
+}
+
+// checkUnitProgram holds podman.cli to the program systemd runs for this deployment's unit
+// (podman.CheckSameProgram over systemd.Client.UnitProgram), so a secret this tool creates
+// lands in the store the unit reads. Either failure -- systemd's answer unread, or two
+// different files -- refuses the deploy: the error says what was already written and that no
+// secret was created and nothing was started (outcome says what the caller already did and
+// did not do, and leads the error). Under the Echo runner nothing runs, so there
+// is nothing to check.
+func (m *Manager) checkUnitProgram(ctx context.Context, outcome string) error {
+	if m.isEcho() {
+		return nil
+	}
+	refuse := func(err error) error { return fmt.Errorf("%s: %w", outcome, err) }
+	c, err := m.systemdClient(ctx)
+	if err != nil {
+		return refuse(err)
+	}
+	prog, _, err := c.UnitProgram(ctx, m.name()+".service", systemd.ShowOptions{System: !m.systemctlUser()})
+	if err != nil {
+		return refuse(fmt.Errorf("reading the program systemd runs for %s.service: %w", m.name(), err))
+	}
+	resolve := m.ProgramResolver
+	if resolve == nil {
+		resolve = podman.OSResolver()
+	}
+	if err := podman.CheckSameProgram(m.Cfg.Podman.CLI, prog, resolve); err != nil {
+		return refuse(err)
+	}
 	return nil
 }
 
@@ -867,7 +948,7 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 // recreate. Compose compares a service's configuration, but a secret's CONTENT is not
 // part of it, so the file carries one label (render.DeployDigestLabel) whose value is
 // interpolated from render.DeployDigestEnvVar, set here to the digest of the file and of
-// every value the child receives (containercli.ComposeDigest, taken before the variable
+// every value the child receives (containercli.ComposeDigestEntry, taken before the variable
 // is added). A changed file, a rotated password or a renewed certificate therefore all
 // change the configuration, and compose recreates the container; an unchanged deploy
 // changes nothing, whether the container is running (left alone) or stopped (started).
@@ -882,11 +963,7 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 // a transient engine failure skip the question for a LIVE broker. containerRunningKnown is
 // read directly so an unanswered probe stops here instead of guessing either way.
 func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) error {
-	c, err := m.composeCmd()
-	if err != nil {
-		return err
-	}
-	base, err := m.base()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -898,16 +975,16 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 	if err != nil {
 		return err
 	}
-	digest := containercli.ComposeDigest(file, env)
-	env = append(env, render.DeployDigestEnvVar+"="+digest)
+	digest, entry := containercli.ComposeDigestEntry(file, env, render.DeployDigestEnvVar)
+	env = append(env, entry)
 
-	running, answered, probeErr := m.containerRunningKnown(ctx, base)
+	running, answered, probeErr := m.containerRunningKnown(ctx, cl)
 	if !answered {
 		return fmt.Errorf("cannot tell whether container %s is running -- the `ps` probe itself "+
 			"failed, so it is unsafe to guess whether the deploy would recreate it; check `%s ps` by "+
-			"hand and re-run: %w", m.name(), m.Cfg.ContainerRuntime(m.P).Name(), probeErr)
+			"hand and re-run: %w", m.name(), m.Cfg.ContainerProgram(m.P), probeErr)
 	}
-	changed := running && m.deployedDigest(ctx, base) != digest
+	changed := running && m.deployedDigest(ctx, cl) != digest
 	if changed {
 		m.progress().Info("container %s was created from a different compose file or different secrets.", m.name())
 		ok, err := m.approve(fmt.Sprintf("Container %s is running and its compose file or a secret changed. "+
@@ -924,7 +1001,8 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 	if recreate {
 		m.progress().Info("deploy unchanged; recreating container %s because --restart was given.", m.name())
 	}
-	if err := engine.Run(ctx, m.R, containercli.ComposeUp(c.Argv(), file, m.projectDir(), env, recreate)); err != nil {
+	if _, err := cl.ComposeUp(ctx, containercli.ComposeOptions{File: file, Project: m.Cfg.Docker.ProjectName,
+		Dir: m.projectDir(), Env: env, Recreate: recreate}); err != nil {
 		return err
 	}
 	if running && !changed && !recreate {
@@ -937,13 +1015,8 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 // deployedDigest is the render.DeployDigestLabel value of the running container, or
 // empty when it carries none, cannot be inspected or the answer cannot be read -- all of
 // which the caller reads as "changed", which costs at most a consent-gated recreate.
-func (m *Manager) deployedDigest(ctx context.Context, base []string) string {
-	c, _ := inspect.Containers(base, m.name())
-	out, err := engine.Output(ctx, m.R, c)
-	if err != nil {
-		return ""
-	}
-	cs, err := inspect.Decode(string(out))
+func (m *Manager) deployedDigest(ctx context.Context, cl *containercli.Client) string {
+	cs, _, err := cl.Inspect(ctx, m.name())
 	if err != nil || len(cs) == 0 {
 		return ""
 	}
@@ -960,7 +1033,7 @@ func (m *Manager) serviceActive(ctx context.Context) bool {
 		return false
 	}
 	state, _ := m.serviceState(ctx)
-	return systemd.Active(state)
+	return state.Active()
 }
 
 // serviceState returns systemd's own word for this unit ("active", "inactive",
@@ -974,14 +1047,21 @@ func (m *Manager) serviceActive(ctx context.Context) bool {
 // socket, so `podman info` can succeed while `systemctl --user` cannot be
 // reached at all. The state TEXT is what separates them; an empty reply is what
 // says the probe itself failed.
-func (m *Manager) serviceState(ctx context.Context) (state string, answered bool) {
-	out, _ := m.systemctlOutput(ctx, systemd.IsActive(m.systemctlUser(), m.name()+".service"))
-	return systemd.State(string(out))
+func (m *Manager) serviceState(ctx context.Context) (state systemd.UnitState, answered bool) {
+	c, err := m.systemdClient(ctx)
+	if err != nil {
+		return "", false
+	}
+	st, _, err := c.State(ctx, m.name()+".service")
+	if err != nil {
+		return "", false
+	}
+	return st, true
 }
 
 // containerRunningKnown reports whether this host's broker container is up, plus the
 // two things a bare bool cannot express: whether the probe answered at all, and its own
-// error when it didn't. base is the guarded runtime argv.
+// error when it didn't. cl is the platform's container client.
 //
 // The name is matched in Go (containercli.HasName) rather than by `--filter name=`,
 // which both engines treat as an unanchored REGEX: a bare name is a substring match, so
@@ -991,15 +1071,15 @@ func (m *Manager) serviceState(ctx context.Context) (state string, answered bool
 // A `ps` that could not run says nothing about the container, and a caller that reads
 // that silence as "not running" would act on a guess -- deployDocker refuses to guess
 // whether to ask before recreating a live broker.
-func (m *Manager) containerRunningKnown(ctx context.Context, base []string) (running, answered bool, err error) {
+func (m *Manager) containerRunningKnown(ctx context.Context, cl *containercli.Client) (running, answered bool, err error) {
 	if m.isEcho() {
 		return false, true, nil
 	}
-	out, err := engine.Output(ctx, m.R, containercli.List(base, true))
+	rows, _, err := cl.List(ctx, containercli.ListOptions{RunningOnly: true})
 	if err != nil {
 		return false, false, err
 	}
-	return containercli.HasName(containercli.ParseList(string(out)), m.name()), true, nil
+	return containercli.HasName(rows, m.name()), true, nil
 }
 
 // --- Delete -----------------------------------------------------------------
@@ -1034,8 +1114,7 @@ func (m *Manager) Delete(ctx context.Context, purge bool) error {
 
 func (m *Manager) deletePodman(ctx context.Context) error {
 	svc := m.name() + ".service"
-	user := m.systemctlUser()
-	if err := m.systemctl(ctx, systemd.Stop(user, svc)); err != nil {
+	if err := m.unitStop(ctx); err != nil {
 		// "podman info" (Preflight) proves the engine is reachable, not that this
 		// unit actually stopped, so a failed stop needs systemd's own confirmation
 		// before the unit is removed out from under a broker that is still serving
@@ -1048,19 +1127,22 @@ func (m *Manager) deletePodman(ctx context.Context) error {
 		// unit, which is equally safe to remove) confirm it. Every other answer, no
 		// answer included, leaves the broker possibly serving, so a teardown refuses
 		// rather than guessing.
-		if !answered || !systemd.Stopped(state) {
-			reported := "state " + state
+		if !answered || !state.Stopped() {
+			reported := "state " + string(state)
 			if !answered {
 				reported = "nothing -- the state probe itself failed"
 			}
 			return fmt.Errorf("stop %s failed and it is NOT confirmed stopped (systemd reports %s); "+
 				"the quadlet unit and the data directory are left in place. Stop it by hand "+
 				"(`%s`) and re-run: %w",
-				svc, reported, strings.Join(systemd.Systemctl(user, "status", svc).Argv, " "), err)
+				svc, reported, m.statusCommand(svc), err)
 		}
 		m.progress().Warn("stopping %s failed but systemd reports it %s; continuing: %v", svc, state, err)
 	}
 	unit := filepath.ToSlash(filepath.Join(m.Cfg.Podman.QuadletDir, m.name()+".container"))
+	// The deployed unit names the secrets the container mounted, so it is read before it is
+	// removed. A unit that cannot be read leaves the names the env file derives.
+	deployed, _ := os.ReadFile(unit)
 	if m.isEcho() {
 		m.progress().Info("would remove quadlet unit %s (skipped in preview).", unit)
 	} else if err := os.Remove(unit); err != nil && !os.IsNotExist(err) {
@@ -1068,51 +1150,70 @@ func (m *Manager) deletePodman(ctx context.Context) error {
 	} else {
 		m.progress().OK("removed quadlet unit %s", unit)
 	}
-	if err := m.systemctl(ctx, systemd.DaemonReload(user)); err != nil {
+	if err := m.daemonReload(ctx); err != nil {
 		return err
 	}
 	// With the other things the container consumed, now that the unit is gone.
-	return m.removePodmanSecrets(ctx)
+	return m.removePodmanSecrets(ctx, deployed)
 }
 
-// removePodmanSecrets removes every secret this deployment loaded into podman's
-// secret store, using the same render.ContainerSecrets(m.Cfg, m.P) that
-// createPodmanSecrets reads them from -- so the create and remove lists cannot
-// drift apart. It runs only after the container/unit is gone (deletePodman's
-// last step): a leftover credential must not fail a teardown that otherwise
-// succeeded, so its rm failure is a warning, not an error, and every secret is
-// still attempted.
+// removePodmanSecrets removes the secrets this deployment loaded into podman's secret store.
+// The names are the ones the deployed unit mounts (quadlet.SecretNames of deployed, read
+// before the unit was removed), kept only when they start with this deployment's own prefix,
+// so a secret the env file no longer derives -- a certificate dropped since the deploy -- is
+// still removed and one of another deployment never is. With no unit to read (nil), they are
+// the ones render.ContainerSecrets derives from the env file now, the list createPodmanSecrets
+// creates from. It runs only after the container/unit is gone (deletePodman's last step): a
+// leftover credential must not fail a teardown that otherwise succeeded, so its rm failure is
+// a warning, not an error, and every secret is still attempted. Every removal is by name and
+// --ignore, so a secret already gone is a success.
 //
 // The server certificate is the exception: it holds the broker's PRIVATE KEY, so
 // failing to remove it fails the teardown -- after every other secret has been
 // attempted -- rather than leaving the key in the store behind a warning.
-func (m *Manager) removePodmanSecrets(ctx context.Context) error {
+func (m *Manager) removePodmanSecrets(ctx context.Context, deployed []byte) error {
 	secrets := render.ContainerSecrets(m.Cfg, m.P)
+	if len(deployed) > 0 {
+		derived := map[string]render.ContainerSecret{}
+		for _, s := range secrets {
+			derived[s.Name] = s
+		}
+		secrets = nil
+		for _, n := range quadlet.SecretNames(deployed) {
+			if !strings.HasPrefix(n, m.name()+"-") {
+				continue
+			}
+			s, ok := derived[n]
+			if !ok {
+				s = render.ContainerSecret{Name: n}
+				if strings.HasSuffix(n, "-tls-servercertificate") {
+					s.SourceFiles = []string{"deployed unit"}
+				}
+			}
+			secrets = append(secrets, s)
+		}
+	}
 	if len(secrets) == 0 {
 		return nil
 	}
-	r, err := m.runtime()
+	pc, err := m.podmanClient(ctx)
 	if err != nil {
 		return err
 	}
-	base := r.Argv()
 	var keyErr error
 	for _, s := range secrets {
 		if m.isEcho() {
 			m.progress().Info("would remove podman secret %s (skipped in preview).", s.Name)
 			continue
 		}
-		// podman.RemoveSecrets is --ignore, the same argv createPodmanSecrets' rm half
-		// runs. It also makes the warning below honest: "already removed" stops
-		// being a plausible cause once a missing secret is a success, so what is
-		// left really is a failure worth naming. One secret per call, so one failure
-		// is attributable to its name.
-		rm, _ := podman.RemoveSecrets(base, s.Name)
-		if err := engine.Run(ctx, m.R, rm); err != nil {
+		// RemoveSecrets is --ignore, so a secret already gone is a success and what is
+		// left really is a failure worth naming. One secret per call, so one failure is
+		// attributable to its name.
+		if _, err := pc.RemoveSecrets(ctx, s.Name); err != nil {
 			if len(s.SourceFiles) > 0 {
 				keyErr = fmt.Errorf("remove podman secret %q: it holds the broker's PRIVATE KEY and must not be "+
-					"left in this host's secret store -- remove it by hand (`%s`) and re-run: %w",
-					s.Name, strings.Join(append([]string{r.Name()}, r.Args("secret", "rm", s.Name)...), " "), err)
+					"left in this host's secret store -- remove it by hand (`%s secret rm %s`) and re-run: %w",
+					s.Name, m.Cfg.ContainerProgram(m.P), s.Name, err)
 				continue
 			}
 			m.progress().Warn("removing podman secret %s failed: %v", s.Name, err)
@@ -1132,10 +1233,9 @@ func (m *Manager) removePodmanSecrets(ctx context.Context) error {
 // earlier build created from a file on disk comes down the same way, and a project that is
 // not there is not an error. (The project is docker.projectName; an earlier build derived it
 // from docker.name, so a deployment of that build is taken down before the upgrade --
-// docs/migration.md.) The down form of the module's own is settled in step 3 of the adoption
-// round.
+// docs/migration.md.) The teardown file is the module's (compose.Teardown).
 func (m *Manager) deleteDocker(ctx context.Context) error {
-	c, err := m.composeCmd()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -1143,7 +1243,9 @@ func (m *Manager) deleteDocker(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return engine.Run(ctx, m.R, containercli.ComposeDown(c.Argv(), file, m.projectDir(), nil))
+	_, err = cl.ComposeDown(ctx, containercli.ComposeOptions{File: file, Project: m.Cfg.Docker.ProjectName,
+		Dir: m.projectDir()})
+	return err
 }
 
 // purgeData empties <platform>.dataDir and LEAVES THE DIRECTORY. Removing it would
@@ -1173,7 +1275,12 @@ func (m *Manager) purgeData(ctx context.Context) error {
 	// letter and find reads it as the start path, never as an option or expression.
 	args := []string{dir, "-mindepth", "1", "-delete"}
 	if m.rootlessPodman() {
-		return m.run(ctx, append([]string{"unshare", "find"}, args...)...)
+		pc, err := m.podmanClient(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = pc.Unshare(ctx, append([]string{"find"}, args...)...)
+		return err
 	}
 	return engine.Run(ctx, m.R, runner.Cmd{Argv: append([]string{"find"}, args...)})
 }
@@ -1196,9 +1303,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		return err
 	}
 	if m.P == config.Podman {
-		return m.systemctl(ctx, systemd.Start(m.systemctlUser(), m.name()+".service"))
+		return m.unitStart(ctx)
 	}
-	return m.runCmd(ctx, func(base []string) runner.Cmd { return containercli.Start(base, m.name()) })
+	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) { return c.Start(ctx, m.name()) })
 }
 
 // Stop shuts the broker down without removing it. The container and its data
@@ -1208,9 +1315,9 @@ func (m *Manager) Stop(ctx context.Context) error {
 		return err
 	}
 	if m.P == config.Podman {
-		return m.systemctl(ctx, systemd.Stop(m.systemctlUser(), m.name()+".service"))
+		return m.unitStop(ctx)
 	}
-	return m.runCmd(ctx, func(base []string) runner.Cmd { return containercli.Stop(base, m.name()) })
+	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) { return c.Stop(ctx, m.name()) })
 }
 
 // Restart bounces the broker in place. It applies nothing new: a changed deploy
@@ -1220,33 +1327,47 @@ func (m *Manager) Restart(ctx context.Context) error {
 		return err
 	}
 	if m.P == config.Podman {
-		return m.systemctl(ctx, systemd.Restart(m.systemctlUser(), m.name()+".service"))
+		return m.unitRestart(ctx)
 	}
-	return m.runCmd(ctx, func(base []string) runner.Cmd { return containercli.Restart(base, m.name()) })
+	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) { return c.Restart(ctx, m.name()) })
 }
 
 // --- Status / Logs / CLI / Shell --------------------------------------------
 
-// solaceImageMarker identifies a Solace broker container by the image it was
-// created from. One substring covers every spelling in circulation --
-// solace-pubsub-standard, solace-pubsub-enterprise, and the pubsubplus- variants --
-// and it is matched against the image column rather than the container name because
-// the name is the operator's to choose (container.name) while the image is not.
-const solaceImageMarker = "solace-pubsub"
+// brokerNamePart is the part of a container name StatusAll matches beside the label and
+// the image: the default container name of this tool (docker.name and podman.name are
+// "solace", and the HA hosts are named from it), so a broker made by hand under a
+// name this config knows nothing about still shows up when its name says what it is.
+const brokerNamePart = "solace"
+
+// brokerImageNames are the image names (the repository, without registry, tag or digest)
+// the Solace broker is published as: the solace-pubsub spellings and the pubsubplus ones.
+// They are matched in Go by containercli.ImageName, equal and never a substring.
+var brokerImageNames = []string{"solace-pubsub-standard", "solace-pubsub-enterprise",
+	"pubsubplus-standard", "pubsubplus-enterprise"}
+
+// managedByLabel is the label this tool stamps on every container it creates (the shared
+// module's managed-by label, valued with render.ToolName), as the engine's label filter
+// takes it.
+const managedByLabel = "app.kubernetes.io/managed-by=" + render.ToolName
 
 // listContainers lists every container on this host through containercli.List and
-// reads the answer. Matching is done in Go on the rows (HasName, ByImage), because both
-// engines treat `--filter name=` as an unanchored regular expression.
+// reads the answer. Matching is done in Go on the rows (HasName), because both engines
+// treat `--filter name=` as an unanchored regular expression. Under the Echo runner the
+// listing is asked for and nothing answers, so the result is empty.
 func (m *Manager) listContainers(ctx context.Context) ([]containercli.Row, error) {
-	base, err := m.base()
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out, err := engine.Output(ctx, m.R, containercli.List(base, false))
+	rows, _, err := cl.List(ctx, containercli.ListOptions{})
 	if err != nil {
+		if m.previewed(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	return containercli.ParseList(string(out)), nil
+	return rows, nil
 }
 
 // printableRow is a listing row as it reaches a table: every field is engine-supplied
@@ -1258,8 +1379,11 @@ func printableRow(r containercli.Row) []string {
 
 // StatusAll lists every Solace broker container on this host, not just the one this
 // env file names -- the container answer to `--all`, which on Kubernetes surveys the
-// cluster. Discovery is by image, so a broker someone deployed by hand, or under a
-// name this config knows nothing about, still shows up. That is the point: the flag
+// cluster. Discovery is by what the module's find matches (containercli.Find): the label
+// this tool stamps on what it creates (managedByLabel), a part of the container name
+// (brokerNamePart) and the broker's image names (brokerImageNames), any one of them, so a
+// broker someone deployed by hand, or under a name this config knows nothing about, still
+// shows up. That is the point: the flag
 // exists to answer "what is actually running here", which a config-scoped listing
 // cannot.
 //
@@ -1267,11 +1391,16 @@ func printableRow(r containercli.Row) []string {
 // makeup behind the running row.
 func (m *Manager) StatusAll(ctx context.Context, detail bool) error {
 	r := m.report()
-	rows, err := m.listContainers(ctx)
+	cl, err := m.engineClient(ctx)
 	if err != nil {
+		return err
+	}
+	rows, _, err := cl.Find(ctx, containercli.Find{Label: managedByLabel, NameContains: brokerNamePart,
+		ImageNames: brokerImageNames})
+	if err != nil && !m.previewed(err) {
 		return fmt.Errorf("listing containers: %w", err)
 	}
-	names := solaceRows(r, containercli.ByImage(rows, solaceImageMarker))
+	names := solaceRows(r, rows)
 	if !detail {
 		return nil
 	}
@@ -1349,7 +1478,11 @@ func (m *Manager) Status(ctx context.Context) error {
 		// The unit is podman's half of "is it up": a quadlet container that systemd
 		// never started has no engine-side row to find.
 		svc := m.name() + ".service"
-		if err := m.systemctl(ctx, systemd.Systemctl(m.systemctlUser(), "status", svc, "--no-pager")); err != nil {
+		sc, err := m.systemdClient(ctx)
+		if err == nil {
+			_, err = sc.Run(ctx, []string{"status", svc, "--no-pager"}, systemd.RunOptions{})
+		}
+		if err != nil {
 			m.progress().Warn("systemctl status %s reported non-zero (unit not active?): %v", svc, err)
 		}
 	}
@@ -1395,33 +1528,36 @@ func (m *Manager) statusDetail(ctx context.Context) error {
 func (m *Manager) Describe(ctx context.Context) error {
 	if m.P == config.Podman {
 		svc := m.name() + ".service"
-		if err := m.systemctl(ctx, systemd.Systemctl(m.systemctlUser(), "cat", svc)); err != nil {
+		sc, err := m.systemdClient(ctx)
+		if err == nil {
+			_, err = sc.Run(ctx, []string{"cat", svc}, systemd.RunOptions{})
+		}
+		if err != nil {
 			m.progress().Warn("systemctl cat %s failed (unit not installed?): %v", svc, err)
 		}
 	}
-	return m.runCmd(ctx, func(base []string) runner.Cmd {
-		c, _ := inspect.Containers(base, m.name())
-		return c
+	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) {
+		return c.Run(ctx, []string{"container", "inspect", m.name()}, containercli.RunOptions{})
 	})
 }
 
 // Logs reads the broker container's logs, with the caller's log selection (follow,
-// tail, since, timestamps -- containercli.LogOptions, whose values the caller has already
+// tail, since, timestamps -- runner.LogOptions, whose values the caller has already
 // validated). It prints what is buffered and exits unless the caller asked to follow.
 //
 // Following is the CALLER's choice, never hard-coded here: a hard-coded `-f` blocks
 // until interrupted, and no way to ask for one cannot follow at all.
 //
-// previous is refused here as well as at pre-run, and that is not belt-and-braces.
+// o.Previous is refused here as well as at pre-run, and that is not belt-and-braces.
 // checkFlagPlatforms walks only the flags the operator actually SET, so a defaulted value
 // never reaches it -- and this method can be called by something that is not this CLI.
 // Neither engine keeps a previous container's log, so passing it through would ask for
 // something that cannot exist.
-func (m *Manager) Logs(ctx context.Context, o containercli.LogOptions, previous bool) error {
-	if previous {
+func (m *Manager) Logs(ctx context.Context, o runner.LogOptions) error {
+	if o.Previous {
 		return containercli.NoPrevious(containercli.Engine(m.P))
 	}
-	return m.runCmd(ctx, func(base []string) runner.Cmd { return containercli.Logs(base, m.name(), o) })
+	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) { return c.Logs(ctx, m.name(), o) })
 }
 
 // CopyFrom copies files out of the broker container into the working directory,
@@ -1431,7 +1567,7 @@ func (m *Manager) CopyFrom(ctx context.Context, files []string) error {
 	if len(files) == 0 {
 		return fmt.Errorf("no files specified to copy from the broker")
 	}
-	t := NewTransport(m.R, m.Cfg, m.P)
+	t := m.transport()
 	return m.copyEach(files, "from", func(f string) error {
 		// config.BaseName, not path.Base -- see the same call in k8s.Cluster.CopyFrom.
 		local := config.BaseName(f)
@@ -1442,6 +1578,14 @@ func (m *Manager) CopyFrom(ctx context.Context, files []string) error {
 		m.report().OK("%s -> %s", f, local)
 		return nil
 	})
+}
+
+// transport is the node-local broker transport over this Manager's runner and config, reading
+// the rootless session through the Manager's own Host and euid seams.
+func (m *Manager) transport() broker.Transport {
+	t := NewTransport(m.R, m.Cfg, m.P).(*containerTransport)
+	t.host, t.euid = m.Host, m.Geteuid
+	return t
 }
 
 // copyEach is the per-file loop both copy verbs share: every file is attempted, each
@@ -1470,7 +1614,7 @@ func (m *Manager) CopyInto(ctx context.Context, files []string, destDir string) 
 	if destDir == "" {
 		destDir = "."
 	}
-	t := NewTransport(m.R, m.Cfg, m.P)
+	t := m.transport()
 	return m.copyEach(files, "into", func(f string) error {
 		m.logf("copying %s into container %s:%s", f, m.name(), destDir)
 		if err := t.UploadFile(ctx, config.Primary, f, destDir); err != nil {
@@ -1482,22 +1626,19 @@ func (m *Manager) CopyInto(ctx context.Context, files []string, destDir string) 
 }
 
 // CLI opens an interactive Solace CLI session inside the container.
-func (m *Manager) CLI(ctx context.Context) error { return m.session("cli", "-A") }
+func (m *Manager) CLI(ctx context.Context) error { return m.session(ctx, "cli", "-A") }
 
 // Shell opens an interactive shell inside the container.
-func (m *Manager) Shell(ctx context.Context) error { return m.session("bash") }
+func (m *Manager) Shell(ctx context.Context) error { return m.session(ctx, "bash") }
 
 // session attaches this terminal to argv inside the container: `exec -i -t <name> argv`.
-func (m *Manager) session(argv ...string) error {
-	base, err := m.base()
+func (m *Manager) session(ctx context.Context, argv ...string) error {
+	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
-	c, err := containercli.Exec(base, m.name(), containercli.ExecOptions{Stdin: true, TTY: true}, argv...)
-	if err != nil {
-		return err
-	}
-	return engine.Interactive(m.R, c)
+	res, err := cl.Attach(m.name(), engine.Terminal(), argv...)
+	return engine.Attached(m.Cfg.ContainerProgram(m.P), res, err)
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -1507,28 +1648,51 @@ func (m *Manager) session(argv ...string) error {
 // source for the flag every systemd.* builder takes.
 func (m *Manager) systemctlUser() bool { return m.Cfg.Podman.SystemctlUser != "" }
 
-// systemctl runs c, a systemctl command built by the systemd package, through the
-// Runner.
-func (m *Manager) systemctl(ctx context.Context, c runner.Cmd) error {
-	// Every podman systemd path goes through here, not just validate and deploy:
-	// `broker start`/`stop`/`restart`/`remove`/`status` drive systemctl without ever
-	// calling PrepHost, and on rootless they need the same user bus. ensureUserSession
-	// is memoised, so this costs one probe per run (rootless.go).
-	if err := m.ensureUserSession(ctx); err != nil {
+// unitDo runs one call of the systemd client against this deployment's unit
+// (<name>.service) and returns its error: start, stop, restart and daemon-reload (unit
+// ""). systemdClient repairs the user session first, so these paths work from commands that
+// never reach PrepHost.
+func (m *Manager) unitDo(ctx context.Context, f func(c *systemd.Client, unit string) (runner.Result, error)) error {
+	c, err := m.systemdClient(ctx)
+	if err != nil {
 		return err
 	}
-	return engine.Run(ctx, m.R, c)
+	_, err = f(c, m.name()+".service")
+	return err
 }
 
-// systemctlOutput captures c's stdout, for the state probes (`is-active`,
-// `show -p NRestarts`) whose answer picks the next step rather than being shown.
-func (m *Manager) systemctlOutput(ctx context.Context, c runner.Cmd) ([]byte, error) {
-	// Same reason as systemctl above: the state probes run from commands that never
-	// reach PrepHost, and a missing XDG_RUNTIME_DIR would read as "unit not found".
-	if err := m.ensureUserSession(ctx); err != nil {
-		return nil, err
+// engineDo runs one call of the container client and returns its error.
+func (m *Manager) engineDo(ctx context.Context, f func(c *containercli.Client) (runner.Result, error)) error {
+	c, err := m.engineClient(ctx)
+	if err != nil {
+		return err
 	}
-	return engine.Output(ctx, m.R, c)
+	_, err = f(c)
+	return err
+}
+
+// statusCommand is the systemctl line a refusal hands the operator to check svc by hand.
+func (m *Manager) statusCommand(svc string) string {
+	if m.systemctlUser() {
+		return "systemctl --user status " + svc
+	}
+	return "systemctl status " + svc
+}
+
+func (m *Manager) daemonReload(ctx context.Context) error {
+	return m.unitDo(ctx, func(c *systemd.Client, _ string) (runner.Result, error) { return c.DaemonReload(ctx) })
+}
+
+func (m *Manager) unitStart(ctx context.Context) error {
+	return m.unitDo(ctx, func(c *systemd.Client, u string) (runner.Result, error) { return c.Start(ctx, u) })
+}
+
+func (m *Manager) unitStop(ctx context.Context) error {
+	return m.unitDo(ctx, func(c *systemd.Client, u string) (runner.Result, error) { return c.Stop(ctx, u) })
+}
+
+func (m *Manager) unitRestart(ctx context.Context) error {
+	return m.unitDo(ctx, func(c *systemd.Client, u string) (runner.Result, error) { return c.Restart(ctx, u) })
 }
 
 // checkPodmanEUID is the executor-side call of the one guard definition
@@ -1536,7 +1700,7 @@ func (m *Manager) systemctlOutput(ctx context.Context, c runner.Cmd) ([]byte, er
 // any command ran, so in production this never fires -- it is kept at the two
 // sites where a wrong-account run does LASTING damage, Deploy's writes into the
 // secret store and PrepHost's mkdir/chown, because an executor must not assume
-// its caller checked. That is the same stance runtime() takes on execguard.Check.
+// its caller checked. That is the same stance the clients take on their own checks.
 func (m *Manager) checkPodmanEUID() error {
 	return GuardPodmanEUID(m.Cfg, m.P, m.R, m.Geteuid())
 }

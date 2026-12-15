@@ -102,7 +102,7 @@ func TestInspectDistinguishesNoHealthcheckFromUnknown(t *testing.T) {
 // decoder's errors, passed through.
 func TestInspectContainerRejectsAnUnusableReply(t *testing.T) {
 	for _, tc := range []struct{ reply, want string }{
-		{"[]", "no container named"},
+		{"[]", "no container is named"},
 		{"", "answered nothing"},
 		{"not json", "not a list of containers"},
 	} {
@@ -165,7 +165,7 @@ func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 	m, rr, _ := newCapMgr(cfg, config.Podman)
 	rr.outFor = func(name string, args []string) []byte {
 		if name == "systemctl" {
-			return []byte("12\n")
+			return []byte("LoadState=loaded\nNRestarts=12\n")
 		}
 		return inspectReply("sol-pod", 0) // the engine's counter: untouched by systemd
 	}
@@ -179,7 +179,7 @@ func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 		t.Fatalf("podman restart count = (%d, %v), want (12, true) -- systemd's NRestarts, "+
 			"not the engine's %d", got, ok, s.RestartCount)
 	}
-	if !hasCall(rr, "systemctl", []string{"show", "sol-pod.service", "-p", "NRestarts", "--value"}) {
+	if !hasCall(rr, "systemctl", []string{"show", "sol-pod.service", "-p", "LoadState", "-p", "NRestarts"}) {
 		t.Errorf("expected systemd to be asked for NRestarts on the unit:\n%+v", rr.calls)
 	}
 }
@@ -213,7 +213,7 @@ func TestRestartCountDoesNotAttributeOurUnitToAnotherContainer(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
 	rr.outFor = func(name string, args []string) []byte {
 		if name == "systemctl" {
-			return []byte("12\n")
+			return []byte("LoadState=loaded\nNRestarts=12\n")
 		}
 		return inspectReply("someone-elses-broker", 5)
 	}
@@ -240,9 +240,10 @@ func TestRestartCountDoesNotAttributeOurUnitToAnotherContainer(t *testing.T) {
 // for making.
 func TestRestartCountUnknownRatherThanZero(t *testing.T) {
 	for _, tc := range []struct{ name, reply string }{
-		{"not a number", "n/a\n"},
+		{"not a number", "LoadState=loaded\nNRestarts=n/a\n"},
 		{"empty", ""},
-		{"negative", "-1\n"},
+		{"negative", "LoadState=loaded\nNRestarts=-1\n"},
+		{"unit not loaded", "LoadState=not-found\nNRestarts=0\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, rr, buf := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
@@ -351,7 +352,7 @@ func TestReportStateOnAHealthyRunningContainer(t *testing.T) {
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	rr.outFor = func(string, []string) []byte { return []byte(dockerInspect) }
 
-	if err := m.inspectAndReport(context.Background(), m.name()); err != nil {
+	if err := m.inspectAndReport(context.Background(), "solbroker"); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
 	}
 	got := buf.String()
@@ -438,7 +439,7 @@ func kvValue(report, key string) string {
 // inspect.Printable, which also drops the C1 controls a bare ESC filter misses. The
 // filter itself is tested in the shared package (inspect.TestPrintable).
 func TestReportStatePrintsEngineTextThroughPrintable(t *testing.T) {
-	const hostile = `[{"Name": "/sol\u001b[2Jace", "State": {"Status": "exi\u009bted", "Running": false,
+	const hostile = `[{"Name": "/solace", "State": {"Status": "exi\u009bted", "Running": false,
 	  "ExitCode": 1, "Error": "boom\u001b]0;pwned\u0007", "FinishedAt": "2026\u001b"},
 	  "Config": {"Image": "img\u001b[31m"},
 	  "Mounts": [{"Source": "/src\u0085", "Destination": "/dst\u001b[0m", "RW": true}]}]`
@@ -453,7 +454,7 @@ func TestReportStatePrintsEngineTextThroughPrintable(t *testing.T) {
 			t.Errorf("control character %q reached the report:\n%q", bad, got)
 		}
 	}
-	for _, want := range []string{"sol[2Jace", "exited", "boom]0;pwned", "/src -> /dst[0m (rw)"} {
+	for _, want := range []string{"solace", "exited", "boom]0;pwned", "/src -> /dst[0m (rw)"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the printable text %q must survive:\n%q", want, got)
 		}

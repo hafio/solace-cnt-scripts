@@ -21,6 +21,8 @@ then run `validate`
 - [Before you start](#before-you-start-take-the-old-compose-project-down) - [Keys that
   moved](#keys-that-moved) - [Keys that went](#keys-that-went) - [New keys](#new-keys) - [What step
   2 changed in the artifacts](#what-step-2-of-the-shared-module-adoption-changed-in-the-artifacts) -
+  [What step 3 changed in the
+  clients](#what-step-3-of-the-shared-module-adoption-changed-in-the-clients) -
   [Rules that got narrower](#rules-that-got-narrower) - [The Secret change](#the-secret-change) -
   [Converting a bash env file with `convert`](#converting-a-bash-env-file-with-convert) - [How to
   check the result](#how-to-check-the-result)
@@ -126,7 +128,8 @@ In `service.ports`, `port` is the Service's and `targetPort` the container's, so
 
 A `kubernetes.command` that was more than a bare `kubectl` or `oc` splits as follows: a
 `--kubeconfig <file>` goes to `contextFile`, a `--context <name>` to `context`. A wrapper such
-as `microk8s kubectl` has no key: put a `kubectl` on `PATH` that runs it. The same three keys
+as `microk8s kubectl` has no key: name one program in `cli` (see
+[the client programs](#the-client-programs-and---allow-command)). The same three keys
 replace the command of a replication site's `via.kubernetes`.
 
 ## Keys that went
@@ -146,7 +149,7 @@ nothing.
 | `redundancy.sameHost` | Drop it: running all three HA nodes on one host is parked until after v1 |
 | `kubernetes.msgNode.cpu` | Broker CPU is fixed by `scaling.maxConnections` |
 | `<docker\|podman>.resources.cpu` | Not a key on docker or podman: which cpus is `resources.cpuset`, how many is the tier |
-| `kubernetes.runtime`, `docker.runtime`, `podman.runtime` | See `cli` above; the engine program has no free-form key |
+| `kubernetes.runtime`, `docker.runtime`, `podman.runtime` | See `cli` above and `podman.cli` below; the engine program has no free-form key |
 | `podman.rootless` | Use `podman.rootful`; rootless is the default, so drop the key to deploy rootless |
 | `docker.composeFile` | Drop it: the compose file goes to compose on stdin and is never written to disk |
 | `<docker\|podman>.container.shmSize`, `.ulimits.nofile`, `.ulimits.memlock` | Fixed values, not tunable |
@@ -163,6 +166,7 @@ nothing.
 | `image.userEnv` | The name of the variable holding the registry user, beside `image.passEnv` |
 | `docker.context` | The docker context every command runs against |
 | `docker.projectName` | The compose project name (default `solace-event-brokers`) |
+| `podman.cli` | The program of this tool's own podman calls (default `podman`); see [the client programs](#the-client-programs-and---allow-command) |
 | `<docker\|podman>.restart` | The restart policy (default `always`) |
 | `<docker\|podman>.imagePullPolicy` | When the engine pulls the image (default `missing`) |
 | `<docker\|podman>.readOnlyRoot` | `false` (the default); this tool supports no read-only root file system, so `true` is refused |
@@ -222,6 +226,93 @@ they take effect on the generated artifacts. Read this before the first deploy:
 - **`remove`** on Kubernetes deletes the broker resource by kind, name and namespace; on docker it
   feeds a small teardown compose file (project and service name only) to `compose down`, so it no
   longer needs secret values defined.
+
+## What step 3 of the shared-module adoption changed in the clients
+
+Every command this tool runs now goes through the shared module's clients. What you can see:
+
+- **`--allow-command` is gone** from every command, and an env file that names a program
+  needs no approval: see [the client programs](#the-client-programs-and---allow-command).
+  A script that passes `--allow-command` fails with a usage error (exit 2); drop the flag.
+- **A value holding U+0085 (NEL, a C1 control character) is refused** wherever a character
+  check applies, as the other control characters always were. Before, it passed.
+- **`broker remove --delete-namespace` is new, and `--no-prompt` alone keeps the namespace.**
+  Before, `--no-prompt` deleted an empty namespace without asking. Now an empty namespace is
+  deleted without asking only under both flags, `broker remove --no-prompt --delete-namespace`
+  (Kubernetes only). At a terminal the tool asks `Delete the now-empty namespace <ns>? [y/N]`
+  and then asks for the namespace name typed in full; a script that relied on `--no-prompt`
+  to remove the namespace must add `--delete-namespace`. A namespace holding anything of
+  anyone else's is still kept on every path, and the warning says which flags delete it.
+- **The words of a refused confirmation name the way out.** A prompt that cannot be answered
+  (no terminal, input that ended) fails with `confirming <action> interactively: <cause>; <way
+  out> instead`. The way out is `pass --no-prompt` for most prompts, `pass --no-prompt
+  --delete-namespace` for the namespace and `name the namespaces to watch in
+  kubernetes.operator.watchNamespaces in the env file` when the operator would watch every
+  namespace, which `--no-prompt` never answers. `--delete-data` and `--delete-crd` still keep
+  their own condition and still ask for an exact `yes`.
+- **`broker status --all`** finds what the tool deployed three ways together and lists what
+  matches any of them, read-only and without acting on it. On docker and podman: a label this
+  tool wrote at deploy, a part of the container name, and the image's own name (the last part
+  of the reference after the final `/`, without the tag or digest). On Kubernetes it still
+  lists every broker resource the operator runs, in every namespace; if reading every
+  namespace is refused it warns and lists the env file's namespace.
+- **The operator's pods are found by name**, not by a label selector.
+- **A deploy that failed half-way on podman is redeployed next time**: the running container's
+  recorded unit digest and secret IDs are compared with the unit and the store, and a mismatch
+  counts as changed.
+- **A secret dropped from the env file stays**, except on podman. Deploy and remove act only
+  on the names the current env file derives, and nothing an earlier file made is looked for.
+  The exceptions are podman only: a redeploy removes every secret the previous unit mounted
+  that the new one does not (read from the unit on disk before it is replaced, after the new
+  secrets are written and before the start or restart), and podman `remove`: it reads the quadlet unit that was deployed, before deleting it, and
+  removes every secret its `Secret=` lines name that carries this deployment's secret-name
+  prefix, so a secret dropped from the env file but still in the unit goes too. With no unit
+  file left it removes the names the current env file derives. To remove one a dropped key
+  used to make, by hand:
+
+  ```
+  podman secret rm <name>                          # podman, as the user that deployed
+  kubectl delete secret <name> -n <namespace>      # Kubernetes (the server certificate's
+                                                   # Secret holds the private key)
+  ```
+
+  `podman secret ls` and `kubectl get secrets -n <namespace>` list what is there.
+
+### The client programs and --allow-command
+
+Until now `kubernetes.cli` took `kubectl` or `oc`, `docker.cli` took `docker`, a short
+allowlist held the rest, and `--allow-command <name>` approved one more binary for a single
+run. Both are gone. A `cli` key now names **one program, a bare name or an absolute path**,
+with no whitespace, no shell or control character and no leading `-`. It is run directly,
+never through a shell, with the platform's own arguments, and the tool prints one info line
+when it is not the standard one:
+
+```
+==> using /opt/bin/kubectl: /opt/bin/kubectl
+[info] running /opt/bin/kubectl in place of kubectl
+```
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `kubernetes.cli` | `kubectl` | `oc`, `microk8s.kubectl`, `/opt/bin/kubectl` and so on |
+| `docker.cli` | `docker` | Any program that takes `docker`'s arguments |
+| `podman.cli` | `podman` | New. This tool's own podman calls only (see below) |
+| `replication.sites[].via.kubernetes.cli` | `kubectl` | As `kubernetes.cli` |
+
+- **A wrapper that was two words stays two words nowhere.** `microk8s kubectl` is not a
+  program; use a program on `PATH` that is named so (`microk8s.kubectl`) or the absolute path
+  of a script that runs it.
+- **Privilege-escalation wrappers are still refused** (`sudo`, `doas`, `su`, `pkexec` and the
+  rest of the list in [configuration.md](configuration.md#the-client-keys-are-executable-content)).
+  Run the tool itself under `sudo` when it needs root.
+- **`podman.cli` must be the podman systemd runs.** A quadlet unit is started by systemd with
+  the podman its generator belongs to, and this tool's own calls (secrets, inspect, logs, ps,
+  the version floor) use `podman.cli`. Deploy therefore reads the program systemd runs for the
+  unit, after writing the unit and reloading systemd and before creating any secret or starting
+  anything, and refuses the deploy when `podman.cli` is not the same real file (links are
+  followed; a wrapper script is a different file). The error says the unit was written and
+  nothing was started. Leave `podman.cli` out, or set it to the program the error names. A
+  preview (the dry run) skips the check.
 
 ## Rules that got narrower
 
@@ -311,8 +402,12 @@ name it in `kubernetes.secrets.<kind>.existing`.
 
 - **`KUBE`** becomes the client keys. `oc` becomes `cli: oc`; `kubectl --kubeconfig <file>`
   becomes `cli: kubectl` plus `contextFile`; `kubectl --context <name>` becomes `cli: kubectl`
-  plus `context`. Anything else -- a wrapper such as `microk8s kubectl`, a path to the binary,
-  other flags -- becomes `cli: kubectl` and a warning naming what was dropped.
+  plus `context`. The program may be any single one, a path to the binary included. Anything
+  else -- a wrapper such as `microk8s kubectl` or `sudo kubectl`, other flags -- becomes
+  `cli: kubectl` and a warning naming what was dropped.
+- **`CONTAINER_RUNTIME`** becomes `docker.cli` or `podman.cli` when it is one program
+  (`nerdctl`, `/opt/bin/docker`). The other engine's name, two words or a privilege-escalation
+  wrapper are dropped with a warning.
 - **A Secret name with the material behind it.** When the bash file has both the old Secret
   name and the password (`SOLBK_ADM_PASS`), `convert` writes the password as material
   (`semp.adminPass`) and warns that the old Secret stays behind in the cluster. This tool then

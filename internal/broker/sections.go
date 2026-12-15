@@ -9,8 +9,8 @@ import "strings"
 // It is baked in ON PURPOSE: there is no config key, no flag and no runtime
 // decision file that could change one of these classifications. A decision
 // file read at import time would be untrusted input choosing what executes --
-// exactly what the execution guard in internal/config/execguard.go exists to
-// prevent for the runtime/compose fields, and the same reasoning applies here.
+// exactly what the shared module's checks of the client keys (internal/config/clients.go)
+// exist to prevent for the cli/compose fields, and the same reasoning applies here.
 // The rationale for every row is recorded in semp/import-decisions.md (the
 // operator's own answers, against a real capture from broker 10.26.0.8827);
 // docs/import.md is generated from Rules() below so the published docs cannot

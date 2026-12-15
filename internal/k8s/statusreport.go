@@ -8,7 +8,6 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
-	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/output"
 )
@@ -374,9 +373,7 @@ func (c *Cluster) storageSection(ctx context.Context, r *output.Sink) error {
 func (c *Cluster) OperatorReport(ctx context.Context) error {
 	r := c.report()
 	if c.isEcho() {
-		return c.runKube(ctx, func(b []string) runner.Cmd {
-			return kube.Get(b, kube.GetOptions{Namespace: c.operatorNS(ctx)}, "deployment", operatorDeployment)
-		})
+		return c.echoGet(ctx, kube.GetOptions{Namespace: c.operatorNS(ctx)}, "deployment", operatorDeployment)
 	}
 	opNS := c.operatorNS(ctx)
 	// --ignore-not-found makes an operator that is not there an empty answer, reported below
@@ -415,6 +412,25 @@ func operatorRunningImage(containers []containerSpec) string {
 	return containers[0].Image
 }
 
+// echoGet is `kubectl get` through the client's general Run, for the preview path: the
+// command is echoed and nothing is decoded.
+func (c *Cluster) echoGet(ctx context.Context, o kube.GetOptions, what ...string) error {
+	args := append([]string{"get"}, what...)
+	switch {
+	case o.AllNamespaces:
+		args = append(args, "--all-namespaces")
+	case o.Namespace != "":
+		args = append(args, "-n", o.Namespace)
+	}
+	if o.IgnoreNotFound {
+		args = append(args, "--ignore-not-found")
+	}
+	if o.Output != "" {
+		args = append(args, "-o", o.Output)
+	}
+	return c.runKube(ctx, args...)
+}
+
 // echoStatusReads lists the reads the report would make, for the preview path
 // where there is no cluster to decode.
 func (c *Cluster) echoStatusReads(ctx context.Context, detail bool) error {
@@ -429,7 +445,7 @@ func (c *Cluster) echoStatusReads(ctx context.Context, detail bool) error {
 	}
 	for _, read := range reads {
 		read.opts.Output = "json"
-		if err := c.runKube(ctx, func(b []string) runner.Cmd { return kube.Get(b, read.opts, read.what...) }); err != nil {
+		if err := c.echoGet(ctx, read.opts, read.what...); err != nil {
 			return err
 		}
 	}
@@ -442,22 +458,30 @@ func (c *Cluster) echoStatusReads(ctx context.Context, detail bool) error {
 // it stays one table per broker rather than a section per resource kind, which at
 // cluster scale would be unreadable.
 //
-// Discovery is by resource kind across all namespaces, so a broker deployed by
-// somebody else, under a name this config knows nothing about, still appears.
-// That is the point of the flag.
+// Discovery is by resource kind across all namespaces, with no key filter: the kind already
+// holds every broker the operator runs, so a broker deployed by somebody else, under a name
+// this config knows nothing about, still appears. That is the point of the flag.
 func (c *Cluster) ClusterReport(ctx context.Context, detail bool) error {
 	r := c.report()
 	if c.isEcho() {
-		return c.runKube(ctx, func(b []string) runner.Cmd {
-			return kube.Get(b, kube.GetOptions{AllNamespaces: true, Output: "json"}, "pubsubpluseventbrokers")
-		})
+		return c.echoGet(ctx, kube.GetOptions{AllNamespaces: true, Output: "json"}, "pubsubpluseventbrokers")
 	}
 
-	// Cluster-wide by request, so a refusal is the answer and the command fails -- there is
-	// no narrower view to fall back to that would still be what --all asked for. The error
-	// says what the listing needs, and where the env file's own broker can still be seen.
+	// Cluster-wide by request, read through the client's get of the kind. Read-only: nothing
+	// listed is acted on. When the identity may not list every namespace, the report says so
+	// and lists the env file's own namespace instead.
 	var list brokerList
-	if err := c.getJSON(ctx, &list, getRead{kube.GetOptions{AllNamespaces: true}, []string{"pubsubpluseventbrokers"}}); err != nil {
+	what := []string{"pubsubpluseventbrokers"}
+	raw, err := c.getRaw(ctx, getRead{kube.GetOptions{AllNamespaces: true}, what})
+	if err != nil && kube.IsForbidden(err) {
+		c.progress().Warn("listing brokers across the cluster was refused (--all needs list on %s in every "+
+			"namespace); listing namespace %s only", brokerResource, c.ns())
+		raw, err = c.getRaw(ctx, getRead{kube.GetOptions{Namespace: c.ns()}, what})
+	}
+	if err == nil {
+		err = decodeList(raw, &list, what)
+	}
+	if err != nil {
 		return fmt.Errorf("listing brokers across the cluster: %w\n"+
 			"  --all needs list on %s in every namespace (a cluster role binding); "+
 			"`broker status` without --all reports this env file's broker with namespace rights alone", err, brokerResource)

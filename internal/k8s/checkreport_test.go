@@ -1227,10 +1227,14 @@ func TestClusterCmdText(t *testing.T) {
 	if got, want := clusterCmdText(cfg), "kubectl --kubeconfig /tmp/kc --context dr"; got != want {
 		t.Errorf("clusterCmdText = %q, want %q", got, want)
 	}
-	cfg.K8s.CLI = "curl"
+	cfg.K8s.CLI = "sudo"
 	got := clusterCmdText(cfg)
-	if !strings.HasPrefix(got, "(refused: ") || !strings.Contains(got, "kubernetes.cli") {
-		t.Errorf("clusterCmdText for a refused command = %q, want a refusal naming kubernetes.cli", got)
+	if !strings.HasPrefix(got, "(refused: ") || !strings.Contains(got, "privilege-escalation wrapper") {
+		t.Errorf("clusterCmdText for a refused command = %q, want the client's refusal of a wrapper", got)
+	}
+	cfg.K8s.CLI = "curl"
+	if got := clusterCmdText(cfg); strings.HasPrefix(got, "(refused: ") || !strings.Contains(got, "running curl in place of kubectl") {
+		t.Errorf("clusterCmdText for any single program = %q, want it taken with the notice", got)
 	}
 }
 
@@ -1271,7 +1275,7 @@ func TestConfigRowsShowTheCommandOperatorResourcesAndService(t *testing.T) {
 	want(t, set.operator, "mem", "1Gi")
 	want(t, set.placement, "service", "type=NodePort ip=(none) pool=pool-a")
 
-	refused := rows(func(c *config.Config) { c.K8s.CLI = "curl" })
+	refused := rows(func(c *config.Config) { c.K8s.CLI = "sudo" })
 	if got, _ := rowValue(refused.deployment, "cluster cmd"); !strings.HasPrefix(got, "(refused: ") {
 		t.Errorf("a refused cluster command must show its refusal in the report, got %q", got)
 	}

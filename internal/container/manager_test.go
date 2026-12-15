@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/envblock"
@@ -96,12 +97,11 @@ func newCapMgr(cfg *config.Config, p config.Platform) (*Manager, *capRunner, *by
 	rr := &capRunner{}
 	m := NewManager(rr, cfg, p, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, buf)
 	m.Resolve = func(string) bool { return true }
-	// Never the real process environment: ensureUserSession WRITES XDG_RUNTIME_DIR
-	// and DBUS_SESSION_BUS_ADDRESS, and a test that mutated the test binary's own
-	// environment would leak into every test after it. fakeEnv (rootless_test.go)
-	// replaces this with a map a test can seed and inspect.
-	m.Getenv = func(string) string { return "" }
-	m.Setenv = func(string, string) error { return nil }
+	m.ProgramResolver = fakeProgramResolver
+	// Never the real host: ensureUserSession reads XDG_RUNTIME_DIR, the runtime directory
+	// and the account through the Manager's Host. fakeEnv (rootless_test.go) is a Host a
+	// test can seed and inspect.
+	fakeEnv(m, nil)
 	return m, rr, buf
 }
 
@@ -191,7 +191,9 @@ func deployDigest(t *testing.T, cfg *config.Config) string {
 	if err != nil {
 		t.Fatalf("composeSecretEnv: %v", err)
 	}
-	return containercli.ComposeDigest(mustCompose(t, cfg, cfg.ResolveNode(config.Primary)), env)
+	digest, _ := containercli.ComposeDigestEntry(mustCompose(t, cfg, cfg.ResolveNode(config.Primary)), env,
+		render.DeployDigestEnvVar)
+	return digest
 }
 
 // composeUp is the captured `compose ... up` call, failing the test when there is none.
@@ -206,11 +208,22 @@ func composeUp(t *testing.T, rr *capRunner) capCall {
 	return capCall{}
 }
 
-// composeUpArgs is the argv of a compose deploy: the file on stdin, no project
-// directory of its own (a Config built in code has none, so it is the working directory),
-// and extra after up -d.
+// composeUpArgs is the argv of a compose deploy: the file on stdin, the project the env file
+// names, no project directory of its own (a Config built in code has none, so it is the
+// working directory), and extra after up -d.
 func composeUpArgs(extra ...string) []string {
-	return append([]string{"compose", "-f", "-", "--project-directory", ".", "up", "-d"}, extra...)
+	return append([]string{"compose", "-f", "-", "-p", config.DefaultProjectName, "--project-directory", ".", "up", "-d"}, extra...)
+}
+
+// unitExecStart is systemd's answer to `show -p ExecStart` for the quadlet unit: the program
+// its generator wrote is /usr/bin/podman.
+const unitExecStart = "ExecStart={ path=/usr/bin/podman ; argv[]=/usr/bin/podman run --name sol-pod ; ignore_errors=no }"
+
+// fakeProgramResolver is the podman.Resolver of the tests: every program resolves to the
+// /usr/bin file of its base name, so `podman` and /usr/bin/podman are the same file and
+// nothing on the host is read.
+func fakeProgramResolver(program string) (string, error) {
+	return "/usr/bin/" + filepath.Base(program), nil
 }
 
 // podmanHost makes a capRunner answer a podman deploy's probes: `systemctl is-active`
@@ -232,17 +245,41 @@ func podmanHostVersion(rr *capRunner, state, version string, values map[string]s
 			return []byte(version)
 		case name == "podman" && slices.Contains(args, "--showsecret"):
 			return []byte(values[args[len(args)-1]] + "\n")
+		case name == "podman" && slices.Contains(args, "{{.Spec.Name}} {{.ID}}"):
+			// The store's secret IDs, one `name id` line per secret asked about that it holds.
+			var out strings.Builder
+			for _, n := range args[slices.Index(args, "{{.Spec.Name}} {{.ID}}")+1:] {
+				if _, ok := values[n]; ok {
+					out.WriteString(n + " id-" + n + "\n")
+				}
+			}
+			return []byte(out.String())
+		case name == "podman" && slices.Contains(args, "inspect") && slices.Contains(args, "container"):
+			if rr.unitDigest == "" {
+				return nil
+			}
+			// A container created from the unit with this digest, holding the store's secrets.
+			var refs []string
+			for n := range values {
+				refs = append(refs, fmt.Sprintf(`{"Name":%q,"ID":"id-%s"}`, n, n))
+			}
+			return []byte(fmt.Sprintf(`[{"Name":"sol-pod","Config":{"Labels":{%q:%q},"Secrets":[%s]}}]`,
+				render.DeployDigestLabel, rr.unitDigest, strings.Join(refs, ",")))
 		}
 		return nil
 	}
 }
 
-// secretCreateArgs is the `secret create` argv for one secret: no label, since a label
-// would put something derived from the value on the command line.
+// secretCreateArgs is the `secret create` argv for one secret of the podman fixture
+// ("sol-pod"): the module writes the five ownership labels beside it, which carry nothing
+// derived from the value.
 func secretCreateArgs(name string, replace bool) []string {
 	args := []string{"secret", "create"}
 	if replace {
 		args = append(args, "--replace")
+	}
+	for _, l := range render.Owner("sol-pod", "").Labels() {
+		args = append(args, "--label", l.Key+"="+l.Value)
 	}
 	return append(args, name, "-")
 }
@@ -303,7 +340,7 @@ func TestManagerCheckDryRun(t *testing.T) {
 		for _, want := range []string{
 			"=== Broker deployment (" + string(tc.p) + ")",
 			tc.mode,
-			"+ " + cfg.ContainerRuntime(tc.p).String() + " version",
+			"+ " + cfg.ContainerRuntime(tc.p) + " version",
 			"skipped (preview)",
 		} {
 			if !strings.Contains(out, want) {
@@ -357,7 +394,7 @@ func TestCheckEnvReportsTheEngineRows(t *testing.T) {
 			[]string{"compose=docker --context lima-vm compose"}},
 		{"standalone", func(c *config.Config) { c.Docker.Compose = "standalone" },
 			[]string{"compose=docker-compose"}},
-		{"refused", func(c *config.Config) { c.Docker.CLI = "lima" }, []string{"compose=(refused)"}},
+		{"refused", func(c *config.Config) { c.Docker.CLI = "two words" }, []string{"compose=(refused)"}},
 	} {
 		cfg := ctrCfg(config.Docker, "false")
 		tc.edit(cfg)
@@ -691,7 +728,9 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 		m, rr, buf := newCapMgr(cfg, config.Podman)
 		m.Geteuid = func() int { return -1 }
 		m.Confirm = neverAsk(t)
-		// The unit is running, and the store already holds this password.
+		// The unit is running, created from this very unit, and the store already holds this
+		// password.
+		rr.unitDigest = mustQuadletDigest(t, cfg, cfg.ResolveNode(config.Primary))
 		podmanHost(rr, "active", map[string]string{"sol-pod-admin-password": "secret-pass"})
 		before, _ := os.Stat(unit)
 		if err := m.Deploy(context.Background(), config.Primary); err != nil {
@@ -1392,9 +1431,10 @@ func TestManagerDeployPodmanReplaceOnlyOnPodman47(t *testing.T) {
 	}
 }
 
-// TestManagerDeployPreviewNeverReplaces: the Echo runner probes nothing, so a preview
-// shows the remove-then-create pair that works on every supported podman, each create
-// labelled with the placeholder rather than a digest of it.
+// TestManagerDeployPreviewNeverReplaces: the Echo runner answers nothing, so a preview
+// echoes the read-only version question and shows the remove-then-create pair that works on
+// every supported podman, each create labelled with the deployment's instance label and
+// never with a digest of the value.
 func TestManagerDeployPreviewNeverReplaces(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
@@ -1403,14 +1443,14 @@ func TestManagerDeployPreviewNeverReplaces(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	out := buf.String()
-	if strings.Contains(out, "--replace") || strings.Contains(out, "{{.Client.Version}}") {
-		t.Errorf("a preview must not probe the version or echo --replace:\n%s", out)
+	if strings.Contains(out, "--replace") {
+		t.Errorf("a preview must not echo --replace:\n%s", out)
 	}
 	if !strings.Contains(out, "secret rm --ignore") {
 		t.Errorf("a preview shows the remove-then-create pair:\n%s", out)
 	}
-	if strings.Contains(out, "--label") || strings.Contains(out, "--showsecret") {
-		t.Errorf("a preview probes nothing and labels nothing:\n%s", out)
+	if !strings.Contains(out, "--label deploy.solace.com/instance=sol-pod") || strings.Contains(out, "--showsecret") {
+		t.Errorf("a preview labels each create with the instance and reads no secret back:\n%s", out)
 	}
 }
 
@@ -1433,7 +1473,7 @@ func TestManagerDeployDockerDryRunMasksSecretEnv(t *testing.T) {
 	if strings.Contains(out, "secret-pass") {
 		t.Errorf("dry-run echo leaked the admin password:\n%s", out)
 	}
-	if !strings.Contains(out, "+ docker compose -f - --project-directory . up -d") ||
+	if !strings.Contains(out, "+ docker compose -f - -p solace-event-brokers --project-directory . up -d") ||
 		!strings.Contains(out, "bytes on stdin") {
 		t.Errorf("dry-run should echo the compose command with its file as stdin bytes:\n%s", out)
 	}
@@ -1452,7 +1492,7 @@ func TestManagerDeployPodmanDryRunHidesSecretBytes(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "secret create sol-pod-admin-password -") {
+	if !strings.Contains(out, "sol-pod-admin-password -  <<<") {
 		t.Errorf("dry-run should echo the secret-create command:\n%s", out)
 	}
 	if !strings.Contains(out, "secret rm --ignore sol-pod-admin-password") {
@@ -1708,6 +1748,70 @@ func TestManagerDeletePodmanRemovesSecrets(t *testing.T) {
 	}
 }
 
+// TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames: the unit on the host is read before it
+// is removed, and the secrets its Secret= lines name are the ones removed -- so one the env file
+// no longer derives (a certificate dropped since the deploy) goes too, one that is not this
+// deployment's own is left, and a dropped certificate that cannot be removed still fails the
+// teardown because it holds the private key.
+func TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false") // no certificate in the env file now
+	cfg.Podman.QuadletDir = t.TempDir()
+	unit := "[Container]\nImage=x\nSecret=sol-pod-admin-password,type=mount\n" +
+		"Secret=sol-pod-tls-servercertificate,type=mount\nSecret=other-deployment-secret,type=mount\n"
+	if err := os.WriteFile(filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"), []byte(unit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for _, n := range []string{"sol-pod-admin-password", "sol-pod-tls-servercertificate"} {
+		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", n}) {
+			t.Errorf("Delete should remove %s, which the deployed unit names:\n%+v", n, rr.calls)
+		}
+	}
+	if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "other-deployment-secret"}) {
+		t.Errorf("a secret outside this deployment's prefix must never be removed:\n%+v", rr.calls)
+	}
+	// Only the names the deployed unit holds: the password the env file derives but the unit
+	// lacks is not asked for.
+	if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-redundancy-psk"}) {
+		t.Errorf("a name the unit does not hold must not be removed:\n%+v", rr.calls)
+	}
+
+	if err := os.WriteFile(filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"), []byte(unit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rr2 := &capRunner{fail: failOn("sol-pod-tls-servercertificate")}
+	m = NewManager(rr2, cfg, config.Podman, nil, io.Discard)
+	m.Geteuid = func() int { return -1 }
+	err := m.Delete(context.Background(), false)
+	if err == nil || !strings.Contains(err.Error(), "PRIVATE KEY") {
+		t.Errorf("a dropped certificate that cannot be removed must fail the teardown, got %v", err)
+	}
+}
+
+// TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives: no unit on the host to read
+// (never deployed, or removed by hand), so the names are the ones the current env file derives,
+// each by name with --ignore.
+func TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	want := render.ContainerSecrets(cfg, config.Podman)
+	if len(want) == 0 {
+		t.Fatal("the fixture derives no secret")
+	}
+	for _, s := range want {
+		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", s.Name}) {
+			t.Errorf("Delete should remove the derived secret %s:\n%+v", s.Name, rr.calls)
+		}
+	}
+}
+
 // TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret: a tls.certPassphraseEnv
 // whose variable this shell does not hold (a light load leaves the value empty) still
 // names the passphrase secret deploy created, so remove deletes it.
@@ -1753,7 +1857,7 @@ func TestManagerDeleteDockerComposeDown(t *testing.T) {
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	want := []string{"compose", "-f", "-", "--project-directory", ".", "down"}
+	want := []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}
 	var down capCall
 	for _, c := range rr.calls {
 		if slices.Contains(c.args, "down") {
@@ -1787,7 +1891,7 @@ func TestManagerDeleteDockerPurgeClearsDataDir(t *testing.T) {
 	if err := m.Delete(context.Background(), true); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "--project-directory", ".", "down"}) {
+	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}) {
 		t.Errorf("Delete should compose down:\n%+v", rr.calls)
 	}
 	// The CONTENTS go, the directory stays: removing it would throw away the
@@ -1839,7 +1943,7 @@ func TestManagerDeleteDockerNeedsNoComposeFile(t *testing.T) {
 			t.Errorf("Delete must not fall back to stop/rm: %s %v", c.name, c.args)
 		}
 	}
-	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "--project-directory", ".", "down"}) {
+	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}) {
 		t.Errorf("Delete should compose down with the file on stdin:\n%+v", rr.calls)
 	}
 }
@@ -1884,28 +1988,42 @@ func TestManagerLifecyclePodmanSystemctl(t *testing.T) {
 	}
 }
 
-// TestStatusAllFindsBrokersByImage covers the container answer to `--all`:
-// discovery is by IMAGE, not by the name this env file configured, so a broker
-// someone deployed by hand still shows up and an unrelated container never does.
-// That is the whole reason the flag exists -- a config-scoped listing cannot answer
-// "what is actually running on this host".
-func TestStatusAllFindsBrokersByImage(t *testing.T) {
-	ps := "solace\tsolace/solace-pubsub-standard:10.10.1.128\tUp 3 days\n" +
-		"legacy-broker\tsolace/solace-pubsubplus-enterprise:10.9\tUp 1 hour\n" +
+// labelListing is the label the --all find asks the engine's second listing for.
+const labelListing = "label=" + managedByLabel
+
+// TestStatusAllFindsBrokersByLabelNameAndImage covers the container answer to `--all`:
+// discovery is by what the module's find matches (containercli.Find) -- the label this
+// tool stamps, a part of the name, or the broker's image name -- not by the name this env
+// file configured, so a broker someone deployed by hand still shows up and an unrelated
+// container never does. That is the whole reason the flag exists -- a config-scoped listing
+// cannot answer "what is actually running on this host".
+func TestStatusAllFindsBrokersByLabelNameAndImage(t *testing.T) {
+	ps := "solace-edge\tregistry.example:5000/acme/base:1\tUp 3 days\n" +
+		"edge\tregistry.example:5000/solace/pubsubplus-standard:10.9\tUp 1 hour\n" +
 		"nginx\tnginx:latest\tUp 2 days\n"
+	labelled := "made-by-this-tool\tacme/base:2\tUp 4 hours\n"
 	m, rr, out := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.out = []byte(ps)
+	rr.outFor = func(_ string, args []string) []byte {
+		if slices.Contains(args, labelListing) {
+			return []byte(labelled)
+		}
+		return []byte(ps)
+	}
 	if err := m.StatusAll(context.Background(), false); err != nil {
 		t.Fatalf("StatusAll: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{"solace", "legacy-broker"} {
+	for _, want := range []string{"solace-edge", "edge", "made-by-this-tool"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("StatusAll output missing the Solace container %q:\n%s", want, got)
+			t.Errorf("StatusAll output missing the container %q (name, image and label keys):\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, "nginx") {
 		t.Errorf("StatusAll listed a non-Solace container:\n%s", got)
+	}
+	if !hasCall(rr, "docker", append(append([]string{}, listArgs(false)[:3]...), "--filter", labelListing,
+		"--format", listArgs(false)[4])) {
+		t.Errorf("the label key must ride the engine's own filter, by exact value:\n%+v", rr.calls)
 	}
 }
 
@@ -1914,7 +2032,12 @@ func TestStatusAllFindsBrokersByImage(t *testing.T) {
 // header there reads as though the command failed to look.
 func TestStatusAllReportsNothingFound(t *testing.T) {
 	m, rr, out := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.out = []byte("nginx\tnginx:latest\tUp 2 days\n")
+	rr.outFor = func(_ string, args []string) []byte {
+		if slices.Contains(args, labelListing) {
+			return nil
+		}
+		return []byte("nginx\tnginx:latest\tUp 2 days\n")
+	}
 	if err := m.StatusAll(context.Background(), false); err != nil {
 		t.Fatalf("StatusAll: %v", err)
 	}
@@ -2180,7 +2303,7 @@ func TestStatusListingCarriesNoPortsColumn(t *testing.T) {
 func TestManagerLogsCLIShell(t *testing.T) {
 	t.Run("logs", func(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-		if err := m.Logs(context.Background(), containercli.LogOptions{}, false); err != nil {
+		if err := m.Logs(context.Background(), runner.LogOptions{}); err != nil {
 			t.Fatalf("Logs: %v", err)
 		}
 		got := rr.last()
@@ -2190,11 +2313,11 @@ func TestManagerLogsCLIShell(t *testing.T) {
 	})
 	t.Run("logs carry every option, before the name", func(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-		o := containercli.LogOptions{Follow: true, Timestamps: true, Tail: "50", Since: "5m0s"}
-		if err := m.Logs(context.Background(), o, false); err != nil {
+		o := runner.LogOptions{Follow: true, Timestamps: true, Tail: 50, Since: 5 * time.Minute}
+		if err := m.Logs(context.Background(), o); err != nil {
 			t.Fatalf("Logs: %v", err)
 		}
-		want := []string{"logs", "-f", "--timestamps", "--tail", "50", "--since", "5m0s", "sol-pod"}
+		want := []string{"logs", "-f", "--timestamps", "--tail", "50", "--since", "300s", "sol-pod"}
 		if got := rr.last(); !eqArgs(got.args, want) {
 			t.Errorf("Logs argv = %v, want %v", got.args, want)
 		}
@@ -2226,7 +2349,7 @@ func TestManagerLogsCLIShell(t *testing.T) {
 func TestManagerLogsRefusesPrevious(t *testing.T) {
 	for _, p := range []config.Platform{config.Docker, config.Podman} {
 		m, rr, _ := newCapMgr(ctrCfg(p, "false"), p)
-		err := m.Logs(context.Background(), containercli.LogOptions{}, true)
+		err := m.Logs(context.Background(), runner.LogOptions{Previous: true})
 		if err == nil || !strings.Contains(err.Error(), "--previous is a kubernetes option") ||
 			!strings.Contains(strings.ToLower(err.Error()), string(p)) {
 			t.Errorf("%s Logs(previous) err = %v, want the shared refusal naming the engine", p, err)
@@ -2441,6 +2564,7 @@ func TestManagerRedeployPodmanUnchangedRestartsForRotation(t *testing.T) {
 	m.Geteuid = func() int { return -1 }
 	m.RestartApproved = true
 	m.Confirm = neverAsk(t)
+	rr.unitDigest = mustQuadletDigest(t, cfg, cfg.ResolveNode(config.Primary))
 	podmanHost(rr, "active", map[string]string{"sol-pod-admin-password": "secret-pass"})
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
@@ -2483,7 +2607,7 @@ func TestContainerRunningMatchesNameExactly(t *testing.T) {
 			cfg := ctrCfg(config.Docker, "false") // docker.name is "solace"
 			m, rr, _ := newCapMgr(cfg, config.Docker)
 			rr.out = []byte(tc.listing)
-			got, answered, err := m.containerRunningKnown(context.Background(), []string{"docker"})
+			got, answered, err := m.containerRunningKnown(context.Background(), mustClient(t, m))
 			if err != nil || !answered {
 				t.Fatalf("probe should have answered: answered=%v err=%v", answered, err)
 			}
@@ -2502,7 +2626,7 @@ func TestContainerRunningMatchesNameExactly(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 		rr.out = []byte(row("solace"))
 		rr.outErr = fmt.Errorf("engine unreachable")
-		running, answered, err := m.containerRunningKnown(context.Background(), []string{"docker"})
+		running, answered, err := m.containerRunningKnown(context.Background(), mustClient(t, m))
 		if running || answered || err == nil {
 			t.Errorf("failed probe = (running=%v answered=%v err=%v), want (false, false, an error)",
 				running, answered, err)
@@ -2726,4 +2850,14 @@ func TestManagerNilSinks(t *testing.T) {
 	if err := m.Check(context.Background()); err != nil {
 		t.Fatalf("Check with nil Log/Out should not error: %v", err)
 	}
+}
+
+// mustClient is the container client the Manager builds from its env file's keys.
+func mustClient(t *testing.T, m *Manager) *containercli.Client {
+	t.Helper()
+	cl, err := m.engineClient(context.Background())
+	if err != nil {
+		t.Fatalf("engineClient: %v", err)
+	}
+	return cl
 }

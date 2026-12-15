@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -182,6 +183,11 @@ func (r *recRunner) Run(_ context.Context, c runner.Cmd, stdout, stderr io.Write
 			return writeOut(stdout)(r.canIAnswer(args))
 		}
 		out := r.nextOut()
+		if len(out) == 0 && slices.Equal(args, []string{"version", "-o", "json"}) {
+			// The client reads the API server's version out of this reply, so an
+			// unscripted one is a healthy cluster rather than an empty answer.
+			out = []byte(`{"clientVersion":{"gitVersion":"v1.30.0"},"serverVersion":{"gitVersion":"v1.30.0"}}`)
+		}
 		return r.failWith(stderr, writeOut(stdout)(out, r.nextOutErr()))
 	case "OutputInput":
 		r.calls = append(r.calls, rrCall{method, name, args, string(c.Stdin)})
@@ -487,4 +493,19 @@ func (r *recRunner) probedNamespace(verb, resource string) (string, bool) {
 		return "", true
 	}
 	return "", false
+}
+
+// TestTransportOutputKeepsStdoutBesideAnError: a command that exits non-zero still hands back
+// what it printed, so a caller that reads a CLI's own error text (the broker CLI prints its
+// refusal on stdout) sees it beside the error.
+func TestTransportOutputKeepsStdoutBesideAnError(t *testing.T) {
+	rr := &recRunner{out: []byte("ERROR: no such command\n"), outErr: errFake}
+	tr := NewTransport(rr, haCfg())
+	out, err := tr.Output(context.Background(), config.Primary, "bogus")
+	if err == nil {
+		t.Fatal("a failing command must return its error")
+	}
+	if !strings.Contains(string(out), "no such command") {
+		t.Errorf("stdout = %q, want the command's own text beside the error", out)
+	}
 }

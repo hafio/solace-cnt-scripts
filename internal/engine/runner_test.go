@@ -214,82 +214,60 @@ func TestOutputCapturesStdoutAndStreamsStderr(t *testing.T) {
 	}
 }
 
-// TestTeeKeepsStderrLiveAndReturnsIt: RunTee and OutputTee hand back what the child wrote
-// to stderr, which is also forwarded to this process's own stderr as it arrives (the
-// writer is a tee over it, so it is no longer os.Stderr itself), and the captured stdout
-// of OutputTee stays out of this process's stdout.
-func TestTeeKeepsStderrLiveAndReturnsIt(t *testing.T) {
-	boom := errors.New("kubectl: exit status 1")
-	forbidden := `Error from server (Forbidden): deployments.apps "x" is forbidden`
-	fake := &runnertest.Fake{Script: runnertest.Seq(
-		runnertest.Reply{Stderr: forbidden, Err: boom},
-		runnertest.Reply{Stdout: "answer", Stderr: "warn"},
-	)}
-	c := runner.Cmd{Argv: []string{"kubectl", "rollout", "status", "deployment/x"}}
-
-	errText, err := RunTee(t.Context(), fake, c)
-	if !errors.Is(err, boom) || errText != forbidden {
-		t.Errorf("RunTee = (%q, %v), want the stderr text and the runner's error", errText, err)
-	}
-	out, errText, err := OutputTee(t.Context(), fake, c)
-	if err != nil || string(out) != "answer" || errText != "warn" {
-		t.Errorf("OutputTee = (%q, %q, %v), want (answer, warn, nil)", out, errText, err)
-	}
-	calls := fake.Calls()
-	if calls[0].Stdout != io.Writer(os.Stdout) {
-		t.Errorf("RunTee stdout = %v, want this process's own", calls[0].Stdout)
-	}
-	if calls[1].Stdout == io.Writer(os.Stdout) {
-		t.Error("OutputTee streamed stdout, want it captured")
-	}
-	for i, call := range calls {
-		if call.Stderr == io.Writer(os.Stderr) || call.Stderr == nil {
-			t.Errorf("call %d stderr = %v, want a tee that is not os.Stderr alone", i, call.Stderr)
-		}
-	}
-}
-
 // TestRedirectSendsTheChildsStreamsToItsWriters: under Redirect -- here inside NoEnv, as
-// a holder wraps it -- Run, Output, RunTee and OutputTee send what they would have
-// streamed to this process to the Redirect's writers instead, nothing reaches this
-// process's stdout, and what a helper captures (Output's answer) still comes back to the
-// caller rather than landing in the frame.
+// a holder wraps it -- Run and Output send what they would have streamed to this process to
+// the Redirect's writers instead, nothing reaches this process's stdout, and what a helper
+// captures (Output's answer) still comes back to the caller rather than landing in the frame.
 func TestRedirectSendsTheChildsStreamsToItsWriters(t *testing.T) {
 	fake := &runnertest.Fake{Script: runnertest.Seq(
 		runnertest.Reply{Stdout: "run-out\n", Stderr: "run-err\n"},
 		runnertest.Reply{Stdout: "answer", Stderr: "output-err\n"},
-		runnertest.Reply{Stdout: "tee-out\n", Stderr: "tee-err\n"},
-		runnertest.Reply{Stdout: "otee-answer", Stderr: "otee-err\n"},
 	)}
 	var frame bytes.Buffer
 	r := NoEnv(Redirect(fake, &frame, &frame))
 	c := runner.Cmd{Argv: []string{"kubectl", "get", "pods"}}
 
-	var runErr, outErr, teeErr, oteeErr error
-	var out, otee []byte
-	var teeText, oteeText string
+	var runErr, outErr error
+	var out []byte
 	stdout := captureStdout(t, func() {
 		runErr = Run(t.Context(), r, c)
 		out, outErr = Output(t.Context(), r, c)
-		teeText, teeErr = RunTee(t.Context(), r, c)
-		otee, oteeText, oteeErr = OutputTee(t.Context(), r, c)
 	})
-	if runErr != nil || outErr != nil || teeErr != nil || oteeErr != nil {
-		t.Fatalf("errors = %v, %v, %v, %v; want none", runErr, outErr, teeErr, oteeErr)
+	if runErr != nil || outErr != nil {
+		t.Fatalf("errors = %v, %v; want none", runErr, outErr)
 	}
 	if stdout != "" {
 		t.Errorf("this process's stdout got %q, want nothing under a Redirect", stdout)
 	}
-	if want := "run-out\nrun-err\noutput-err\ntee-out\ntee-err\notee-err\n"; frame.String() != want {
+	if want := "run-out\nrun-err\noutput-err\n"; frame.String() != want {
 		t.Errorf("frame = %q, want every streamed byte in order:\n%q", frame.String(), want)
 	}
-	if string(out) != "answer" || string(otee) != "otee-answer" || teeText != "tee-err\n" || oteeText != "otee-err\n" {
-		t.Errorf("captured = %q, %q, %q, %q; want each helper's own capture", out, otee, teeText, oteeText)
+	if string(out) != "answer" {
+		t.Errorf("captured = %q, want the helper's own capture", out)
 	}
 	for i, call := range fake.Calls() {
 		if call.Stderr == io.Writer(os.Stderr) {
 			t.Errorf("call %d streamed stderr to this process, want the Redirect's writer", i)
 		}
+	}
+}
+
+// TestSetupCarriesTheRunnerAndItsStreams: the Setup a client is built from holds the runner as
+// given, NoEnv included, and the writers a Redirect names, or this process's own without one.
+func TestSetupCarriesTheRunnerAndItsStreams(t *testing.T) {
+	var frame bytes.Buffer
+	fake := &runnertest.Fake{}
+	wrapped := NoEnv(Redirect(fake, &frame, &frame))
+	s := Setup(wrapped)
+	if s.Runner != wrapped || s.Stdout != &frame || s.Stderr != &frame {
+		t.Errorf("Setup under Redirect = %+v, want the wrapped runner and the frame's writers", s)
+	}
+	s = Setup(fake)
+	if s.Runner != runner.Runner(fake) || s.Stdout != io.Writer(os.Stdout) || s.Stderr != io.Writer(os.Stderr) {
+		t.Errorf("Setup without Redirect = %+v, want this process's own streams", s)
+	}
+	if err := s.Check(); err != nil {
+		t.Errorf("Setup.Check = %v, want nil", err)
 	}
 }
 
@@ -312,24 +290,18 @@ func TestRedirectIsSeenThrough(t *testing.T) {
 	}
 }
 
-// TestInteractiveReturnsTheSessionStatus: Interactive attaches this process's terminal; a
-// clean session is nil, a non-zero one is an exitcode.Exited error that carries the
-// status (so the CLI can pass it through with ChildExit, and not otherwise), and an
-// Attach error -- the session never ran -- is returned as it is.
-func TestInteractiveReturnsTheSessionStatus(t *testing.T) {
-	c := runner.Cmd{Argv: []string{"kubectl", "exec", "-it", "pod", "--", "bash"}}
+// TestAttachedReturnsTheSessionStatus: a clean session is nil, a non-zero one is an
+// exitcode.Exited error that carries the status (so the CLI can pass it through with
+// ChildExit, and not otherwise), and an Attach error -- the session never ran -- is returned
+// as it is.
+func TestAttachedReturnsTheSessionStatus(t *testing.T) {
 	neverRan := errors.New("kubectl: not found on PATH")
-	fake := &runnertest.Fake{Script: runnertest.Seq(
-		runnertest.Reply{},
-		runnertest.Reply{Code: 7},
-		runnertest.Reply{Err: neverRan},
-	)}
 
-	if err := Interactive(fake, c); err != nil {
+	if err := Attached("kubectl", runner.Result{}, nil); err != nil {
 		t.Errorf("a session that exited 0: %v, want nil", err)
 	}
 
-	err := Interactive(fake, c)
+	err := Attached("kubectl", runner.Result{ExitCode: 7}, nil)
 	if err == nil || err.Error() != "kubectl: exit status 7" {
 		t.Fatalf("a session that exited 7: %v, want %q", err, "kubectl: exit status 7")
 	}
@@ -341,16 +313,38 @@ func TestInteractiveReturnsTheSessionStatus(t *testing.T) {
 		t.Errorf("ChildStatus(ChildExit(err)) = (%d, %v), want (7, true)", code, ok)
 	}
 
-	err = Interactive(fake, c)
+	err = Attached("kubectl", runner.Result{ExitCode: -1}, neverRan)
 	if !errors.Is(err, neverRan) {
 		t.Errorf("an Attach error: %v, want it returned as is", err)
 	}
 	if _, ok := exitcode.ChildStatus(exitcode.ChildExit(err)); ok {
 		t.Error("an Attach error carries an exit status, want none")
 	}
-	for i, call := range fake.Calls() {
-		if !call.Attach {
-			t.Errorf("call %d was not an Attach", i)
+}
+
+// TestTerminalIsThisProcessesOwn: the options of an interactive session keep input open, ask
+// for a pseudo-terminal and hand the child this process's three files.
+func TestTerminalIsThisProcessesOwn(t *testing.T) {
+	o := Terminal()
+	if !o.Stdin || !o.TTY || o.In != os.Stdin || o.Out != os.Stdout || o.Err != os.Stderr {
+		t.Errorf("Terminal() = %+v, want stdin and tty on, and this process's files", o)
+	}
+}
+
+// TestWrappersNameTheRunnerTheyNarrow: a client of the shared module reads an Echo through
+// NoEnv and Redirect, so an answer asked of a previewing runner is ErrUnanswered and not an
+// empty answer; both wrappers expose the runner underneath.
+func TestWrappersNameTheRunnerTheyNarrow(t *testing.T) {
+	echo := runner.Echo{}
+	var frame bytes.Buffer
+	for name, r := range map[string]runner.Runner{"NoEnv": NoEnv(echo), "Redirect": Redirect(echo, &frame, &frame)} {
+		u, ok := r.(interface{ Unwrap() runner.Runner })
+		if !ok {
+			t.Errorf("%s does not expose Unwrap", name)
+			continue
+		}
+		if _, isEcho := u.Unwrap().(runner.Echo); !isEcho {
+			t.Errorf("%s.Unwrap() = %T, want the Echo underneath", name, u.Unwrap())
 		}
 	}
 }

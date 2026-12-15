@@ -29,14 +29,13 @@ const operatorDeployment = "pubsubplus-eventbroker-operator"
 const operatorClusterRole = "pubsubplus-eventbroker-operator-role"
 
 // operatorDeployRef is the same Deployment in the `<kind>/<name>` form kubectl wants for
-// rollout, logs, describe and set env. Written once so the four call sites cannot
-// disagree about the prefix.
+// describe and set env. Written once so the call sites cannot disagree about the prefix.
 const operatorDeployRef = "deployment/" + operatorDeployment
 
 // Cluster performs Kubernetes operations that talk to the cluster or the operator --
 // as opposed to a running broker, which goes through internal/broker over the
-// transport. Every command routes through R, so the Echo runner records it and tests capture
-// the exact argv. Out is the report sink; Log is the narration sink.
+// transport. Every command routes through R (Kube builds the client over it), so the Echo
+// runner records it and tests capture the exact argv. Out is the report sink; Log is the narration sink.
 type Cluster struct {
 	R   runner.Runner
 	Cfg *config.Config
@@ -108,101 +107,38 @@ func (c *Cluster) logf(format string, a ...any) { c.progress().Step(format, a...
 // ns is the broker namespace.
 func (c *Cluster) ns() string { return c.Cfg.K8s.Namespace }
 
-// cmd is the configured cluster CLI (kubernetes.cli, default `kubectl`): argv[0]
-// plus any leading arguments that precede every call's own. Ported from the bash
-// KUBE variable, which the scripts expanded unquoted so it could carry a whole
-// profile (`kubectl --kubeconfig <file>`), not just a binary name.
-//
-// It re-runs the execution guard (execguard.Check, via ClusterCommand) on every
-// call rather than trusting the value Validate already saw. That is the second of
-// the guard's two enforcement points: this package can be driven from a Config that
-// never went through config.Load, and a hostile command must be inert there too. The
-// check is a few string comparisons over a two-token slice, so running it per call
-// costs nothing measurable and removes the "did anyone validate this?" question from
-// every call site below.
-func (c *Cluster) cmd() (config.Command, error) { return c.Cfg.ClusterCommand() }
-
-// kubectl runs `kubectl args...`, streaming stdout/stderr.
-func (c *Cluster) kubectl(ctx context.Context, args ...string) error {
-	k, err := c.cmd()
-	if err != nil {
-		return err
-	}
-	return engine.Run(ctx, c.R, runner.Cmd{Argv: k.Argv(args...)})
-}
-
-// build makes one command from the guarded cluster CLI argv: a closure over a builder
-// in the shared kube package, which takes that argv as its first argument.
-type build func(base []string) runner.Cmd
-
-// base is the guarded cluster CLI as the argv every kube builder starts from (kubectl, or
-// oc, plus the --kubeconfig and --context of kubernetes.contextFile and context). It
-// re-runs the execution guard through cmd, for the reason cmd gives.
-func (c *Cluster) base() ([]string, error) {
-	k, err := c.cmd()
-	if err != nil {
-		return nil, err
-	}
-	return k.Argv(), nil
-}
-
-// runKube runs what b builds, streaming stdout/stderr.
-func (c *Cluster) runKube(ctx context.Context, b build) error {
-	base, err := c.base()
-	if err != nil {
-		return err
-	}
-	return engine.Run(ctx, c.R, b(base))
-}
-
-// outKube runs what b builds and returns captured stdout, stderr streaming.
-func (c *Cluster) outKube(ctx context.Context, b build) ([]byte, error) {
-	base, err := c.base()
-	if err != nil {
-		return nil, err
-	}
-	return engine.Output(ctx, c.R, b(base))
-}
-
-// teeKube runs what b builds, streaming both streams as runKube does, and also returns
-// what it wrote to stderr, for a step that must tell a refusal (kube.Forbidden) from any
-// other failure. Echo writes nothing there.
-func (c *Cluster) teeKube(ctx context.Context, b build) (string, error) {
-	base, err := c.base()
-	if err != nil {
-		return "", err
-	}
-	return engine.RunTee(ctx, c.R, b(base))
-}
-
-// outTeeKube is outKube that also returns stderr, which still reaches the terminal.
-func (c *Cluster) outTeeKube(ctx context.Context, b build) ([]byte, string, error) {
-	base, err := c.base()
-	if err != nil {
-		return nil, "", err
-	}
-	return engine.OutputTee(ctx, c.R, b(base))
+// Kube builds the shared module's kube client for this cluster, from the runner this
+// Cluster holds and the kubernetes section's client keys (cli, contextFile, context). It is
+// built per call, so a runner replaced after construction (a `--watch` Redirect) is the one
+// the client uses, and the client's own check of the keys runs every time: the Cluster is
+// built straight from a *config.Config and must not assume Validate ever ran. The streams
+// are this process's own, or the Redirect's.
+func (c *Cluster) Kube() (*kube.Client, error) {
+	return kube.New(engine.Setup(c.R), c.Cfg.KubeConfig())
 }
 
 // apply pipes a rendered manifest to `kubectl apply -f -` on stdin (never a temp
 // file, so secret-bearing manifests stay off disk).
 func (c *Cluster) apply(ctx context.Context, manifest []byte) error {
-	return c.runKube(ctx, func(base []string) runner.Cmd { return kube.Apply(base, manifest) })
-}
-
-// deleteStdin pipes a rendered manifest to `kubectl delete -f - --ignore-not-found`,
-// so teardown mirrors apply through one code path and is idempotent.
-func (c *Cluster) deleteStdin(ctx context.Context, manifest []byte) error {
-	return c.runKube(ctx, func(base []string) runner.Cmd { return kube.Delete(base, manifest) })
-}
-
-// output runs `kubectl args...` and returns captured stdout.
-func (c *Cluster) kubectlOutput(ctx context.Context, args ...string) ([]byte, error) {
-	k, err := c.cmd()
+	kc, err := c.Kube()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return engine.Output(ctx, c.R, runner.Cmd{Argv: k.Argv(args...)})
+	_, err = kc.Apply(ctx, manifest)
+	return err
+}
+
+// deleteManifest pipes a rendered manifest to `kubectl delete -f - --ignore-not-found`, so
+// teardown mirrors apply through one code path and is idempotent. crds lets the stream hold
+// a CustomResourceDefinition, which the client refuses otherwise: only the operator's own
+// CRD removal sets it.
+func (c *Cluster) deleteManifest(ctx context.Context, manifest []byte, crds bool) error {
+	kc, err := c.Kube()
+	if err != nil {
+		return err
+	}
+	_, err = kc.Delete(ctx, manifest, kube.DeleteOptions{CRDs: crds})
+	return err
 }
 
 // operatorNS resolves the namespace the operator runs in: the configured

@@ -394,7 +394,7 @@ func (o *Ops) ImportPlan(ctx context.Context, role config.Role, artifact []byte)
 //
 // The disposition is resolved HERE, from this build's table, and never read from
 // the artifact's advisory marker -- see annotate.go for why a file that chose what
-// executes would be the hazard execguard.go exists to prevent. A marker that
+// executes would be the hazard the client keys' checks exist to prevent. A marker that
 // disagrees produces a warning, not a different outcome.
 func planSections(blocks []Block, targetType BrokerType) ([]PlannedSection, []string) {
 	var (

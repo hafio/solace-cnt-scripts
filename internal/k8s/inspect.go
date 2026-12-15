@@ -3,13 +3,14 @@ package k8s
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
 
-	"solace/internal/engine"
 	"solace/internal/output"
 )
 
@@ -39,47 +40,56 @@ func (c *Cluster) now() time.Time {
 	return time.Now()
 }
 
-// getRead is one `get`: what to read and how (kube.Get's options and objects), without
+// getRead is one `get`: what to read and how (kube.GetOptions and the objects), without
 // the output format, which getJSON always makes json.
 type getRead struct {
 	opts kube.GetOptions
 	what []string
 }
 
+// getRaw runs `kubectl get <what...> -o json` through the client and returns the bytes as
+// they came. A get that fails is returned as-is: the caller decides whether a kind it cannot
+// list is fatal (it is not, for a report) or worth reporting, and tells a refused read from
+// the rest with kube.IsForbidden.
+func (c *Cluster) getRaw(ctx context.Context, r getRead) ([]byte, error) {
+	kc, err := c.Kube()
+	if err != nil {
+		return nil, err
+	}
+	r.opts.Output = "json"
+	raw, _, err := kc.Get(ctx, r.opts, r.what...)
+	if err != nil && c.isEcho() && errors.Is(err, runner.ErrUnanswered) {
+		// A preview has no cluster to answer: the read was shown and found nothing.
+		return nil, nil
+	}
+	return raw, err
+}
+
 // getJSON runs `kubectl get <what...> -o json` and decodes into v. A get that
 // fails is returned as-is: the caller decides whether a kind it cannot list is
 // fatal (it is not, for a report) or worth reporting.
 func (c *Cluster) getJSON(ctx context.Context, v any, r getRead) error {
-	_, err := c.getJSONTee(ctx, v, r)
-	return err
+	raw, err := c.getRaw(ctx, r)
+	if err != nil {
+		return err
+	}
+	return decodeList(raw, v, r.what)
 }
 
-// getJSONTee is getJSON that also returns what kubectl wrote to stderr, which still
-// reaches the terminal, for a read whose refusal the caller tells from other failures with
-// kube.Forbidden.
-func (c *Cluster) getJSONTee(ctx context.Context, v any, r getRead) (string, error) {
-	base, err := c.base()
-	if err != nil {
-		return "", err
-	}
-	r.opts.Output = "json"
-	cmd := kube.Get(base, r.opts, r.what...)
-	raw, stderr, err := engine.OutputTee(ctx, c.R, cmd)
-	if err != nil {
-		return stderr, err
-	}
+// decodeList decodes the answer of a get into v, as a list. An empty answer is no error:
+// the Echo runner returns nothing, a preview has no cluster to answer, and the caller
+// renders "skipped (preview)".
+func decodeList(raw []byte, v any, what []string) error {
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		// The Echo runner returns nothing. Not an error: a preview has no cluster
-		// to answer, and the caller renders "skipped (preview)".
-		return stderr, nil
+		return nil
 	}
 	raw = normalizeToList(raw)
 	if err := json.Unmarshal(raw, v); err != nil {
-		shown := strings.Join(cmd.Argv[len(base):], " ")
-		return stderr, fmt.Errorf("could not read `kubectl %s` output: %w -- "+
+		shown := "get " + strings.Join(what, " ") + " -o json"
+		return fmt.Errorf("could not read `kubectl %s` output: %w -- "+
 			"run `kubectl %s` yourself to see what it returned", shown, err, shown)
 	}
-	return stderr, nil
+	return nil
 }
 
 // normalizeToList makes both shapes kubectl returns decode into the same

@@ -51,8 +51,8 @@ is "would a different invocation have helped?".
 An env file that cannot be found, cannot be parsed, fails validation, declares no platform
 section or declares several without `--platform` is therefore **2**, not 1 -- you chose that
 file, and no amount of waiting fixes it. So is a command or flag that does not apply to the
-platform the file selected, a bad `--pod`/`--platform`/`--since` value,
-`--allow-command` on a command that renders without executing, a `podman.rootful`
+platform the file selected, a bad `--pod`/`--platform`/`--since` value, a flag that no
+command takes (such as the removed `--allow-command`), a `podman.rootful`
 that disagrees with the account you ran as -- `rootful: true` without root, or root without it --
 a `cli-script`/`shell-script` argument that is a path, or names no file in
 `broker.cliScriptsDir`, and a `--interval` that is not a duration, is below 1s or above 1h, or comes
@@ -97,9 +97,10 @@ the permission, where it applies (`namespace "solace"`, `the cluster`, or `the c
 namespace` when the context supplies it) and the binding to ask for. `broker deploy`
 asks whether it may create every kind it writes before its first write, and `broker remove`
 about every kind it will delete before its first delete, so a refused grant cannot stop
-either halfway. The namespace a removal empties is the exception: `delete namespaces` is
-probed only after the broker is gone, and before the question, so nobody is asked and then
-refused; a refusal keeps the namespace with a warning and the removal still succeeds. (A re-deploy's `kubectl apply` also patches what already exists; `patch` is
+either halfway. The namespace a removal empties is the exception: `delete namespaces/<ns>`
+is probed only after the broker is gone, and before the question, so nobody is asked and
+then refused; a refusal keeps the namespace with a warning and the removal still succeeds.
+(A re-deploy's `kubectl apply` also patches what already exists; `patch` is
 not asked about in advance.) It never logs you in or starts anything on your behalf, and
 there is no flag to skip it: previewing a command's effect without touching a cluster is
 what `generate` is for, and a render-only command never runs the preflight because it never
@@ -125,7 +126,7 @@ bound only inside the broker namespace can deploy, report on and remove its brok
 | `validate`, `broker validate` | `create` on the broker resource (a `[FAIL]` row) | Deployments listed cluster-wide (else the operator namespace is read by name); StorageClasses, which are cluster-scoped (else `[SKIP]`) |
 | `broker status` | `get` on the broker resource | `get` on pods, Services, StatefulSets and, with `--detail`, PVCs -- each section this identity may not read is a `[SKIP]` row |
 | `broker status --all` | `list` on the broker resource in every namespace | -- |
-| `broker remove` | `delete` on the broker resource, on the Secrets this env file owns and, with `--delete-data`, on PVCs -- all asked before the first delete | listing what is left in the namespace; `delete namespaces` (cluster-wide), probed after the broker is gone and before the question -- a refusal, a decline, no terminal or a failed delete keeps the namespace with a warning, and the removal itself succeeds |
+| `broker remove` | `delete` on the broker resource, on the Secrets this env file owns and, with `--delete-data`, on PVCs -- all asked before the first delete | listing what is left in the namespace; `delete` on `namespaces/<ns>` (asked in the namespace itself), probed after the broker is gone and before the question, and only when `--no-prompt --delete-namespace` or a terminal can answer -- a refusal, a decline, a wrong name, no terminal or a failed delete keeps the namespace with a warning, and the removal itself succeeds |
 | `broker cli`, `shell`, `copy`, `configure`, `perform` | `create` on `pods/exec`, `get` on pods; `get` on Secrets where the admin password is read back; `configure server-certs` also `get` and `patch` on the TLS Secret | -- |
 | `broker logs` | `get` on pods and `pods/log` | -- |
 | `broker start`, `stop`, `restart` | scaling the StatefulSets (`statefulsets/scale`, start and stop), `delete` on pods (restart) | `get` and `watch` on StatefulSets to follow the rollout; a refused wait warns that the change was applied and the step succeeds (a timeout still fails) |
@@ -583,7 +584,8 @@ reports the operator's CR conditions, then pods, Services and StatefulSets -- re
 only this env file's broker and the objects the operator builds for it, so `get` on each kind
 is enough; a section this identity may not read is a `[SKIP]` row and the report goes on.
 `--all` lists every broker resource in the cluster, so it needs `list` on them in every
-namespace and fails, naming that grant, without it.) The listing above it is `ps --all --no-trunc` with an
+namespace; when reading every namespace is refused it warns and lists the env file's
+namespace.) The listing above it is `ps --all --no-trunc` with an
 explicit NAMES, IMAGE and STATUS template, filtered to this container's exact name (so a
 sibling called `solace-edge` is never mistaken for `solace`) and printed as a table, with
 every string the engine supplied stripped of control characters -- C1 controls included --
@@ -606,8 +608,15 @@ systemd restarts a quadlet unit by replacing the container, so the engine's own 
 reads 0 on a broker that has restarted twenty times. A negative or non-numeric answer, or none
 (systemd answers a unit it does not know with an empty value), is shown as unknown rather than
 as a number. `broker status --all` discovers
-containers by image, and any it finds that this env file does not name gets the engine's
-counter instead -- this deployment's unit is not their unit. `--detail` adds the full
+containers three ways at once and lists what matches any of them, once each and read-only:
+the ownership label this tool wrote at deploy (`app.kubernetes.io/managed-by`), a part of
+the container name (this tool's default names), and the image's own name -- the last part
+of the reference after the final `/`, without the tag or digest, compared exactly against
+the Solace broker images this tool knows (standard, enterprise and the `pubsubplus-`
+spellings). One deployed by hand under a name this config never mentions still shows up by
+its image. Any it finds that this env file does not name gets the engine's
+counter instead -- this deployment's unit is not their unit. Nothing listed is ever acted on.
+`--detail` adds the full
 `container inspect` dump on top. The container's **environment is never printed** on either platform:
 on docker the compose secrets are environment-sourced, so secrets appear only as the mount
 paths that name them.
@@ -974,7 +983,10 @@ What is compared, and how the platform acts on it:
   version cannot be read, every secret counts as changed and nothing is read back). Only what
   changed is written -- the secrets that differ, the unit if it differs --
   `daemon-reload` runs only when something was written, and an unchanged deploy writes and
-  restarts nothing.
+  restarts nothing. A redeploy also removes every secret the previous unit mounted that the
+  new one does not (one `podman secret rm --ignore`, read from the unit on disk before it is
+  replaced), after the new secrets are written and before the start or restart; a first
+  deploy removes none, and a failed removal fails the deploy.
 
 The outcomes:
 
@@ -1016,7 +1028,8 @@ value is ever written into the compose file or quadlet unit (see the table under
 [Rendering without applying](#rendering-without-applying) for the names and
 paths). Podman loads them into its own secret store (`podman secret create --replace` on 4.7
 and later, else `podman secret rm --ignore` then `podman secret create`; value on stdin) and the
-unit mounts them; Docker's compose file names a host environment
+unit mounts them, and a redeploy removes every secret the previous unit mounted that the new
+one does not; Docker's compose file names a host environment
 variable per secret, and `broker deploy` sets those variables for its own `docker compose`
 process, so no value ever reaches an argv, a file, or the compose file on stdin. A missing
 value fails the deploy loudly rather than starting a broker without a password.
@@ -1096,6 +1109,21 @@ digest, so `broker deploy` notices it, asks before it restarts a running broker,
 it. On Podman only the secret that changed is rewritten. `--restart` or `--no-prompt`
 answers the question for a script, and `broker deploy --restart` still recreates or restarts
 a broker whose deploy did not change.
+
+**A half-finished podman deploy is redeployed.** The unit carries a digest label of its own
+text. A deploy compares that label, and the secret IDs the running container recorded, with
+the unit it is about to write and the IDs the podman store holds now. Any difference, or any
+failure to read either side, counts as changed and reloads systemd, so a deploy that stopped
+after writing the unit and before the container restarted is finished by the next one.
+
+**A secret the env file no longer names stays.** Deploy and remove act only on the secret
+names the current env file derives; nothing an earlier file made is looked for. The exception
+is podman `remove`, which reads the deployed quadlet unit before deleting it and removes the
+secrets its `Secret=` lines name that carry this deployment's secret-name prefix (a dropped
+key's secret included); with no unit file it removes the names the env file derives. To remove
+one by hand: `podman secret rm <name>` as
+the user that deployed (`podman secret ls` lists them), or on Kubernetes `kubectl delete
+secret <name> -n <namespace>` -- the server certificate's Secret holds the private key.
 
 **Config source.** The container platform has no separate config namespace: its post-deploy
 `config` steps read the platform-neutral `broker.*` fields -- `broker.domainCerts`,
@@ -1278,11 +1306,13 @@ Two more properties hold on every path:
 
 The namespace is **never in the delete set**. After everything this env file owns is gone,
 what remains is listed, and only a namespace holding nothing of anyone else's is *offered*
-for removal -- as its own question, which `--no-prompt` answers yes.
+for removal -- as a yes, then the namespace's name typed in full. `--no-prompt` alone does
+**not** answer it: the namespace is kept. `--no-prompt --delete-namespace` together delete an
+empty namespace without asking, for a script that means it.
 
-An occupied namespace is **listed and kept, on every path, `--no-prompt` included**. There is
-no flag that deletes it: deleting a namespace takes everything in it, including objects
-another team put there, and this tool may not have created it in the first place.
+An occupied namespace is **listed and kept, on every path, both flags included**. Deleting a
+namespace takes everything in it, including objects another team put there, and this tool
+may not have created it in the first place.
 
 The gate is the one `solmq-conn-util` runs, and it **never fails the removal**: by the time it
 runs the broker, its data (if asked) and its Secrets are already gone, so every way out short
@@ -1292,12 +1322,19 @@ runs in this order, stopping at the first step that does not pass:
 1. The four Kubernetes system namespaces -- `default`, `kube-system`, `kube-public`,
    `kube-node-lease` -- are refused outright and unconditionally. There is no interpretation
    of "delete kube-system" this tool should ever carry out.
-2. The namespace is listed (`get all,persistentvolumeclaims,secrets,configmaps -o json`) and
-   what is left is judged. A listing that fails or cannot be read keeps the namespace with a
-   warning: being unable to see what is in there is not permission to proceed. A runner that
-   answers nothing at all -- a dry run -- prints `check skipped (no answer from the runner)`
-   and keeps it quietly.
-3. If anything is left, it is listed and the namespace is kept. This is **not
+2. The two flags and the terminal decide whether anyone can say yes, before anything is read:
+   `--no-prompt --delete-namespace` deletes without asking, `--no-prompt` alone keeps the
+   namespace, a terminal asks, and no terminal without both flags keeps it. A kept
+   namespace's warning names the flags that delete it.
+3. The namespace is listed and what is left is judged. The listing is two quiet calls: the
+   listable namespaced kinds (`api-resources --verbs=list --namespaced -o name`), then one
+   `get` of those kinds through a fixed go-template that prints each object's kind, name,
+   owners and deletion time and nothing else -- no label and no Secret or ConfigMap value
+   ever leaves the cluster. A listing that fails, is partial (one kind refused) or cannot be
+   read keeps the namespace with a warning: being unable to see what is in there is not
+   permission to proceed. A runner that answers nothing at all -- a dry run -- prints `check
+   skipped (no answer from the runner)` and keeps it quietly.
+4. If anything is left, it is listed and the namespace is kept. This is **not
    ownership-blind**: these are discounted --
    - the broker CR and everything the operator builds for it, which carry
      `ownerReferences` back to it and are followed to the end: its StatefulSets, Pods,
@@ -1314,13 +1351,14 @@ runs in this order, stopping at the first step that does not pass:
 
    Anything else blocks removal: **a second Solace broker sharing the namespace** blocks it,
    because its objects hang off another CR.
-4. `delete namespaces` is probed **before** the question, cluster-wide (a namespace delete is
-   cluster-scoped, so a role binding in the namespace cannot grant it). Refused, or with no
-   usable answer, the namespace is kept with a warning and nobody is asked.
-5. The question (`--no-prompt` answers yes). A **no** keeps the namespace. So does a run with
-   **no terminal and no `--no-prompt`**: it keeps the namespace with a warning that names
-   `--no-prompt`, rather than failing the removal that already happened.
-6. The delete. If it fails, that is a warning and the namespace is kept.
+5. `delete` on `namespaces/<ns>` is probed **before** the question, asked in the namespace
+   itself (`auth can-i delete namespaces/<ns> -n <ns>`), so an identity that may delete only
+   this namespace passes. Refused, or with no usable answer, the namespace is kept with a
+   warning and nobody is asked.
+6. The questions, at a terminal: `Delete the now-empty namespace <ns>? [y/N]`, then the
+   namespace's name typed in full. A **no**, a name that does not match, or input that ends
+   keeps the namespace with a warning, rather than failing the removal that already happened.
+7. The delete, by name. If it fails, that is a warning and the namespace is kept.
 
 **Retained data keeps the namespace too.** Without `--delete-data` the PVCs are still there,
 and no `ownerReference` ties them to the broker, so the namespace is not empty and is kept --
@@ -1602,7 +1640,7 @@ whole three-phase run repeats.
 Which broker-level sections `import-config` applies, skips, or applies with lines
 dropped is baked into this build -- there is no config key, no flag and no per-run
 decision, because an artifact that chose what to execute would be exactly the
-untrusted-input hazard `internal/config/execguard.go` exists to prevent elsewhere.
+untrusted-input hazard the client-key rules exist to prevent elsewhere.
 [docs/import.md](import.md) is the section-by-section table, generated from that
 classification so the published docs cannot drift from what the code does -- read it
 rather than this paragraph for the full list.
@@ -2120,10 +2158,24 @@ any of these cases. See [Data replication](#data-replication).
 
 ### A wrapper runtime is refused
 
-`kubernetes.cli` takes `kubectl` or `oc` and `docker.cli` takes `docker`; no key takes a
-wrapper such as `microk8s kubectl` or `lima nerdctl`. Put a `kubectl` or `docker` on `PATH`
-that runs it -- see
+A `cli` key (`kubernetes.cli`, `docker.cli`, `podman.cli`) names one program: a bare name
+found on `PATH` or an absolute path. A wrapper that is two words, such as `microk8s kubectl`
+or `lima nerdctl`, is refused for its whitespace, and so is a privilege-escalation wrapper
+(`sudo`). Name a single program that runs it -- `microk8s.kubectl`, or the absolute path of a
+script -- and the tool says `running <program> in place of kubectl` and goes on. There is no
+`--allow-command` any more. See
 [The client keys are executable content](configuration.md#the-client-keys-are-executable-content).
+
+### Podman: podman.cli is not the podman systemd runs
+
+A podman deploy writes the quadlet unit, reloads systemd and then reads the program systemd runs
+for the unit (`systemctl show -p ExecStart`) before it creates any secret or starts anything. If
+`podman.cli` (default `podman`) is not the same real file -- links are followed, a wrapper script
+is a different file -- the deploy stops with an error naming both programs, and says the unit was
+written but no secret was created and nothing was started. A secret created with one podman is not
+seen by the other unless both share a store. Set `podman.cli` to the program the error names, or
+leave it out; then deploy again. If systemd prints no program for the unit, the error says so:
+check the unit name and that the reload ran. The certificate hot-swap runs the same check before it writes the certificate secret (the error then says no secret was written). A preview skips the check.
 
 ### Forbidden: cannot list deployments at the cluster scope
 

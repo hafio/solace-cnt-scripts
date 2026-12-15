@@ -465,6 +465,7 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			}
 			m, rr, _ := newCapMgr(cfg, config.Podman)
 			m.Geteuid = func() int { return -1 }
+			rr.unitDigest = mustQuadletDigest(t, cfg, cfg.ResolveNode(config.Primary))
 			podmanHost(rr, "active", map[string]string{
 				certName:                 tc.label(want),
 				"sol-pod-admin-password": "secret-pass",
@@ -677,8 +678,8 @@ func TestDryRunNeedsNoCertificateOnDisk(t *testing.T) {
 		t.Fatalf("a dry-run must not need the certificate on disk: %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "secret create sol-pod-tls-servercertificate -") {
-		t.Errorf("the preview should show the certificate's store write, with no label:\n%s", out)
+	if !strings.Contains(out, "sol-pod-tls-servercertificate -  <<<") {
+		t.Errorf("the preview should show the certificate's store write:\n%s", out)
 	}
 	if strings.Contains(out, "PRIVATE KEY") || strings.Contains(out, "secret inspect") {
 		t.Errorf("a preview must not print key material or probe the store:\n%s", out)
@@ -796,5 +797,88 @@ func TestUpdateServerCertSecretFailsWhenTheStoreWriteFails(t *testing.T) {
 	err := m.UpdateServerCertSecret(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "tls.cert") {
 		t.Fatalf("err = %v, want a failure naming tls.cert", err)
+	}
+}
+
+// stalePreviousUnit writes the unit the last deploy left in dir: the one this config
+// renders now, with one more Secret= line, so that secret is stale against the new unit.
+func stalePreviousUnit(t *testing.T, cfg *config.Config, extra string) {
+	t.Helper()
+	body := string(mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)))
+	body = strings.Replace(body, "[Container]\n",
+		"[Container]\nSecret="+extra+",type=mount,target=/mnt/secrets/gone\n", 1)
+	if err := os.WriteFile(filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"),
+		[]byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeployPodmanRemovesTheSecretsThePreviousUnitDropped(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	stalePreviousUnit(t, cfg, "sol-pod-old-secret")
+	m, rr, buf := newCapMgr(cfg, config.Podman)
+	m.Geteuid = func() int { return -1 }
+	podmanHost(rr, "inactive", nil)
+	if err := m.Deploy(context.Background(), config.Primary); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	rm := callIndex(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-old-secret"})
+	create := callIndex(rr, "podman", secretCreateArgs("sol-pod-admin-password", true))
+	start := callIndex(rr, "systemctl", withUser(cfg, "start", "sol-pod.service"))
+	if rm < 0 || create < 0 || start < 0 || !(create < rm && rm < start) {
+		t.Errorf("want create (%d) < stale rm (%d) < start (%d):\n%+v", create, rm, start, rr.calls)
+	}
+	if !strings.Contains(buf.String(), "removed stale podman secrets") ||
+		!strings.Contains(buf.String(), "sol-pod-old-secret") {
+		t.Errorf("progress should name the removed secret:\n%s", buf.String())
+	}
+}
+
+func TestDeployPodmanRemovesNoSecretOnAFirstDeployOrAnUnchangedSet(t *testing.T) {
+	for _, tc := range []string{"first deploy", "unchanged set"} {
+		t.Run(tc, func(t *testing.T) {
+			cfg := ctrCfg(config.Podman, "false")
+			cfg.Podman.QuadletDir = t.TempDir()
+			if tc == "unchanged set" {
+				if err := os.WriteFile(filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"),
+					mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, rr, buf := newCapMgr(cfg, config.Podman)
+			m.Geteuid = func() int { return -1 }
+			podmanHost(rr, "inactive", nil)
+			if err := m.Deploy(context.Background(), config.Primary); err != nil {
+				t.Fatalf("Deploy: %v", err)
+			}
+			for _, c := range rr.calls {
+				if c.name == "podman" && slices.Contains(c.args, "rm") && slices.Contains(c.args, "secret") &&
+					slices.Contains(c.args, "--ignore") && !slices.Contains(c.args, "sol-pod-admin-password") {
+					t.Errorf("no stale secret to remove, yet ran %v", c.args)
+				}
+			}
+			if strings.Contains(buf.String(), "removed stale") {
+				t.Errorf("nothing was removed, yet progress says so:\n%s", buf.String())
+			}
+		})
+	}
+}
+
+func TestDeployPodmanFailsWhenTheStaleSecretCannotBeRemoved(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	stalePreviousUnit(t, cfg, "sol-pod-old-secret")
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	m.Geteuid = func() int { return -1 }
+	podmanHost(rr, "inactive", nil)
+	rr.fail = failOn("sol-pod-old-secret")
+	err := m.Deploy(context.Background(), config.Primary)
+	if err == nil || !strings.Contains(err.Error(), "remove stale podman secrets") ||
+		!strings.Contains(err.Error(), "sol-pod-old-secret") {
+		t.Fatalf("want an error naming the step and the secret, got %v", err)
+	}
+	if hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
+		t.Errorf("nothing should be started after the failure:\n%+v", rr.calls)
 	}
 }

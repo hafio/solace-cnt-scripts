@@ -146,8 +146,8 @@ func TestDeleteBrokerNoPurge(t *testing.T) {
 		t.Fatalf("DeleteBroker(purge=false) made %d calls after the probe, want 1 (CR delete, no PVCs)", len(calls))
 	}
 	got := rr.last()
-	if got.method != "RunInput" || !eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found"}) {
-		t.Errorf("DeleteBroker argv = %+v, want RunInput kubectl [delete -f - --ignore-not-found]", got)
+	if got.method != "RunInput" || !eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+		t.Errorf("DeleteBroker argv = %+v, want RunInput kubectl [delete -f - --ignore-not-found --timeout=300s]", got)
 	}
 }
 
@@ -171,7 +171,7 @@ func TestDeleteBrokerPurgeHA(t *testing.T) {
 	}
 	for i, pvc := range wantPVCs {
 		got := calls[i+1]
-		want := []string{"delete", "pvc", pvc, "-n", "solace", "--ignore-not-found"}
+		want := []string{"delete", "pvc", pvc, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		if got.method != "Run" || !eqArgs(got.args, want) {
 			t.Errorf("PVC delete[%d] = %+v, want Run kubectl %v", i, got, want)
 		}
@@ -193,7 +193,7 @@ func TestDeleteBrokerPurgeStandalone(t *testing.T) {
 		t.Fatalf("DeleteBroker(purge, standalone) made %d calls after the probe, want 2 (CR + 1 PVC)", len(calls))
 	}
 	got := calls[1]
-	want := []string{"delete", "pvc", "data-dev-broker-pubsubplus-p-0", "-n", "solace", "--ignore-not-found"}
+	want := []string{"delete", "pvc", "data-dev-broker-pubsubplus-p-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 	if !eqArgs(got.args, want) {
 		t.Errorf("PVC delete = %v, want %v", got.args, want)
 	}
@@ -542,7 +542,7 @@ const forbiddenGet = `Error from server (Forbidden): pubsubpluseventbrokers.pubs
 func TestConfirmBrokerAppliedWarnsWhenTheReadBackIsRefused(t *testing.T) {
 	cfg := loadK8s(t)
 	log, buf := logBuf()
-	rr := &recRunner{outErr: errors.New("exit status 1"), stderr: forbiddenGet}
+	rr := &recRunner{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.ConfirmBrokerApplied(context.Background()); err != nil {
 		t.Fatalf("a refused read-back must warn, not fail the deploy: %v", err)
@@ -675,4 +675,26 @@ func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
 			t.Errorf("nothing may be applied or deleted: %s %v", call.name, call.args)
 		}
 	}
+}
+
+// TestDeleteBrokerStopsOnARefusedPermissionOrAFailedDelete: a refused probe stops the removal
+// before anything is deleted, and a delete that fails is returned, not swallowed.
+func TestDeleteBrokerStopsOnARefusedPermissionOrAFailedDelete(t *testing.T) {
+	t.Run("refused probe", func(t *testing.T) {
+		rr := &recRunner{canI: "no"}
+		if err := NewCluster(rr, loadK8s(t), nil, nil).DeleteBroker(context.Background(), false); err == nil {
+			t.Fatal("DeleteBroker must fail when the probe is refused")
+		}
+		for _, call := range rr.calls {
+			if call.method == "RunInput" {
+				t.Errorf("nothing may be deleted after a refusal: %+v", call)
+			}
+		}
+	})
+	t.Run("failed delete", func(t *testing.T) {
+		rr := &recRunner{runInputErr: errFake}
+		if err := NewCluster(rr, loadK8s(t), nil, nil).DeleteBroker(context.Background(), false); !errors.Is(err, errFake) {
+			t.Errorf("DeleteBroker = %v, want the failed delete returned", err)
+		}
+	})
 }
