@@ -362,8 +362,7 @@ func TestApplyDefaultsK8s(t *testing.T) {
 	if c.Scaling.CPU != "2" {
 		t.Errorf("Scaling.CPU = %q, want 2", c.Scaling.CPU)
 	}
-	if img := c.K8s.Operator.Image; img.Registry != "" || img.Name != "solace/pubsubplus-eventbroker-operator" ||
-		img.Tag != "1.4.2" {
+	if img := c.K8s.Operator.Image; img.Name != "solace/pubsubplus-eventbroker-operator" || img.Tag != "1.4.2" {
 		t.Errorf("Operator.Image = %+v", img)
 	}
 	if r := c.K8s.Operator.Resources; r.CPU != "500m" || r.Memory != "512Mi" {
@@ -1356,6 +1355,7 @@ func TestValidatePlacementAffinity(t *testing.T) {
 			c.K8s.Placement.PodAffinity = []PodAffinityTerm{{MatchLabels: map[string]string{"a": "b"}}}
 		}, "podAffinity[0].topologyKey must be set"},
 		{"pod anti-affinity without topologyKey", func(c *Config) {
+			c.K8s.Placement.Spread = "none" // podAntiAffinity is refused beside any other spread
 			c.K8s.Placement.PodAntiAffinity = []PodAffinityTerm{{Weight: 10}}
 		}, "podAntiAffinity[0].topologyKey must be set"},
 	}
@@ -1377,6 +1377,7 @@ func TestValidatePlacementAffinity(t *testing.T) {
 		Required:  []NodeMatchExpr{{Key: "solace", Operator: "Exists"}},
 	}
 	c.K8s.Placement.PodAffinity = []PodAffinityTerm{{TopologyKey: "kubernetes.io/hostname", Weight: 5}}
+	c.K8s.Placement.Spread = "none"
 	c.K8s.Placement.PodAntiAffinity = []PodAffinityTerm{{TopologyKey: "topology.kubernetes.io/zone"}}
 	if err := c.Validate(K8s); err != nil {
 		t.Errorf("a valid affinity set must be accepted: %v", err)
@@ -2679,6 +2680,9 @@ func TestDecodeStrictRefusesOldKeysAsUnknown(t *testing.T) {
 		{"kubernetes.containerSecurity", "readOnlyRootFilesystem"},
 		{"kubernetes.operator", "cpu"},
 		{"kubernetes.operator", "mem"},
+		{"kubernetes.operator", "watchBrokerNs"},
+		{"kubernetes.operator.image", "registry"},
+		{"redundancy", "sameHost"},
 		{"replication.sites[].via.kubernetes", "command"},
 		{"broker", "cliScriptsFolder"},
 		{"broker", "diagDir"},
@@ -2756,5 +2760,32 @@ func TestDecodeErrorFallbacks(t *testing.T) {
 	empty := &yaml.Node{Kind: yaml.DocumentNode}
 	if documentRoot(empty) != empty {
 		t.Error("documentRoot must take an empty document as the root")
+	}
+}
+
+// TestToolVersionIsStampedAfterLoad: the tool's own version is not an env-file key; the
+// command line stamps it, and a Config that was never stamped has none.
+func TestToolVersionIsStampedAfterLoad(t *testing.T) {
+	var c Config
+	if c.ToolVersion() != "" {
+		t.Errorf("an unstamped Config has no version, got %q", c.ToolVersion())
+	}
+	c.SetToolVersion("v1.2.3")
+	if c.ToolVersion() != "v1.2.3" {
+		t.Errorf("ToolVersion = %q, want v1.2.3", c.ToolVersion())
+	}
+}
+
+// TestWatchBrokerNSEnabledDefaultsToTrue: unset watches the broker namespace, and only an
+// explicit false opts out.
+func TestWatchBrokerNSEnabledDefaultsToTrue(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		set  *bool
+		want bool
+	}{{nil, true}, {&yes, true}, {&no, false}} {
+		if got := (Operator{WatchBrokerNamespace: tc.set}).WatchBrokerNSEnabled(); got != tc.want {
+			t.Errorf("WatchBrokerNamespace %v: WatchBrokerNSEnabled = %v, want %v", tc.set, got, tc.want)
+		}
 	}
 }

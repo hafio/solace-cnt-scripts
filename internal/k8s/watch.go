@@ -48,7 +48,7 @@ const watchEnvVar = "WATCH_NAMESPACE"
 //
 // An EMPTY result is meaningful, not empty-as-in-unset: it means this env file asks the
 // operator to watch every namespace. It is only reachable with an explicit
-// `watchBrokerNs: false` and no watchNamespaces, since WatchBrokerNSEnabled defaults to
+// `watchBrokerNamespace: false` and no watchNamespaces, since WatchBrokerNSEnabled defaults to
 // true.
 func desiredWatch(cfg *config.Config) []string {
 	list := cfg.K8s.Operator.WatchNamespaces

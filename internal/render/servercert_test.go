@@ -115,8 +115,8 @@ func TestServerCertificateReachesTheContainerOnBothEngines(t *testing.T) {
 	c := load(t, config.Docker)
 	id := c.ResolveNode(config.Primary)
 
-	compose := string(Compose(c, id))
-	if !strings.Contains(compose, "target: "+certMount) {
+	compose := string(mustCompose(t, c, id))
+	if !strings.Contains(compose, "target: "+strconv.Quote(certMount)) {
 		t.Errorf("compose must mount the certificate at %q:\n%s", certMount, compose)
 	}
 	if !strings.Contains(compose, c.ContainerBlock(config.Docker).Name+certSuffix) {
@@ -128,7 +128,7 @@ func TestServerCertificateReachesTheContainerOnBothEngines(t *testing.T) {
 	}
 
 	pc := load(t, config.Podman)
-	quadlet := string(Quadlet(pc, pc.ResolveNode(config.Primary)))
+	quadlet := string(mustQuadlet(t, pc, pc.ResolveNode(config.Primary)))
 	wantSecret := "Secret=" + pc.ContainerBlock(config.Podman).Name + certSuffix + ",type=mount,target=" + certMount + "\n"
 	if !strings.Contains(quadlet, wantSecret) {
 		t.Errorf("quadlet must mount the certificate from podman's store (%q):\n%s", wantSecret, quadlet)
@@ -157,8 +157,8 @@ func TestServerCertificateReachesTheContainerOnBothEngines(t *testing.T) {
 	c.TLS.Cert, c.TLS.CertKey = "", ""
 	pc.TLS.Cert, pc.TLS.CertKey = "", ""
 	for name, body := range map[string]string{
-		"compose": string(Compose(c, id)),
-		"quadlet": string(Quadlet(pc, pc.ResolveNode(config.Primary))),
+		"compose": string(mustCompose(t, c, id)),
+		"quadlet": string(mustQuadlet(t, pc, pc.ResolveNode(config.Primary))),
 	} {
 		if strings.Contains(body, certMount) {
 			t.Errorf("%s mentions %q with no certificate configured:\n%s", name, certMount, body)
@@ -199,24 +199,20 @@ func TestComposeEscapesTheDollarSign(t *testing.T) {
 		Cmd: []string{"sh", "-c", "curl -sf http://localhost:$PORT/health || exit 1"},
 	}
 	c.Image.Tag = modernTag
-	// config.Validate refuses a '$' in the timezone at load, so no env file reaches
-	// this value; it is built in code to hold the render-side backstop.
-	c.Timezone = "Etc/GMT$0"
 
-	body := string(Compose(c, c.ResolveNode(config.Primary)))
+	body := string(mustCompose(t, c, c.ResolveNode(config.Primary)))
 	if strings.Contains(body, "$PORT") && !strings.Contains(body, "$$PORT") {
 		t.Errorf("the health-check command's '$' must be doubled, or compose eats it:\n%s", body)
 	}
 	if !strings.Contains(body, "$$PORT") {
 		t.Errorf("expected the escaped form in the compose file:\n%s", body)
 	}
-	if !strings.Contains(body, "Etc/GMT$$0") {
-		t.Errorf("an environment value's '$' must be doubled too:\n%s", body)
-	}
+	// A '$' in the timezone is refused by the module (workload.ValidTimezone) before the
+	// writer could double it, so the health-check command is the one value left to prove it.
 
 	// The quadlet sink must NOT be escaped this way: systemd expands '%', not '$',
 	// and quadlet.Escape already handles its own syntax.
-	quadlet := string(Quadlet(c, c.ResolveNode(config.Primary)))
+	quadlet := string(mustQuadlet(t, c, c.ResolveNode(config.Primary)))
 	if strings.Contains(quadlet, "$$PORT") {
 		t.Errorf("the quadlet must not carry compose's escaping:\n%s", quadlet)
 	}
@@ -224,14 +220,14 @@ func TestComposeEscapesTheDollarSign(t *testing.T) {
 
 // TestComposeQuotesIdentifierScalars covers a YAML 1.1 misread the name grammar cannot
 // prevent. `yes`, `no`, `on`, `off`, `true` and `false` are all perfectly legal
-// container names to both engines, and `0123` and `1.5` are too -- but bare in a compose
+// container names to both engines, and `0123` is too -- but bare in a compose
 // document they are read as a boolean or a number, so the service key, container_name
 // and hostname stop being the string the operator wrote.
 func TestComposeQuotesIdentifierScalars(t *testing.T) {
-	for _, name := range []string{"yes", "no", "on", "off", "true", "false", "0123", "1.5", "y"} {
+	for _, name := range []string{"yes", "no", "on", "off", "true", "false", "0123", "y"} {
 		c := load(t, config.Docker)
 		c.Docker.Name = name
-		body := string(Compose(c, c.ResolveNode(config.Primary)))
+		body := string(mustCompose(t, c, c.ResolveNode(config.Primary)))
 
 		for _, want := range []string{
 			"  " + strconv.Quote(name) + ":\n",              // the service key
@@ -252,7 +248,7 @@ func TestComposeQuotesIdentifierScalars(t *testing.T) {
 	// The hostname comes from the node table and gets the same treatment.
 	c := load(t, config.Docker)
 	c.Redundancy.Primary.Name = "no"
-	body := string(Compose(c, c.ResolveNode(config.Primary)))
+	body := string(mustCompose(t, c, c.ResolveNode(config.Primary)))
 	if !strings.Contains(body, `hostname: "no"`) {
 		t.Errorf("hostname must be quoted for the same reason:\n%s", body)
 	}
@@ -263,16 +259,17 @@ func TestComposeQuotesIdentifierScalars(t *testing.T) {
 // label whose value is interpolated from the compose child's environment: the file must
 // name the variable -- unescaped, since interpolation is the point, and with an empty
 // default so a hand-run compose and a down need not set it -- and never a digest, so it
-// stays byte-identical across a rotation. The label is there with or without a
+// stays byte-identical across a rotation. It is the last label, after the module's ownership
+// labels. The label is there with or without a
 // certificate, because a rotated password is as much a change as a renewed certificate.
 func TestComposeLabelsTheDeployDigest(t *testing.T) {
 	c := load(t, config.Docker)
-	want := "    labels:\n      " + DeployDigestLabel + ": \"${" + DeployDigestEnvVar + ":-}\"\n"
+	want := "      " + strconv.Quote(DeployDigestLabel) + ": \"${" + DeployDigestEnvVar + ":-}\"\n"
 	for _, withCert := range []bool{true, false} {
 		if !withCert {
 			c.TLS.Cert, c.TLS.CertKey = "", ""
 		}
-		compose := string(Compose(c, c.ResolveNode(config.Primary)))
+		compose := string(mustCompose(t, c, c.ResolveNode(config.Primary)))
 		if !strings.Contains(compose, want) {
 			t.Errorf("cert=%v: compose must label the container with the interpolated digest (%q):\n%s",
 				withCert, want, compose)

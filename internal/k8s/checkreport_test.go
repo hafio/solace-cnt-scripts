@@ -187,7 +187,7 @@ func TestValidateSaysTheOperatorGeneratesTheMonitorPassword(t *testing.T) {
 func TestValidateSparseConfigExplainsItself(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.WatchNamespaces = ""
-	cfg.K8s.Operator.WatchBrokerNS = boolPtr(false)
+	cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false)
 	// No admin password, with an existing credentials Secret named: the referenced
 	// state. The monitor password and key go too -- Load refuses either
 	// without the admin password, so keeping them would pin a state that cannot load.
@@ -923,7 +923,7 @@ func TestOperatorInstallVerdict(t *testing.T) {
 		onlyNS    string // set when the cluster-wide list was refused and only this namespace was read
 		depErr    error
 		cfgWatch  string // kubernetes.operator.watchNamespaces
-		brokerNs  *bool  // kubernetes.operator.watchBrokerNs (nil = the default, true)
+		brokerNs  *bool  // kubernetes.operator.watchBrokerNamespace (nil = the default, true)
 		wantLevel output.Level
 		want      []string
 	}{
@@ -971,7 +971,7 @@ func TestOperatorInstallVerdict(t *testing.T) {
 		{name: "elsewhere, and the env file leaves this namespace out", dep: operator("ops-team", "team-a", nil),
 			cfgWatch: "team-b", brokerNs: boolPtr(false), wantLevel: output.LevelWarn,
 			want: []string{"set kubernetes.operator.namespace: ops-team, then add \"solace\" to " +
-				"kubernetes.operator.watchNamespaces (watchBrokerNs is false), then run `solace-util operator deploy`"}},
+				"kubernetes.operator.watchNamespaces (watchBrokerNamespace is false), then run `solace-util operator deploy`"}},
 		// The namespace is named before `operator start`, which acts on the resolved
 		// namespace and so only works once that is set.
 		{name: "stopped, in another namespace", dep: operator("ops-team", "solace", &zero), wantLevel: output.LevelWarn,
@@ -982,7 +982,7 @@ func TestOperatorInstallVerdict(t *testing.T) {
 			cfg.K8s.CLI = "kubectl"
 			cfg.K8s.Namespace = "solace"
 			cfg.K8s.Operator.WatchNamespaces = tc.cfgWatch
-			cfg.K8s.Operator.WatchBrokerNS = tc.brokerNs
+			cfg.K8s.Operator.WatchBrokerNamespace = tc.brokerNs
 			c := NewCluster(&recRunner{}, cfg, nil, &bytes.Buffer{})
 			row := c.operatorInstallRow(opNS, tc.dep, tc.onlyNS, tc.depErr)
 			if row.Key != installKey {

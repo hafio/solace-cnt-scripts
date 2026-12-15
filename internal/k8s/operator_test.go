@@ -24,9 +24,9 @@ import (
 func boolPtr(b bool) *bool { return &b }
 
 // operatorImageRef is kubernetes.operator.image for the bundled operator at a given tag,
-// with no registry of its own: the form the reference-building tests start from.
-func operatorImageRef(tag string) envblock.ImageRef {
-	return envblock.ImageRef{Name: "solace/pubsubplus-eventbroker-operator", Tag: tag}
+// with no registry of its own: the only form the operator has.
+func operatorImageRef(tag string) config.OperatorImageRef {
+	return config.OperatorImageRef{Name: "solace/pubsubplus-eventbroker-operator", Tag: tag}
 }
 
 // TestWatchNamespace pins the WATCH_NAMESPACE join logic (000-env.sh:85-89): the
@@ -35,7 +35,7 @@ func operatorImageRef(tag string) envblock.ImageRef {
 //
 // The dedupe cases are the fix for a report and a manifest that both listed the broker
 // namespace twice whenever the configured list already named it (the common case, since
-// watchBrokerNs defaults on). controller-runtime's map-keyed cache collapsed the repeat,
+// watchBrokerNamespace defaults on). controller-runtime's map-keyed cache collapsed the repeat,
 // so only the printed and applied text was ever wrong -- which is precisely what makes a
 // regression here invisible without these cases.
 func TestWatchNamespace(t *testing.T) {
@@ -58,7 +58,7 @@ func TestWatchNamespace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := haCfg() // Namespace = solace
 			cfg.K8s.Operator.WatchNamespaces = tc.list
-			cfg.K8s.Operator.WatchBrokerNS = tc.watchBrk
+			cfg.K8s.Operator.WatchBrokerNamespace = tc.watchBrk
 			if got := watchNamespace(cfg); got != tc.want {
 				t.Errorf("watchNamespace = %q, want %q", got, tc.want)
 			}
@@ -70,7 +70,8 @@ func TestWatchNamespace(t *testing.T) {
 // it (operatorImage is config.Config.OperatorImage): the report drifted from the apply
 // for exactly as long as each had its own idea of the reference, so the branches are
 // worth their own test rather than only being reached through the 119 KB bundle render.
-// The operator's own registry wins over image.registry, and a sha256: tag is a digest.
+// The operator is always behind image.registry (it has no registry of its own), and a
+// sha256: tag is a digest.
 func TestOperatorImage(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
@@ -86,14 +87,9 @@ func TestOperatorImage(t *testing.T) {
 		t.Errorf("operatorImage = %q, want config.OperatorImage() = %q", got, want)
 	}
 
-	cfg.Image.Registry = "registry.example.com"
-	cfg.K8s.Operator.Image.Registry = "ops.example.com:5000"
-	if got, want := operatorImage(cfg), "ops.example.com:5000/solace/pubsubplus-eventbroker-operator:1.4.0"; got != want {
-		t.Errorf("operatorImage with the operator's own registry = %q, want %q", got, want)
-	}
-
+	cfg.Image.Registry = "registry.example.com:5000"
 	cfg.K8s.Operator.Image.Tag = "sha256:0123abcd"
-	if got, want := operatorImage(cfg), "ops.example.com:5000/solace/pubsubplus-eventbroker-operator@sha256:0123abcd"; got != want {
+	if got, want := operatorImage(cfg), "registry.example.com:5000/solace/pubsubplus-eventbroker-operator@sha256:0123abcd"; got != want {
 		t.Errorf("operatorImage with a digest = %q, want %q", got, want)
 	}
 }
@@ -138,7 +134,7 @@ func TestRenderOperatorSubstitutions(t *testing.T) {
 		// credentials behind it.
 		cfg.Image.User, cfg.Image.Pass = "", ""
 		cfg.K8s.Operator.WatchNamespaces = "team-a"
-		cfg.K8s.Operator.WatchBrokerNS = boolPtr(false)
+		cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false)
 		out, err := RenderOperator(cfg, "op-ns", watchNamespace(cfg))
 		if err != nil {
 			t.Fatalf("RenderOperator: %v", err)
@@ -244,7 +240,7 @@ func TestGenOperatorSplicesRegcredOnCredentialsNotOnName(t *testing.T) {
 			t.Fatalf("GenOperator: %v", err)
 		}
 		s := string(out)
-		for _, want := range []string{"kind: Secret", "name: regcred", ".dockerconfigjson"} {
+		for _, want := range []string{"kind: Secret", "name: \"regcred\"", ".dockerconfigjson"} {
 			if !strings.Contains(s, want) {
 				t.Errorf("credentials are configured, so the regcred must be spliced in even with no broker "+
 					"pull-secret name set (%q missing):\n%s", want, s)
@@ -309,7 +305,7 @@ func TestOperatorApply(t *testing.T) {
 	if strings.Contains(ns.stdin, "kind: Deployment") || strings.Contains(ns.stdin, "regcred") {
 		t.Errorf("the namespace apply must carry nothing else:\n%s", ns.stdin)
 	}
-	for _, want := range []string{"kind: Secret", "name: regcred", ".dockerconfigjson", "namespace: op-ns"} {
+	for _, want := range []string{"kind: Secret", "name: \"regcred\"", ".dockerconfigjson", "namespace: \"op-ns\""} {
 		if !strings.Contains(regcred.stdin, want) {
 			t.Errorf("the regcred apply should carry %q:\n%s", want, regcred.stdin)
 		}
@@ -1484,7 +1480,7 @@ func TestOperatorApplyReturnsAWideningQuestionThatCouldNotBePut(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.K8s.Operator.WatchNamespaces = ""
-	cfg.K8s.Operator.WatchBrokerNS = boolPtr(false) // nothing listed at all: every namespace
+	cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false) // nothing listed at all: every namespace
 	installed := operatorItem("op-ns", operatorImage(cfg), "team-a")
 	rr := &recRunner{out: []byte(`{"items":[` + installed + `]}`)}
 	c := NewCluster(rr, cfg, nil, nil)
@@ -1528,7 +1524,7 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
 			cfg.K8s.Operator.WatchNamespaces = ""
-			cfg.K8s.Operator.WatchBrokerNS = boolPtr(false) // nothing listed at all: every namespace
+			cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false) // nothing listed at all: every namespace
 			// Installed at the version this env file would apply, so the downgrade gate has nothing
 			// to ask and the widening is the only question in play.
 			installed := operatorItem("op-ns", operatorImage(cfg), "team-a")

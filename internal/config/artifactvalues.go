@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/hafio/go-deploy-utility/envblock"
 )
 
 // The values in this file reach a rendered artifact as they were written: a quadlet
@@ -65,7 +67,9 @@ var k8sQuantityRE = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:m|k|
 // module image reference, held to the module's rules for one.
 func (c *Config) validateK8sArtifactValues() error {
 	op := c.K8s.Operator
-	if ps := op.Image.Check("kubernetes.operator.image"); len(ps) > 0 {
+	// The operator has no registry of its own (image.registry is the broker image's, held
+	// by the module), so the reference is checked as a name and a tag.
+	if ps := (envblock.ImageRef{Name: op.Image.Name, Tag: op.Image.Tag}).Check("kubernetes.operator.image"); len(ps) > 0 {
 		return ps[0]
 	}
 	for _, f := range []struct{ field, value string }{

@@ -5,13 +5,13 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containerart/artifacttest"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/podman"
 	"gopkg.in/yaml.v3"
 
 	"solace/internal/config"
@@ -152,6 +152,36 @@ func envLines(pairs []EnvPair) []byte {
 	return []byte(b.String())
 }
 
+// mustCR, mustCompose and mustQuadlet render one artifact and fail the test on the module's
+// problems: every case that reads the text holds a Config the module accepts. The error
+// path has its own tests (TestRenderersReturnTheModulesProblemsAsOneList).
+func mustCR(t *testing.T, c *config.Config) []byte {
+	t.Helper()
+	b, err := BrokerCR(c)
+	if err != nil {
+		t.Fatalf("BrokerCR: %v", err)
+	}
+	return b
+}
+
+func mustCompose(t *testing.T, c *config.Config, id config.NodeIdentity) []byte {
+	t.Helper()
+	b, err := Compose(c, id)
+	if err != nil {
+		t.Fatalf("Compose: %v", err)
+	}
+	return b
+}
+
+func mustQuadlet(t *testing.T, c *config.Config, id config.NodeIdentity) []byte {
+	t.Helper()
+	b, err := Quadlet(c, id)
+	if err != nil {
+		t.Fatalf("Quadlet: %v", err)
+	}
+	return b
+}
+
 func TestGolden(t *testing.T) {
 	cases := []struct {
 		name string
@@ -161,7 +191,7 @@ func TestGolden(t *testing.T) {
 		{
 			name: "k8s broker CR",
 			file: "k8s_broker_cr.golden",
-			gen:  func(t *testing.T) []byte { return BrokerCR(load(t, config.K8s)) },
+			gen:  func(t *testing.T) []byte { return mustCR(t, load(t, config.K8s)) },
 		},
 		{
 			// The sample leaves kubernetes.service.ports commented, so the case above renders no
@@ -178,7 +208,7 @@ func TestGolden(t *testing.T) {
 					{Name: "tcp-smf", Port: 55556, TargetPort: 55555},
 					{Name: "tls-smf", Port: 55443, Protocol: "TCP"},
 				}
-				return BrokerCR(c)
+				return mustCR(t, c)
 			},
 		},
 		{
@@ -196,7 +226,7 @@ func TestGolden(t *testing.T) {
 				c.K8s.ContainerSecurity = config.ContainerSecurity{
 					ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "1000001", RunAsGroup: "1000002"},
 				}
-				return BrokerCR(c)
+				return mustCR(t, c)
 			},
 		},
 		{
@@ -214,7 +244,7 @@ func TestGolden(t *testing.T) {
 					"example.com/note":     `a: "quoted" value`,
 				}
 				c.K8s.PodLabels = map[string]string{"example.com/tier": "messaging"}
-				return BrokerCR(c)
+				return mustCR(t, c)
 			},
 		},
 		{
@@ -247,7 +277,7 @@ func TestGolden(t *testing.T) {
 					TopologyKey: "topology.kubernetes.io/zone",
 					MatchLabels: map[string]string{"app.kubernetes.io/name": "pubsubpluseventbroker"},
 				}}
-				return BrokerCR(c)
+				return mustCR(t, c)
 			},
 		},
 		{
@@ -270,7 +300,7 @@ func TestGolden(t *testing.T) {
 				c.K8s.Placement.LabelsMonitor = []string{"nodetype: solace"}
 				c.K8s.Placement.TolerationsPrimary = []string{"dedicated=solace:NoSchedule"}
 				c.K8s.Placement.TolerationsMonitor = []string{"dedicated:NoExecute"}
-				return BrokerCR(c)
+				return mustCR(t, c)
 			},
 		},
 		{
@@ -282,7 +312,7 @@ func TestGolden(t *testing.T) {
 			gen: func(t *testing.T) []byte {
 				c := load(t, config.Podman)
 				c.Podman.Network.Ports = goldenBridgePorts
-				return Quadlet(c, c.ResolveNode(config.Primary))
+				return mustQuadlet(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -293,7 +323,7 @@ func TestGolden(t *testing.T) {
 			file: "podman_quadlet_rootful.golden",
 			gen: func(t *testing.T) []byte {
 				c := loadRootful(t)
-				return Quadlet(c, c.ResolveNode(config.Primary))
+				return mustQuadlet(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -305,7 +335,7 @@ func TestGolden(t *testing.T) {
 			gen: func(t *testing.T) []byte {
 				c := load(t, config.Podman)
 				c.Podman.Network.Mode = "host"
-				return Quadlet(c, c.ResolveNode(config.Monitor))
+				return mustQuadlet(t, c, c.ResolveNode(config.Monitor))
 			},
 		},
 		{
@@ -314,7 +344,7 @@ func TestGolden(t *testing.T) {
 			gen: func(t *testing.T) []byte {
 				c := load(t, config.Docker)
 				c.Docker.Network.Ports = goldenBridgePorts
-				return Compose(c, c.ResolveNode(config.Primary))
+				return mustCompose(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -326,7 +356,7 @@ func TestGolden(t *testing.T) {
 				c := load(t, config.Podman)
 				c.Image.Tag = modernTag
 				c.Podman.HealthCheck = healthCheckFixture()
-				return Quadlet(c, c.ResolveNode(config.Primary))
+				return mustQuadlet(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -336,7 +366,7 @@ func TestGolden(t *testing.T) {
 				c := load(t, config.Docker)
 				c.Image.Tag = modernTag
 				c.Docker.HealthCheck = healthCheckFixture()
-				return Compose(c, c.ResolveNode(config.Primary))
+				return mustCompose(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -349,7 +379,7 @@ func TestGolden(t *testing.T) {
 				c := load(t, config.Docker)
 				c.Redundancy.Enabled = "false"
 				c.Docker.Network.Mode = "host"
-				return Compose(c, c.ResolveNode(config.Primary))
+				return mustCompose(t, c, c.ResolveNode(config.Primary))
 			},
 		},
 		{
@@ -439,11 +469,11 @@ func TestArtifactsCarryNoSecrets(t *testing.T) {
 		artifacts := map[string][]byte{}
 		switch p {
 		case config.K8s:
-			artifacts["broker CR"] = BrokerCR(c)
+			artifacts["broker CR"] = mustCR(t, c)
 		case config.Podman:
-			artifacts["quadlet"] = Quadlet(c, id)
+			artifacts["quadlet"] = mustQuadlet(t, c, id)
 		default:
-			artifacts["compose"] = Compose(c, id)
+			artifacts["compose"] = mustCompose(t, c, id)
 		}
 		for name, body := range artifacts {
 			for _, secret := range secrets {
@@ -625,25 +655,27 @@ func TestAdditionalUsersReachBothHalves(t *testing.T) {
 // %-specifiers in every assignment in a unit file, not only the quoted
 // Environment= ones, so a percent-encoded character in a probe URL has to be
 // doubled or systemd fails to resolve it and drops the line -- silently disabling
-// the health check. Quotes and backslashes must NOT be escaped here: the value is
-// unquoted and podman splits the command line itself.
+// the health check. '%' is not a shell character, so a token holding it passes the
+// module's quadlet rule (Q6, TestQuadletHealthCmdRefusesAShellToken).
 func TestQuadletHealthCmdEscapesPercent(t *testing.T) {
 	c := load(t, config.Podman)
 	hc := healthCheckFixture()
 	// An explicit probe, which is also what an older broker would have to use.
-	hc.Cmd = []string{"curl", "-fs", `http://localhost:5550/health?q=a%20b&s="x"`}
+	hc.Cmd = []string{"curl", "-fs", "http://localhost:5550/a%20b"}
+	c.Image.Tag = modernTag
 	c.Podman.HealthCheck = hc
-	got := string(Quadlet(c, c.ResolveNode(config.Primary)))
+	got := string(mustQuadlet(t, c, c.ResolveNode(config.Primary)))
 
-	if !strings.Contains(got, `HealthCmd=curl -fs http://localhost:5550/health?q=a%%20b&s="x"`) {
-		t.Errorf("HealthCmd must double %% and leave quotes alone:\n%s", got)
+	if !strings.Contains(got, "HealthCmd=curl -fs http://localhost:5550/a%%20b\n") {
+		t.Errorf("HealthCmd must double %%:\n%s", got)
 	}
 	// Compose has no specifier expansion, so the same probe must stay literal there:
 	// doubling the percent would change the URL the broker is actually polled with.
 	d := load(t, config.Docker)
+	d.Image.Tag = modernTag
 	d.Docker.HealthCheck = hc
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	if !strings.Contains(compose, `q=a%20b`) {
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	if !strings.Contains(compose, `a%20b`) {
 		t.Errorf("compose must keep the percent single:\n%s", compose)
 	}
 	if strings.Contains(compose, `%%`) {
@@ -651,23 +683,24 @@ func TestQuadletHealthCmdEscapesPercent(t *testing.T) {
 	}
 }
 
-// TestHealthCmdDefaultsToReadiness pins the built-in probe: an enabled block with
-// no cmd polls the broker's own readiness endpoint, and an explicit cmd wins.
-func TestHealthCmdDefaultsToReadiness(t *testing.T) {
-	got := healthCmd(config.HealthCheck{Enabled: true})
-	want := []string{"curl", "-fs", "http://localhost:5550/health-check/readiness"}
-	if len(got) != len(want) {
-		t.Fatalf("default probe = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("default probe = %v, want %v", got, want)
-			break
+// TestQuadletHealthCmdRefusesAShellToken: a quadlet probe is one unit line that podman may
+// run through a shell, so the module refuses a token holding whitespace or a shell
+// character, and the load check (PodmanEnv) names the key before anything renders. Docker
+// takes the same probe as a list and is not held to it.
+func TestQuadletHealthCmdRefusesAShellToken(t *testing.T) {
+	for _, tok := range []string{"http://localhost:5550/h?q=1&s=2", "a b"} {
+		c := load(t, config.Podman)
+		c.Image.Tag = modernTag
+		hc := healthCheckFixture()
+		hc.Cmd = []string{"curl", "-fs", tok}
+		c.Podman.HealthCheck = hc
+		err := c.Validate(config.Podman)
+		if err == nil || !strings.Contains(err.Error(), "podman.healthCheck") {
+			t.Errorf("a probe token %q must be refused at load, naming podman.healthCheck: %v", tok, err)
 		}
-	}
-	custom := []string{"/opt/probe.sh"}
-	if only := healthCmd(config.HealthCheck{Enabled: true, Cmd: custom}); only[0] != custom[0] || len(only) != 1 {
-		t.Errorf("an explicit cmd must win, got %v", only)
+		if _, err := Quadlet(c, c.ResolveNode(config.Primary)); err == nil {
+			t.Errorf("a probe token %q must stop the quadlet render too", tok)
+		}
 	}
 }
 
@@ -682,12 +715,12 @@ func TestCustomVolumeMountRendersTheCRArray(t *testing.T) {
 	c.K8s.Storage.CustomVolumeMount = map[string]string{
 		"monitor": "pvc-m", "primary": "pvc-p", "backup": "pvc-b",
 	}
-	got := string(BrokerCR(c))
+	got := string(mustCR(t, c))
 
 	want := "    customVolumeMount:\n" +
-		"    - name: Primary\n      persistentVolumeClaim:\n        claimName: pvc-p\n" +
-		"    - name: Backup\n      persistentVolumeClaim:\n        claimName: pvc-b\n" +
-		"    - name: Monitor\n      persistentVolumeClaim:\n        claimName: pvc-m\n"
+		"    - name: \"Primary\"\n      persistentVolumeClaim:\n        claimName: \"pvc-p\"\n" +
+		"    - name: \"Backup\"\n      persistentVolumeClaim:\n        claimName: \"pvc-b\"\n" +
+		"    - name: \"Monitor\"\n      persistentVolumeClaim:\n        claimName: \"pvc-m\"\n"
 	if !strings.Contains(got, want) {
 		t.Errorf("CR storage block missing the custom mounts in redundancy order:\n%s", got)
 	}
@@ -702,17 +735,17 @@ func TestCustomVolumeMountRendersTheCRArray(t *testing.T) {
 // inside it). A list that is set is rendered whole, and replaces that default.
 func TestUnsetPortsLeaveTheServicePortsToTheOperator(t *testing.T) {
 	c := load(t, config.K8s) // the sample leaves kubernetes.service.ports commented out
-	got := string(BrokerCR(c))
+	got := string(mustCR(t, c))
 	if strings.Contains(got, "ports:") {
 		t.Errorf("an unset kubernetes.service.ports must leave the key out of the CR:\n%s", got)
 	}
-	if !strings.Contains(got, "  service:\n    type: LoadBalancer\n") {
+	if !strings.Contains(got, "  service:\n    type: \"LoadBalancer\"\n") {
 		t.Errorf("the service block must stay, since the operator's port default lives inside it:\n%s", got)
 	}
 
 	c.K8s.Service.Ports = []envblock.ServicePort{{Name: "tcp-semp", Port: 8080}}
-	want := "    ports:\n    - containerPort: 8080\n      name: tcp-semp\n      protocol: TCP\n      servicePort: 8080\n"
-	if got := string(BrokerCR(c)); !strings.Contains(got, want) {
+	want := "    ports:\n    - containerPort: 8080\n      name: \"tcp-semp\"\n      protocol: \"TCP\"\n      servicePort: 8080\n"
+	if got := string(mustCR(t, c)); !strings.Contains(got, want) {
 		t.Errorf("a set kubernetes.service.ports must render as written:\n%s", got)
 	}
 }
@@ -721,7 +754,7 @@ func TestUnsetPortsLeaveTheServicePortsToTheOperator(t *testing.T) {
 // different statement from an unset field, and the operator reads them differently.
 func TestNoCustomVolumeMountEmitsNothing(t *testing.T) {
 	c := load(t, config.K8s)
-	if got := string(BrokerCR(c)); strings.Contains(got, "customVolumeMount") {
+	if got := string(mustCR(t, c)); strings.Contains(got, "customVolumeMount") {
 		t.Errorf("no custom mounts configured, so the key must not appear:\n%s", got)
 	}
 }
@@ -732,10 +765,10 @@ func TestNoCustomVolumeMountEmitsNothing(t *testing.T) {
 // the operator would otherwise have keyed itself. Absent means "generate your own".
 func TestPreSharedAuthKeySecretFollowsTheKey(t *testing.T) {
 	// The sample's semp.adminPass derives the admin Secret's name from kubernetes.name.
-	const field = "preSharedAuthKeySecret: dev-broker-admin"
+	const field = "preSharedAuthKeySecret: \"dev-broker-admin\""
 
 	c := load(t, config.K8s) // the sample carries a literal psk
-	if got := string(BrokerCR(c)); !strings.Contains(got, field) {
+	if got := string(mustCR(t, c)); !strings.Contains(got, field) {
 		t.Errorf("a configured psk must point the CR at the admin Secret:\n%s", got)
 	}
 
@@ -743,12 +776,12 @@ func TestPreSharedAuthKeySecretFollowsTheKey(t *testing.T) {
 	// PSK, but a config built by hand may carry only the variable name.
 	c.Redundancy.PSK = ""
 	c.Redundancy.PSKEnv = "SOLACE_REDUNDANCY_PSK"
-	if got := string(BrokerCR(c)); !strings.Contains(got, field) {
+	if got := string(mustCR(t, c)); !strings.Contains(got, field) {
 		t.Errorf("pskEnv names a key too, so the field must still be emitted:\n%s", got)
 	}
 
 	c.Redundancy.PSKEnv = ""
-	if got := string(BrokerCR(c)); strings.Contains(got, "preSharedAuthKeySecret") {
+	if got := string(mustCR(t, c)); strings.Contains(got, "preSharedAuthKeySecret") {
 		t.Errorf("with no key configured the field must be absent, not empty:\n%s", got)
 	}
 }
@@ -759,15 +792,15 @@ func TestPreSharedAuthKeySecretFollowsTheKey(t *testing.T) {
 // never needed -- the same rule preSharedAuthKeySecret follows.
 func TestExtraEnvVarsSecretFollowsTheUsers(t *testing.T) {
 	c := load(t, config.K8s)
-	if got := string(BrokerCR(c)); strings.Contains(got, "extraEnvVarsSecret") {
+	if got := string(mustCR(t, c)); strings.Contains(got, "extraEnvVarsSecret") {
 		t.Errorf("no additional users configured, so the field must be absent:\n%s", got)
 	}
 
 	c.SEMP.AdditionalUsers = []config.AdditionalUser{
 		{Username: "appuser", AccessLevel: "read-only", Password: "app-pass"},
 	}
-	got := string(BrokerCR(c))
-	if !strings.Contains(got, "extraEnvVarsSecret: dev-broker-additional-users") {
+	got := string(mustCR(t, c))
+	if !strings.Contains(got, "extraEnvVarsSecret: \"dev-broker-additional-users\"") {
 		t.Errorf("the CR must name the additional-users Secret:\n%s", got)
 	}
 	// The CR is not where a secret value belongs, whatever else changes.
@@ -789,8 +822,8 @@ func TestImagePullSecretBlockFollowsTheStates(t *testing.T) {
 	// GenSecrets/DockerRegistrySecret build the Secret under. A name is derived whenever
 	// there is material; kubernetes.secrets.imagePull.existing is the no-material form.
 	c := load(t, config.K8s) // the sample sets image.user/pass and no existing pull Secret
-	got := string(BrokerCR(c))
-	want := "    pullSecrets:\n    - name: dev-broker-image-pull\n"
+	got := string(mustCR(t, c))
+	want := "    pullSecrets:\n    - name: \"dev-broker-image-pull\"\n"
 	if !strings.Contains(got, want) {
 		t.Errorf("CR must carry the derived pull-secret name when credentials are present and no name is "+
 			"configured:\n%s", got)
@@ -802,8 +835,8 @@ func TestImagePullSecretBlockFollowsTheStates(t *testing.T) {
 	c.K8s.Secrets.ImagePull.Existing = "operator-provided-secret"
 	c.Image.User = ""
 	c.Image.Pass = ""
-	got = string(BrokerCR(c))
-	want = "    pullSecrets:\n    - name: operator-provided-secret\n"
+	got = string(mustCR(t, c))
+	want = "    pullSecrets:\n    - name: \"operator-provided-secret\"\n"
 	if !strings.Contains(got, want) {
 		t.Errorf("CR must reference a pre-existing named pull secret even with no credentials configured:\n%s", got)
 	}
@@ -811,7 +844,7 @@ func TestImagePullSecretBlockFollowsTheStates(t *testing.T) {
 	// State 3: neither an existing name nor credentials -- no block at all, the same
 	// "absent, not empty" rule preSharedAuthKeySecret and extraEnvVarsSecret follow.
 	c.K8s.Secrets.ImagePull.Existing = ""
-	got = string(BrokerCR(c))
+	got = string(mustCR(t, c))
 	if strings.Contains(got, "pullSecrets") {
 		t.Errorf("no name and no credentials configured, so the field must be absent:\n%s", got)
 	}
@@ -828,16 +861,16 @@ func TestTLSBlockFollowsTheStates(t *testing.T) {
 
 	// Files supplied: the CR references the DERIVED name, the exact name
 	// internal/k8s.TLSSecret builds the Secret under.
-	got := string(BrokerCR(c))
-	if !strings.Contains(got, "  tls:\n    serverTlsConfigSecret: dev-broker-tls\n    enabled: true\n") {
+	got := string(mustCR(t, c))
+	if !strings.Contains(got, "  tls:\n    serverTlsConfigSecret: \"dev-broker-tls\"\n    enabled: true\n") {
 		t.Errorf("CR must carry the derived TLS Secret name when files are supplied:\n%s", got)
 	}
 
 	// An existing name and no files: a Secret made by hand or by cert-manager, referenced as-is.
 	c.K8s.Secrets.TLS.Existing = "byo-tls-secret"
 	c.TLS.Cert, c.TLS.CertKey = "", ""
-	got = string(BrokerCR(c))
-	if !strings.Contains(got, "    serverTlsConfigSecret: byo-tls-secret\n") {
+	got = string(mustCR(t, c))
+	if !strings.Contains(got, "    serverTlsConfigSecret: \"byo-tls-secret\"\n") {
 		t.Errorf("CR must reference a pre-existing named TLS Secret with no files configured:\n%s", got)
 	}
 
@@ -845,7 +878,7 @@ func TestTLSBlockFollowsTheStates(t *testing.T) {
 	// complete with its own
 	// example-tls-secret default and a pod that cannot mount it.
 	c.K8s.Secrets.TLS.Existing = ""
-	got = string(BrokerCR(c))
+	got = string(mustCR(t, c))
 	if strings.Contains(got, "serverTlsConfigSecret") || strings.Contains(got, "\n  tls:\n") {
 		t.Errorf("no name and no files, so the tls block must be absent:\n%s", got)
 	}
@@ -858,17 +891,17 @@ func TestTLSBlockFollowsTheStates(t *testing.T) {
 // operator generates the monitor credential itself. The admin reference is unaffected.
 func TestMonitoringCredentialsSecretFollowsThePassword(t *testing.T) {
 	c := load(t, config.K8s) // the sample sets semp.monitorPass
-	got := string(BrokerCR(c))
-	if !strings.Contains(got, "  monitoringCredentialsSecret: dev-broker-admin\n") {
+	got := string(mustCR(t, c))
+	if !strings.Contains(got, "  monitoringCredentialsSecret: \"dev-broker-admin\"\n") {
 		t.Errorf("with a monitor password the CR must point the monitor user at the admin Secret:\n%s", got)
 	}
 
 	c.SEMP.MonitorPass = ""
-	got = string(BrokerCR(c))
+	got = string(mustCR(t, c))
 	if strings.Contains(got, "monitoringCredentialsSecret") {
 		t.Errorf("with no monitor password the field must be absent, not pointed at a Secret without the key:\n%s", got)
 	}
-	if !strings.Contains(got, "  adminCredentialsSecret: dev-broker-admin\n") {
+	if !strings.Contains(got, "  adminCredentialsSecret: \"dev-broker-admin\"\n") {
 		t.Errorf("dropping the monitor field must leave the admin reference in place:\n%s", got)
 	}
 }
@@ -883,11 +916,11 @@ func TestAdminCredentialsSecretFollowsTheStates(t *testing.T) {
 	c := load(t, config.K8s) // the sample sets adminPass, monitorPass and a psk
 
 	// Password: the DERIVED name, on all three fields.
-	got := string(BrokerCR(c))
+	got := string(mustCR(t, c))
 	for _, want := range []string{
-		"  adminCredentialsSecret: dev-broker-admin\n",
-		"  monitoringCredentialsSecret: dev-broker-admin\n",
-		"  preSharedAuthKeySecret: dev-broker-admin\n",
+		"  adminCredentialsSecret: \"dev-broker-admin\"\n",
+		"  monitoringCredentialsSecret: \"dev-broker-admin\"\n",
+		"  preSharedAuthKeySecret: \"dev-broker-admin\"\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("CR missing %q under the derived admin Secret name:\n%s", want, got)
@@ -899,8 +932,8 @@ func TestAdminCredentialsSecretFollowsTheStates(t *testing.T) {
 	// Secret this tool never wrote them into.
 	c.K8s.Secrets.Credentials.Existing = "byo-admin"
 	c.SEMP.AdminPass = ""
-	got = string(BrokerCR(c))
-	if !strings.Contains(got, "  adminCredentialsSecret: byo-admin\n") {
+	got = string(mustCR(t, c))
+	if !strings.Contains(got, "  adminCredentialsSecret: \"byo-admin\"\n") {
 		t.Errorf("CR must reference the named admin Secret with no password configured:\n%s", got)
 	}
 	for _, field := range []string{"monitoringCredentialsSecret", "preSharedAuthKeySecret"} {
@@ -911,7 +944,7 @@ func TestAdminCredentialsSecretFollowsTheStates(t *testing.T) {
 
 	// Neither: no admin field, so the operator generates <name>-pubsubplus-admin-creds.
 	c.K8s.Secrets.Credentials.Existing = ""
-	got = string(BrokerCR(c))
+	got = string(mustCR(t, c))
 	for _, field := range []string{"adminCredentialsSecret", "monitoringCredentialsSecret", "preSharedAuthKeySecret"} {
 		if strings.Contains(got, field) {
 			t.Errorf("with neither a password nor a name, %s must be absent:\n%s", field, got)
@@ -959,26 +992,26 @@ func TestServicePortsRenderAsTheCRWritesThem(t *testing.T) {
 	}{
 		{
 			envblock.ServicePort{Name: "tcp-semp", Port: 8080},
-			"    - containerPort: 8080\n      name: tcp-semp\n      protocol: TCP\n      servicePort: 8080\n",
+			"    - containerPort: 8080\n      name: \"tcp-semp\"\n      protocol: \"TCP\"\n      servicePort: 8080\n",
 		},
 		{
 			envblock.ServicePort{Name: "tcp-smf", Port: 55556, TargetPort: 55555},
-			"    - containerPort: 55555\n      name: tcp-smf\n      protocol: TCP\n      servicePort: 55556\n",
+			"    - containerPort: 55555\n      name: \"tcp-smf\"\n      protocol: \"TCP\"\n      servicePort: 55556\n",
 		},
 		{
 			envblock.ServicePort{Name: "tls-smf", Port: 55443, Protocol: "TCP"},
-			"    - containerPort: 55443\n      name: tls-smf\n      protocol: TCP\n      servicePort: 55443\n",
+			"    - containerPort: 55443\n      name: \"tls-smf\"\n      protocol: \"TCP\"\n      servicePort: 55443\n",
 		},
 		{
 			envblock.ServicePort{Name: "udp-x", Port: 5678, TargetPort: 1234, Protocol: "UDP"},
-			"    - containerPort: 1234\n      name: udp-x\n      protocol: UDP\n      servicePort: 5678\n",
+			"    - containerPort: 1234\n      name: \"udp-x\"\n      protocol: \"UDP\"\n      servicePort: 5678\n",
 		},
 	}
 	for _, tc := range cases {
 		c := load(t, config.K8s)
 		c.K8s.Service.Ports = []envblock.ServicePort{tc.in}
 		want := "    ports:\n" + tc.want
-		if got := string(BrokerCR(c)); !strings.Contains(got, want) {
+		if got := string(mustCR(t, c)); !strings.Contains(got, want) {
 			t.Errorf("port %+v: CR should carry\n%s\nin:\n%s", tc.in, want, got)
 		}
 	}
@@ -996,7 +1029,7 @@ func TestServiceTypeDefaultsToLoadBalancer(t *testing.T) {
 	} {
 		c := load(t, config.K8s)
 		c.K8s.Service.Type = tc.set
-		if got := string(BrokerCR(c)); !strings.Contains(got, "  service:\n    type: "+tc.want+"\n") {
+		if got := string(mustCR(t, c)); !strings.Contains(got, "  service:\n    type: \""+tc.want+"\"\n") {
 			t.Errorf("service.type %q: the CR should carry `type: %s`:\n%s", tc.set, tc.want, got)
 		}
 	}
@@ -1013,12 +1046,12 @@ func TestServiceAnnotationsAreSortedAndQuotedAfterTheMetalLBKeys(t *testing.T) {
 		"b.example.com/two": `v: "2"`,
 		"a.example.com/one": "1",
 	}
-	got := string(BrokerCR(c))
+	got := string(mustCR(t, c))
 	want := "    annotations:\n" +
-		"      metallb.universe.tf/loadBalancerIPs: 10.0.0.50\n" +
-		"      metallb.io/loadBalancerIPs: 10.0.0.50\n" +
-		"      metallb.universe.tf/address-pool: pool-a\n" +
-		"      metallb.io/address-pool: pool-a\n" +
+		"      \"metallb.universe.tf/loadBalancerIPs\": \"10.0.0.50\"\n" +
+		"      \"metallb.io/loadBalancerIPs\": \"10.0.0.50\"\n" +
+		"      \"metallb.universe.tf/address-pool\": \"pool-a\"\n" +
+		"      \"metallb.io/address-pool\": \"pool-a\"\n" +
 		"      \"a.example.com/one\": \"1\"\n" +
 		"      \"b.example.com/two\": \"v: \\\"2\\\"\"\n"
 	if !strings.Contains(got, want) {
@@ -1026,14 +1059,14 @@ func TestServiceAnnotationsAreSortedAndQuotedAfterTheMetalLBKeys(t *testing.T) {
 	}
 
 	c.K8s.Service.LoadBalancer = config.LoadBalancer{}
-	got = string(BrokerCR(c))
+	got = string(mustCR(t, c))
 	if !strings.Contains(got, "    annotations:\n      \"a.example.com/one\": \"1\"\n") ||
 		strings.Contains(got, "metallb") {
 		t.Errorf("annotations alone should carry no MetalLB key:\n%s", got)
 	}
 
 	c.K8s.Service.Annotations = nil
-	if got := string(BrokerCR(c)); strings.Contains(got, "    annotations:") {
+	if got := string(mustCR(t, c)); strings.Contains(got, "    annotations:") {
 		t.Errorf("no loadBalancer keys and no annotations, so no annotations key:\n%s", got)
 	}
 }
@@ -1059,11 +1092,11 @@ func TestScalingTierReachesEveryArtifact(t *testing.T) {
 	k.Scaling.MaxConnections = 100000
 	k.K8s.Resources.Memory = "" // clear the tier-100 default so the new tier can fill it
 	k.ApplyDefaults(config.K8s)
-	cr := string(BrokerCR(k))
+	cr := string(mustCR(t, k))
 	if !strings.Contains(cr, `messagingNodeCpu: "8"`) {
 		t.Errorf("broker CR missing the 100000-tier CPU:\n%s", cr)
 	}
-	if !strings.Contains(cr, "messagingNodeMemory: 30925Mi") {
+	if !strings.Contains(cr, "messagingNodeMemory: \"30925Mi\"") {
 		t.Errorf("broker CR missing the 100000-tier memory:\n%s", cr)
 	}
 
@@ -1075,8 +1108,8 @@ func TestScalingTierReachesEveryArtifact(t *testing.T) {
 	d.Docker.Resources.Memory = ""
 	d.Docker.Resources.CPUSet = ""
 	d.ApplyDefaults(config.Docker)
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	if !strings.Contains(compose, `    cpuset: "0-7"`) || !strings.Contains(compose, "    mem_limit: 30925m") {
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	if !strings.Contains(compose, `    cpuset: "0-7"`) || !strings.Contains(compose, "    mem_limit: \"30925m\"") {
 		t.Errorf("compose missing the 100000-tier limits:\n%s", compose)
 	}
 
@@ -1087,7 +1120,7 @@ func TestScalingTierReachesEveryArtifact(t *testing.T) {
 	p.Podman.Resources.Memory = ""
 	p.Podman.Resources.CPUSet = ""
 	p.ApplyDefaults(config.Podman)
-	unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
 	if !strings.Contains(unit, "PodmanArgs=--cpuset-cpus=0-7") || !strings.Contains(unit, "PodmanArgs=--memory=30925m") {
 		t.Errorf("quadlet missing the 100000-tier limits:\n%s", unit)
 	}
@@ -1157,12 +1190,12 @@ func TestScalingReachesK8sAsSpecOnly(t *testing.T) {
 	// A value no default or tier would produce, so the spool assertion below proves
 	// the renderer READ this field rather than happening to match the fixture.
 	c.Scaling.MaxSpoolUsageMB = 1507
-	cr := string(BrokerCR(c))
+	cr := string(mustCR(t, c))
 	if !strings.Contains(cr, "  systemScaling:\n") {
 		t.Fatalf("broker CR has no systemScaling block:\n%s", cr)
 	}
 	for _, want := range scalingSettings {
-		if !strings.Contains(cr, "    "+want+": ") {
+		if !strings.Contains(cr, "    \""+want+"\": ") {
 			t.Errorf("broker CR does not carry %s under systemScaling:\n%s", want, cr)
 		}
 	}
@@ -1170,7 +1203,7 @@ func TestScalingReachesK8sAsSpecOnly(t *testing.T) {
 	// its own rather than resting on the presence check above: a renderer that
 	// emitted the new name against the wrong field would pass presence and be
 	// wrong in exactly the way a rename goes wrong.
-	if !strings.Contains(cr, "    messagespool_maxspoolusage: 1507\n") {
+	if !strings.Contains(cr, "    \"messagespool_maxspoolusage\": 1507\n") {
 		t.Errorf("broker CR should carry the spool size under its new name, from "+
 			"scaling.maxSpoolUsageMB:\n%s", cr)
 	}
@@ -1194,8 +1227,8 @@ func TestContainerOverridesReachArtifact(t *testing.T) {
 	d := load(t, config.Docker)
 	d.Docker.Resources.Memory = "24g"
 	d.Docker.Resources.CPUSet = "2-5"
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	if !strings.Contains(compose, "    mem_limit: 24g") {
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	if !strings.Contains(compose, "    mem_limit: \"24g\"") {
 		t.Errorf("compose did not carry the mem override:\n%s", compose)
 	}
 	if !strings.Contains(compose, `    cpuset: "2-5"`) {
@@ -1209,7 +1242,7 @@ func TestContainerOverridesReachArtifact(t *testing.T) {
 func TestComposeQuotesTheCpuset(t *testing.T) {
 	d := load(t, config.Docker)
 	d.Docker.Resources.CPUSet = "0"
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
 	if !strings.Contains(compose, `    cpuset: "0"`) {
 		t.Errorf("a single-cpu cpuset must be quoted or compose rejects the file:\n%s", compose)
 	}
@@ -1223,10 +1256,10 @@ func TestComposeQuotesTheCpuset(t *testing.T) {
 // same caps and differ only in the run user and the install target.
 func TestRootlessQuadletCarriesTheSameCaps(t *testing.T) {
 	rootful := loadRootful(t)
-	unit := string(Quadlet(rootful, rootful.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, rootful, rootful.ResolveNode(config.Primary)))
 
 	rootless := load(t, config.Podman)
-	ru := string(Quadlet(rootless, rootless.ResolveNode(config.Primary)))
+	ru := string(mustQuadlet(t, rootless, rootless.ResolveNode(config.Primary)))
 
 	for _, want := range []string{
 		"PodmanArgs=--cpuset-cpus=0-1", "PodmanArgs=--memory=6898m", "ShmSize=2g",
@@ -1305,14 +1338,14 @@ func containerArtifacts(t *testing.T) (compose, quadlet []renderedArtifact) {
 				s.tweak(c, p)
 			}
 			if p == config.Docker {
-				compose = append(compose, renderedArtifact{s.name, string(Compose(c, c.ResolveNode(s.role)))})
+				compose = append(compose, renderedArtifact{s.name, string(mustCompose(t, c, c.ResolveNode(s.role)))})
 			} else {
-				quadlet = append(quadlet, renderedArtifact{s.name, string(Quadlet(c, c.ResolveNode(s.role)))})
+				quadlet = append(quadlet, renderedArtifact{s.name, string(mustQuadlet(t, c, c.ResolveNode(s.role)))})
 			}
 		}
 	}
 	rootful := loadRootful(t)
-	quadlet = append(quadlet, renderedArtifact{"rootful", string(Quadlet(rootful, rootful.ResolveNode(config.Primary)))})
+	quadlet = append(quadlet, renderedArtifact{"rootful", string(mustQuadlet(t, rootful, rootful.ResolveNode(config.Primary)))})
 	return compose, quadlet
 }
 
@@ -1361,26 +1394,25 @@ func TestArtifactsCarryNoWideningTokens(t *testing.T) {
 
 // TestHostNetworkingIsOptIn: host networking hands the broker the host's network
 // namespace -- every interface, loopback included -- so it is rule 1's one PERMITTED
-// widening, and only when asked for. Every shape that does not set network.mode
-// renders the default bridge and carries neither token; the shape that sets host
-// carries its own engine's token exactly once. That is the rule a changed default
+// widening, and only when asked for. Every shape that does not set network.mode states the
+// sink's default network (the project network on compose, private on quadlet); the shape
+// that sets host states host, and the shape that sets bridge states bridge. Each artifact
+// states exactly one network (artifacttest.AssertNetwork). That is the rule a changed default
 // would break without failing any golden that happened to pin host.
 func TestHostNetworkingIsOptIn(t *testing.T) {
 	compose, quadlet := containerArtifacts(t)
-	for kind, set := range map[string][]renderedArtifact{"compose file": compose, "quadlet": quadlet} {
-		want := artifacttest.HostNetwork()[0]
-		if kind == "quadlet" {
-			want = artifacttest.HostNetwork()[1]
+	want := func(name string) string {
+		switch name {
+		case "host network":
+			return "host"
+		case "bridge":
+			return "bridge"
 		}
+		return ""
+	}
+	for kind, set := range map[string][]renderedArtifact{"compose file": compose, "quadlet": quadlet} {
 		for _, a := range set {
-			if a.name == "host network" {
-				if n := strings.Count(a.body, want); n != 1 {
-					t.Errorf("%s %s asked for host networking: want exactly one %q, got %d:\n%s",
-						a.name, kind, want, n, a.body)
-				}
-				continue
-			}
-			artifacttest.AssertAbsent(t, a.name+" "+kind+" (no host networking asked for)", a.body, artifacttest.HostNetwork())
+			artifacttest.AssertNetwork(t, a.name+" "+kind, a.body, want(a.name))
 		}
 	}
 }
@@ -1392,8 +1424,8 @@ func TestHostNetworkingIsOptIn(t *testing.T) {
 func TestBridgePublishesOnlyTheListedPorts(t *testing.T) {
 	d := load(t, config.Docker)
 	p := load(t, config.Podman)
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
 	if strings.Contains(compose, "    ports:") || strings.Contains(unit, "PublishPort=") {
 		t.Errorf("bridge with no network.ports must publish nothing:\n%s\n%s", compose, unit)
 	}
@@ -1401,9 +1433,9 @@ func TestBridgePublishesOnlyTheListedPorts(t *testing.T) {
 	entries := []string{"8300-8302:8300-8302", "127.0.0.1:2222:2222/tcp"}
 	d.Docker.Network.Ports = entries
 	p.Podman.Network.Ports = entries
-	compose = string(Compose(d, d.ResolveNode(config.Primary)))
-	unit = string(Quadlet(p, p.ResolveNode(config.Primary)))
-	if want := "    ports:\n      - \"8300-8302:8300-8302\"\n      - \"127.0.0.1:2222:2222/tcp\"\n"; !strings.Contains(compose, want) {
+	compose = string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	unit = string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
+	if want := "    ports:\n    - \"8300-8302:8300-8302\"\n    - \"127.0.0.1:2222:2222/tcp\"\n"; !strings.Contains(compose, want) {
 		t.Errorf("compose should publish the two entries as written, want %q in:\n%s", want, compose)
 	}
 	if want := "PublishPort=8300-8302:8300-8302\nPublishPort=127.0.0.1:2222:2222/tcp\n"; !strings.Contains(unit, want) {
@@ -1422,10 +1454,10 @@ func TestBridgePublishesABarePortOnBothSides(t *testing.T) {
 	entries := []string{"8080", "8300-8302", "55555/udp", "[::1]:1943:1943/tcp"}
 	d.Docker.Network.Ports = entries
 	p.Podman.Network.Ports = entries
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
-	if want := "    ports:\n      - \"8080:8080\"\n      - \"8300-8302:8300-8302\"\n      - \"55555:55555/udp\"\n" +
-		"      - \"[::1]:1943:1943/tcp\"\n"; !strings.Contains(compose, want) {
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
+	if want := "    ports:\n    - \"8080:8080\"\n    - \"8300-8302:8300-8302\"\n    - \"55555:55555/udp\"\n" +
+		"    - \"[::1]:1943:1943/tcp\"\n"; !strings.Contains(compose, want) {
 		t.Errorf("compose should publish each bare entry with both sides, want %q in:\n%s", want, compose)
 	}
 	if want := "PublishPort=8080:8080\nPublishPort=8300-8302:8300-8302\nPublishPort=55555:55555/udp\n" +
@@ -1434,31 +1466,20 @@ func TestBridgePublishesABarePortOnBothSides(t *testing.T) {
 	}
 }
 
-// TestPublishedPortWritesARefusedEntryAsItStands: an entry the module's port grammar
-// refuses never passes load, so only a Config built in code reaches the renderer with
-// one. It is written as it stands, for the engine to refuse, never dropped and never
-// guessed at.
-func TestPublishedPortWritesARefusedEntryAsItStands(t *testing.T) {
-	for _, entry := range []string{"eighty", "8080:8080/sctp", "[::1]:8080"} {
-		if got := publishedPort(entry); got != entry {
-			t.Errorf("publishedPort(%q) = %q, want the entry as it stands", entry, got)
-		}
-	}
-}
-
 // TestReadOnlyRootFilesystemIsNeverRendered: this tool does not support a read-only
 // root filesystem (docs/container-security.md, rule 6). On Kubernetes the key is not one
 // the tool reads at all (it is an unknown key at load, which the config tests cover), so
-// the CR carries a brokerContainerSecurity block with ids only. No compose file or
-// quadlet unit asks for a read-only root in any spelling.
+// the CR carries a brokerContainerSecurity block with ids only -- the pair as stated here, or
+// the operator's own pair when none is stated. No compose file or quadlet unit asks for a
+// read-only root in any spelling.
 func TestReadOnlyRootFilesystemIsNeverRendered(t *testing.T) {
 	c := load(t, config.K8s)
 	c.K8s.ContainerSecurity = config.ContainerSecurity{
-		ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "1000001"},
+		ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "1000001", RunAsGroup: "1000002"},
 	}
-	if cr := string(BrokerCR(c)); strings.Contains(cr, "readOnlyRootFilesystem") ||
-		!strings.Contains(cr, "  brokerContainerSecurity:\n    runAsUser: 1000001\n") {
-		t.Errorf("the CR must carry the id and never readOnlyRootFilesystem:\n%s", cr)
+	if cr := string(mustCR(t, c)); strings.Contains(cr, "readOnlyRootFilesystem") ||
+		!strings.Contains(cr, "  brokerContainerSecurity:\n    runAsUser: 1000001\n    runAsGroup: 1000002\n") {
+		t.Errorf("the CR must carry the ids and never readOnlyRootFilesystem:\n%s", cr)
 	}
 
 	compose, quadlet := containerArtifacts(t)
@@ -1471,10 +1492,11 @@ func TestReadOnlyRootFilesystemIsNeverRendered(t *testing.T) {
 	}
 }
 
-// TestSecurityIdsWrittenAsDefaultAreOmitted: an id of the word default asks for the
-// operator's own, so it never reaches the CR (config.StatedID), and a block whose ids are
-// all default is not opened at all. A stated id beside a default one keeps only the
-// stated line.
+// TestSecurityIdsWrittenAsDefaultAreOmitted: an id of the word default asks for none (the
+// cluster assigns the ids, as OpenShift does), so it never reaches the CR (config.StatedID),
+// and a block whose ids are default is not opened at all. A pair with one id stated and the
+// other default also writes no block: the module refuses a half pair, so none is written.
+// A pair of stated ids is written as stated.
 func TestSecurityIdsWrittenAsDefaultAreOmitted(t *testing.T) {
 	c := load(t, config.K8s)
 	c.K8s.SecurityContext = config.PodSecurity{
@@ -1483,7 +1505,7 @@ func TestSecurityIdsWrittenAsDefaultAreOmitted(t *testing.T) {
 	c.K8s.ContainerSecurity = config.ContainerSecurity{
 		ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "default", RunAsGroup: "default"},
 	}
-	cr := string(BrokerCR(c))
+	cr := string(mustCR(t, c))
 	for _, unwanted := range []string{"securityContext", "brokerContainerSecurity", "runAsUser", "fsGroup", "runAsGroup"} {
 		if strings.Contains(cr, unwanted) {
 			t.Errorf("ids written as default must leave %q out of the CR:\n%s", unwanted, cr)
@@ -1496,25 +1518,36 @@ func TestSecurityIdsWrittenAsDefaultAreOmitted(t *testing.T) {
 	c.K8s.ContainerSecurity = config.ContainerSecurity{
 		ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "1000001", RunAsGroup: "default"},
 	}
-	cr = string(BrokerCR(c))
-	if !strings.Contains(cr, "  securityContext:\n    fsGroup: 1000002\n") || strings.Contains(cr, "    runAsUser: default") {
-		t.Errorf("only the stated pod id should be written:\n%s", cr)
+	cr = string(mustCR(t, c))
+	if strings.Contains(cr, "securityContext") || strings.Contains(cr, "brokerContainerSecurity") {
+		t.Errorf("a pair with a default id must write no block:\n%s", cr)
 	}
-	if !strings.Contains(cr, "  brokerContainerSecurity:\n    runAsUser: 1000001\n") || strings.Contains(cr, "runAsGroup") {
-		t.Errorf("only the stated container id should be written:\n%s", cr)
+
+	c.K8s.SecurityContext = config.PodSecurity{
+		SecurityContext: envblock.SecurityContext{RunAsUser: "2000", FSGroup: "3000"},
+	}
+	c.K8s.ContainerSecurity = config.ContainerSecurity{
+		ContainerSecurity: envblock.ContainerSecurity{RunAsUser: "2001", RunAsGroup: "3001"},
+	}
+	cr = string(mustCR(t, c))
+	if !strings.Contains(cr, "  securityContext:\n    runAsUser: 2000\n    fsGroup: 3000\n") ||
+		!strings.Contains(cr, "  brokerContainerSecurity:\n    runAsUser: 2001\n    runAsGroup: 3001\n") {
+		t.Errorf("stated ids are written as stated:\n%s", cr)
 	}
 }
 
-// TestEmptyNetworkModeRendersBridge: network.mode is no longer defaulted, and an empty
-// one is the engine's default bridge on both engines -- host networking is only ever the
-// word host.
-func TestEmptyNetworkModeRendersBridge(t *testing.T) {
+// TestEmptyNetworkModeRendersTheDefaultNetwork: network.mode is not defaulted, and an empty
+// one is the sink's own default -- the project network on compose, private on quadlet --
+// never host. Host networking is only ever the word host.
+func TestEmptyNetworkModeRendersTheDefaultNetwork(t *testing.T) {
 	d := load(t, config.Docker)
 	d.Docker.Network.Mode = ""
 	p := load(t, config.Podman)
 	p.Podman.Network.Mode = ""
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
-	unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
+	artifacttest.AssertNetwork(t, "compose with an empty network.mode", compose, "")
+	artifacttest.AssertNetwork(t, "quadlet with an empty network.mode", unit, "")
 	artifacttest.AssertAbsent(t, "compose with an empty network.mode", compose, artifacttest.HostNetwork())
 	artifacttest.AssertAbsent(t, "quadlet with an empty network.mode", unit, artifacttest.HostNetwork())
 }
@@ -1527,8 +1560,8 @@ func TestEmptyNetworkModeRendersBridge(t *testing.T) {
 // sizing.
 func TestMonitorIsSizedForQuorumNotForTheTier(t *testing.T) {
 	c := load(t, config.Podman)
-	unit := string(Quadlet(c, c.ResolveNode(config.Primary)))
-	mon := string(Quadlet(c, c.ResolveNode(config.Monitor)))
+	unit := string(mustQuadlet(t, c, c.ResolveNode(config.Primary)))
+	mon := string(mustQuadlet(t, c, c.ResolveNode(config.Monitor)))
 
 	if !strings.Contains(unit, "PodmanArgs=--cpuset-cpus=0-1") || !strings.Contains(unit, "PodmanArgs=--memory=6898m") {
 		t.Errorf("a messaging node keeps the tier's caps:\n%s", unit)
@@ -1551,11 +1584,11 @@ func TestMonitorIsSizedForQuorumNotForTheTier(t *testing.T) {
 
 	// Same rule in the compose artifact.
 	d := load(t, config.Docker)
-	comp := string(Compose(d, d.ResolveNode(config.Monitor)))
-	if !strings.Contains(comp, `    cpuset: "0"`) || !strings.Contains(comp, "    mem_limit: 2g") {
+	comp := string(mustCompose(t, d, d.ResolveNode(config.Monitor)))
+	if !strings.Contains(comp, `    cpuset: "0"`) || !strings.Contains(comp, "    mem_limit: \"2g\"") {
 		t.Errorf("compose should size the monitor the same way:\n%s", comp)
 	}
-	if !strings.Contains(comp, "    shm_size: 2g") || !strings.Contains(comp, "        hard: 1048576") {
+	if !strings.Contains(comp, "    shm_size: \"2g\"") || !strings.Contains(comp, "        hard: 1048576") {
 		t.Errorf("compose monitor keeps the shared requirements:\n%s", comp)
 	}
 }
@@ -1565,7 +1598,7 @@ func TestMonitorIsSizedForQuorumNotForTheTier(t *testing.T) {
 func TestMonitorCPUSetOverrideReachesArtifact(t *testing.T) {
 	c := load(t, config.Podman)
 	c.Podman.Resources.MonitorCPUSet = "7"
-	if unit := string(Quadlet(c, c.ResolveNode(config.Monitor))); !strings.Contains(unit, "cpuset-cpus=7") {
+	if unit := string(mustQuadlet(t, c, c.ResolveNode(config.Monitor))); !strings.Contains(unit, "cpuset-cpus=7") {
 		t.Errorf("the monitor cpuset override did not reach the unit:\n%s", unit)
 	}
 }
@@ -1576,7 +1609,7 @@ func TestMonitorCPUSetOverrideReachesArtifact(t *testing.T) {
 // second. Two numbers that disagree would be a unit asking for what it cannot have.
 func TestQuadletAsksTheServiceAndTheContainerForTheSameLimits(t *testing.T) {
 	c := load(t, config.Podman)
-	unit := string(Quadlet(c, c.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, c, c.ResolveNode(config.Primary)))
 	for _, want := range []string{
 		"Ulimit=nofile=" + config.ContainerNoFile(),
 		"LimitNOFILE=" + config.ContainerNoFile(),
@@ -1601,12 +1634,12 @@ func TestCoreLimitReachesBothArtifacts(t *testing.T) {
 	} {
 		d := load(t, config.Docker)
 		d.Docker.Ulimits.Core = tc.core
-		if compose := string(Compose(d, d.ResolveNode(config.Primary))); !strings.Contains(compose, "      core: "+tc.engine+"\n") {
+		if compose := string(mustCompose(t, d, d.ResolveNode(config.Primary))); !strings.Contains(compose, "      core: "+tc.engine+"\n") {
 			t.Errorf("core %q: compose should ask for core %s:\n%s", tc.core, tc.engine, compose)
 		}
 		p := load(t, config.Podman)
 		p.Podman.Ulimits.Core = tc.core
-		unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
+		unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
 		for _, want := range []string{"Ulimit=core=" + tc.engine + "\n", "LimitCORE=" + tc.systemd + "\n"} {
 			if !strings.Contains(unit, want) {
 				t.Errorf("core %q: quadlet missing %q:\n%s", tc.core, want, unit)
@@ -1625,13 +1658,13 @@ func TestUnresolvedTierOmitsLimits(t *testing.T) {
 	d := load(t, config.Docker)
 	d.Docker.Resources.Memory = ""
 	d.Docker.Resources.CPUSet = ""
-	compose := string(Compose(d, d.ResolveNode(config.Primary)))
+	compose := string(mustCompose(t, d, d.ResolveNode(config.Primary)))
 	for _, unwanted := range []string{"cpuset:", "mem_limit:"} {
 		if strings.Contains(compose, unwanted) {
 			t.Errorf("compose emitted %q with no tier resolved:\n%s", unwanted, compose)
 		}
 	}
-	for _, want := range []string{"shm_size: 2g", "soft: 2448", "hard: 1048576", "memlock: -1", "core: -1"} {
+	for _, want := range []string{"shm_size: \"2g\"", "soft: 2448", "hard: 1048576", "memlock: -1", "core: -1"} {
 		if !strings.Contains(compose, want) {
 			t.Errorf("compose dropped the hardcoded %q with no tier resolved:\n%s", want, compose)
 		}
@@ -1640,7 +1673,7 @@ func TestUnresolvedTierOmitsLimits(t *testing.T) {
 	p := load(t, config.Podman)
 	p.Podman.Resources.Memory = ""
 	p.Podman.Resources.CPUSet = ""
-	unit := string(Quadlet(p, p.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
 	for _, unwanted := range []string{"PodmanArgs=", "Memory="} {
 		if strings.Contains(unit, unwanted) {
 			t.Errorf("quadlet emitted %q with no tier resolved:\n%s", unwanted, unit)
@@ -1654,7 +1687,7 @@ func TestUnresolvedTierOmitsLimits(t *testing.T) {
 
 	k := load(t, config.K8s)
 	k.Scaling.CPU = ""
-	if cr := string(BrokerCR(k)); strings.Contains(cr, "messagingNodeCpu:") {
+	if cr := string(mustCR(t, k)); strings.Contains(cr, "messagingNodeCpu:") {
 		t.Errorf("broker CR emitted messagingNodeCpu with no tier resolved:\n%s", cr)
 	}
 }
@@ -1749,56 +1782,22 @@ func TestSecretsAndCertDoNotNest(t *testing.T) {
 // the project name from the basename of the directory holding the file -- so it
 // changes when the artifact is generated somewhere else or the directory is renamed,
 // and the previous project's containers, network and volumes become orphans that
-// `down` no longer finds. Declaring it ties the project to the container name, which
-// is already unique on this host and already validated.
+// `down` no longer finds. The file declares docker.projectName (solace-event-brokers
+// unless the env file names another), which is the same for every container name on the
+// host and so no longer follows docker.name.
 func TestComposeProjectIsDeclaredNotDerived(t *testing.T) {
 	cfg := load(t, config.Docker)
-	got := Compose(cfg, cfg.ResolveNode(config.Primary))
+	got := string(mustCompose(t, cfg, cfg.ResolveNode(config.Primary)))
 
-	want := "name: " + strconv.Quote(ComposeProject(cfg.Docker.Name))
-	if !strings.Contains(string(got), want) {
-		t.Fatalf("the compose file should declare its project name (%s):\n%s", want, got)
+	want := "name: " + strconv.Quote(config.DefaultProjectName)
+	if first := strings.SplitN(got, "\n", 2)[0]; first != want {
+		t.Errorf("the project name should be the first line, %q, got %q", want, first)
 	}
-	// First line, so it is the first thing read in `generate broker` and cannot be
-	// mistaken for a field of the service below it.
-	if first := strings.SplitN(string(got), "\n", 2)[0]; first != want {
-		t.Errorf("project name should be the first line, got %q", first)
-	}
-}
 
-// TestComposeProjectFoldsToComposesGrammar. Compose's project-name grammar is
-// narrower than the container-name grammar config enforces: it lowercases and admits
-// only '_' and '-' as punctuation, while `My.Broker` is a container name both engines
-// accept. Folding is the right trade -- refusing a perfectly good container name over
-// a compose spelling rule would not be.
-func TestComposeProjectFoldsToComposesGrammar(t *testing.T) {
-	cases := map[string]string{
-		"solace":       "solace",
-		"My.Broker":    "my-broker",
-		"sol_pod-1":    "sol_pod-1",
-		"UPPER":        "upper",
-		"a.b.c":        "a-b-c",
-		"broker.prod2": "broker-prod2",
-		"":             "",
-	}
-	for in, want := range cases {
-		if got := ComposeProject(in); got != want {
-			t.Errorf("ComposeProject(%q) = %q, want %q", in, got, want)
-		}
-	}
-	// Every fold result must be a legal compose project name: lowercase
-	// alphanumerics, '_' and '-', starting with an alphanumeric. config already
-	// guarantees the first character is a letter or a digit, and lowercasing keeps
-	// it one, so the fold cannot produce a leading '-'.
-	legal := regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
-	for in := range cases {
-		got := ComposeProject(in)
-		if got == "" {
-			continue
-		}
-		if !legal.MatchString(got) {
-			t.Errorf("ComposeProject(%q) = %q, which compose would refuse", in, got)
-		}
+	cfg.Docker.ProjectName = "edge-brokers"
+	got = string(mustCompose(t, cfg, cfg.ResolveNode(config.Primary)))
+	if first := strings.SplitN(got, "\n", 2)[0]; first != `name: "edge-brokers"` {
+		t.Errorf("docker.projectName should be the file's name, got %q", first)
 	}
 }
 
@@ -1827,15 +1826,24 @@ func TestQuadletKeysAreWithinTheFloor(t *testing.T) {
 	// Network= to be checked at all.
 	hostNet := load(t, config.Podman)
 	hostNet.Podman.Network.Mode = "host"
+	// extraHosts writes AddHost=, which podman 5.3 introduced: it is held to that release
+	// (podman.Floor) rather than to quadletFloor, which is checked on every other unit.
+	hosts := load(t, config.Podman)
+	hosts.ExtraHosts = []envblock.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1.internal"}}}
 
 	seen := map[string]bool{}
 	for i, unit := range [][]byte{
-		Quadlet(full, full.ResolveNode(config.Primary)),
-		Quadlet(full, full.ResolveNode(config.Monitor)),
-		Quadlet(rootful, rootful.ResolveNode(config.Primary)),
-		Quadlet(hostNet, hostNet.ResolveNode(config.Primary)),
+		mustQuadlet(t, full, full.ResolveNode(config.Primary)),
+		mustQuadlet(t, full, full.ResolveNode(config.Monitor)),
+		mustQuadlet(t, rootful, rootful.ResolveNode(config.Primary)),
+		mustQuadlet(t, hostNet, hostNet.ResolveNode(config.Primary)),
+		mustQuadlet(t, hosts, hosts.ResolveNode(config.Primary)),
 	} {
-		artifacttest.AssertQuadletKeys(t, "fixture unit "+strconv.Itoa(i), string(unit), quadletFloor)
+		floor := quadletFloor
+		if i == 4 {
+			floor = podman.Floor
+		}
+		artifacttest.AssertQuadletKeys(t, "fixture unit "+strconv.Itoa(i), string(unit), floor)
 		section := ""
 		for _, line := range strings.Split(string(unit), "\n") {
 			if strings.HasPrefix(line, "[") {
@@ -1849,7 +1857,7 @@ func TestQuadletKeysAreWithinTheFloor(t *testing.T) {
 	}
 	// The fixture must actually reach the keys it exists to cover.
 	for _, key := range []string{"HostName", "ShmSize", "Ulimit", "Secret", "HealthCmd", "PublishPort", "PodmanArgs",
-		"Network", "DropCapability"} {
+		"Network", "DropCapability", "AddHost", "Label"} {
 		if !seen[key] {
 			t.Errorf("fixture problem: no rendered unit carried %s=, so its floor went unchecked", key)
 		}
@@ -1873,7 +1881,7 @@ func TestBrokerCRQuotesTheImageReference(t *testing.T) {
 			} `yaml:"image"`
 		} `yaml:"spec"`
 	}
-	if err := yaml.Unmarshal(BrokerCR(c), &cr); err != nil {
+	if err := yaml.Unmarshal(mustCR(t, c), &cr); err != nil {
 		t.Fatalf("the CR must parse: %v", err)
 	}
 	if got, ok := cr.Spec.Image.Tag.(string); !ok || got != "10.10" {
@@ -1892,7 +1900,7 @@ func TestBrokerCRStatesRedundancyEitherWay(t *testing.T) {
 	for _, tc := range []struct{ enabled, want string }{{"true", "true"}, {"false", "false"}} {
 		c := load(t, config.K8s)
 		c.Redundancy.Enabled = tc.enabled
-		cr := string(BrokerCR(c))
+		cr := string(mustCR(t, c))
 		if !strings.Contains(cr, "  redundancy: "+tc.want+"\n") {
 			t.Errorf("redundancy.enabled %s: the CR should carry `redundancy: %s`:\n%s", tc.enabled, tc.want, cr)
 		}

@@ -651,3 +651,28 @@ func TestDeleteDataDeletesOnlyTheProvisionedClaims(t *testing.T) {
 		t.Errorf("the report must name what was kept and why:\n%s", out)
 	}
 }
+
+// TestBrokerVerbsStopOnARefusedResource: a resource name the shared module refuses (load would
+// refuse it too) stops deploy, remove and generate with the module's problems, and nothing is
+// applied or deleted.
+func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
+	cfg := haCfg()
+	cfg.K8s.Name = "Bad_Name"
+	rr := &recRunner{}
+	c := NewCluster(rr, cfg, nil, nil)
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"deploy":   c.DeployBroker(ctx, false),
+		"remove":   c.DeleteBroker(ctx, false),
+		"generate": func() error { _, err := GenBroker(cfg); return err }(),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "cannot be written") {
+			t.Errorf("%s: want the module's problems, got %v", name, err)
+		}
+	}
+	for _, call := range rr.calls {
+		if call.method == "RunInput" {
+			t.Errorf("nothing may be applied or deleted: %s %v", call.name, call.args)
+		}
+	}
+}

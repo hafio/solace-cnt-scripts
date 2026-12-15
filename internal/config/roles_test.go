@@ -8,7 +8,8 @@ import (
 // TestCheckFilledNodeName: a standalone file may leave redundancy.primary.name out and
 // take the host's own name as the routername (FillStandaloneNodeName); the name is never
 // lower-cased, so a host whose name breaks the node-name rule is refused, naming
-// redundancy.primary.name and not showing the host name. A host name that keeps the rule,
+// redundancy.primary.name and not showing the host name; the module's RFC 1123 host-name
+// rule counts too, so a label starting or ending with '-' is refused. A host name that keeps the rule,
 // and a name the file wrote itself, pass.
 func TestCheckFilledNodeName(t *testing.T) {
 	for _, good := range []string{"solace-host-7", "mq1.example.com", "host7"} {
@@ -22,7 +23,7 @@ func TestCheckFilledNodeName(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"Solace-Host-7", "host_7", "host 7"} {
+	for _, bad := range []string{"Solace-Host-7", "host_7", "host 7", "-host7", "host7-", "a..b"} {
 		c := validContainerConfig(Docker, "false")
 		c.Redundancy.Primary.Name = ""
 		if !c.FillStandaloneNodeName(bad) {

@@ -404,10 +404,14 @@ func GenBroker(cfg *config.Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	cr, err := render.BrokerCR(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return joinManifests([][]byte{
 		ns,
 		secrets,
-		render.BrokerCR(cfg),
+		cr,
 	}), nil
 }
 

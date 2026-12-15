@@ -460,7 +460,7 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			cfg.Podman.QuadletDir = t.TempDir()
 			// The unit is already current, so the label is the only possible trigger.
 			unit := filepath.Join(cfg.Podman.QuadletDir, cfg.Podman.Name+".container")
-			if err := os.WriteFile(unit, render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+			if err := os.WriteFile(unit, mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			m, rr, _ := newCapMgr(cfg, config.Podman)

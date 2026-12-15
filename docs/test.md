@@ -66,7 +66,7 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-94 test files, 1757 test functions. One of those is not a test: `TestMain` in
+98 test files, 1791 test functions. One of those is not a test: `TestMain` in
 `internal/cli`, which points `os.Stdin` at an already-closed pipe for the whole package.
 That pipe is not a terminal under `confirm.StdinIsTerminal`, so a test that reaches a confirm
 helper without injecting `App.Interactive` gets the "pass --no-prompt instead" error at once
@@ -76,18 +76,18 @@ own tests carry the os/exec helper-process shim.
 
 | Package | Files | Tests |
 | --- | --- | --- |
-| internal/k8s | 20 | 313 |
+| internal/k8s | 20 | 316 |
 | internal/broker | 24 | 510 |
-| internal/cli | 14 | 277 |
-| internal/config | 20 | 295 |
-| internal/container | 8 | 208 |
-| internal/convert | 1 | 50 |
-| internal/render | 2 | 57 |
+| internal/cli | 14 | 278 |
+| internal/config | 20 | 298 |
+| internal/container | 9 | 214 |
+| internal/convert | 1 | 51 |
+| internal/render | 5 | 77 |
 | internal/engine | 2 | 10 |
 | internal/output | 1 | 16 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **94** | **1757** |
+| **Total** | **98** | **1791** |
 
 
 ## Coverage
@@ -95,6 +95,16 @@ own tests carry the os/exec helper-process shim.
 Last recorded run, from `scripts/logs/cov.log` (2026-11-11), total **97.7%**. Re-run `cov`
 after any change; these figures go stale the moment tests move, and the previous total is
 the floor the next run has to hold.
+
+**Step 2 of the adoption round, measured at 97.8%, unchanged: the artifacts on the shared
+module's renderers.** The compose file, the quadlet unit, the broker resource and the Secrets
+are written by `compose.File`, `quadlet.Unit` and `kubernetes.Manifest`; the hand-written
+writers left with their tests. The first `cov` read 97.6%: 21 new statements had no test,
+most of them a caller's path for a renderer's refusal. Tests for 18 of them brought the total
+back to 97.8%. Three stay uncovered on purpose: the `Spec` error in `containerSpec` after
+`Check` found nothing (the module's `Spec` fails only on a problem `Check` reports), the parse
+of the constant memlock limit, and a refused podman program in `checkExtraHostsFloor` (the
+program is always `podman`).
 
 **97.9% -> 97.7%, from the toolchain bump to go1.27.4, not from tests.** The same commit
 measured 97.9% under `GOTOOLCHAIN=go1.27.0` and 97.7% under go1.27.4. The two profiles cover
@@ -482,7 +492,7 @@ execution guard that decides what one may run, the scaling block that sizes the 
 every platform, the platform vocabulary the CLI resolves against, the host-path rules every
 file-valued key is held to, the grammar every value written as-is into an artifact is held
 to, this tool's own rules, and the two storage stories a Kubernetes deployment may tell.
-295 tests across 20 files.
+296 tests across 20 files.
 
 ### command_test.go
 
@@ -574,7 +584,7 @@ that used to be in this file moved with them (`TestCheckCommandAccepts`,
 | `TestLoadSecurityIDsAsWritten` | The same check through `Load`: yaml hands a scalar to a string field verbatim, so unquoted `1000001` loads, while unquoted `1e6` and `010` (each stated with its pair) reach the check as typed and are refused naming the key |
 | `TestValidateK8sDNSLabels` | The two DNS-1123 shapes Kubernetes really enforces: `kubernetes.namespace`/`name`/`operator.namespace` must be a single LABEL (no dot, 63-char cap), while the four secret-name fields (`kubernetes.secrets.<kind>.existing` for `credentials`, `imagePull`, `tls` and `additionalUsers`) get the looser SUBDOMAIN rule (dots allowed, 253-char cap) that lets `prod.solace-admin-secret` -- accepted by kubectl today -- keep validating; a shared bad-case set (uppercase, leading hyphen, an embedded YAML document separator, colon, space) is rejected by both |
 | `TestValidateK8sOptionalSecretNamesStayOptional` | The regression the DNS-1123 hardening could have introduced: the three secret-name fields and `operator.namespace` were never mandatory, so leaving one blank must still validate exactly as before |
-| `TestValidatePlacementAffinity` | The additive affinity blocks: unknown operator (named without its value), missing key, In without values, and a pod term with no topologyKey each fail naming the field; a full valid set passes |
+| `TestValidatePlacementAffinity` | The additive affinity blocks: unknown operator (named without its value), missing key, In without values, and a pod term with no topologyKey each fail naming the field (the anti-affinity cases state `spread: none`, since `podAntiAffinity` is refused beside any other spread); a full valid set passes |
 | `TestBridgePortsArePassThrough` | The container port list is never defaulted (nor is `kubernetes.ports`, where the operator's own default fills in): on both engines the default bridge mode with no list publishes nothing, an explicit list -- an address-bound entry and a protocol suffix included -- is kept exactly as written, and an explicit host mode is kept with nothing published |
 | `TestContainerCoreLimitSpellings` | `Container.CoreLimit` and `SystemdCoreLimit`: the one configured `ulimits.core` in the engines' spelling and in systemd's (`-1` becomes `infinity`, a byte count stays as written), and an empty value -- a Config built in code without `ApplyDefaults` -- falling back to the default rather than rendering an empty `Ulimit=core=` |
 | `TestImageTagVersion` | Tag parsing behind the health-check gate: dotted versions, a `-rc1` suffix, and a two-part tag parse; `latest`, empty, a bare major and a non-numeric tag report *unknown* rather than guessing; `AtLeast` compares major before minor |
@@ -608,6 +618,8 @@ that used to be in this file moved with them (`TestCheckCommandAccepts`,
 | `TestValidateCredentialControlChars` | `semp.adminPass`/`semp.monitorPass`/`redundancy.psk`/`tls.certPassphrase` each reject a control character (naming the field, never echoing the value), driven off the shared `controlCharCases` table |
 | `TestValidateAdditionalUserControlChars` | The same control-character rule for `semp.additionalUsers[].password`. A control character in a credential is a malformed value on every platform -- it reaches a mounted file on containers and a Secret data value on Kubernetes -- so this one is not platform-scoped |
 | `TestHostNetwork` | `HostNetwork(p)` is true only when that platform's own `network.mode` is `host`; an empty mode is bridge |
+| `TestToolVersionIsStampedAfterLoad` | The tool's version is not an env-file key: a Config never stamped has none, and `SetToolVersion` is what `ToolVersion` returns |
+| `TestWatchBrokerNSEnabledDefaultsToTrue` | An unset `watchBrokerNamespace` watches the broker namespace, and only an explicit false opts out |
 | `TestStatedID` | An id counts as stated when it is set and is not exactly the word `default`; `Default` and `0` count as stated |
 | `TestSecurityConfiguredWithTheWordDefault` | A `securityContext` or `containerSecurity` block counts as configured only when an id is stated; `default` on every id states none |
 | `TestApplyDefaultsFillsTheSharedKeys` | `ApplyDefaults` fills every shared key this tool defaults, on each platform, and keeps a stated value: `docker.projectName`, name, `runAs` (by rootful), `readOnlyRoot` (a stated false), restart, pull policy, health-check retries, the Kubernetes pull policy, Service type and placement spread |
@@ -620,7 +632,7 @@ that used to be in this file moved with them (`TestCheckCommandAccepts`,
 | `TestRequireBrokerTarget` | A kubernetes file missing `kubernetes.name` or `kubernetes.namespace` is refused with both keys named; docker and podman pass |
 | `TestValidateLightKeepsTheSecretAndReplicationRules` | The light check refuses a control character in `semp.adminPass` without showing the value, and a one-site replication block |
 | `TestDecodeStrictRefusesAnUnknownKeyInEverySection` | An unknown key under every section (35 places, and scaling) is refused with its full path, its line and the two docs pages, docs/configuration.md and docs/migration.md |
-| `TestDecodeStrictRefusesOldKeysAsUnknown` | The 28 old keys docs/migration.md lists as gone are plain unknown keys, each refused by its full path |
+| `TestDecodeStrictRefusesOldKeysAsUnknown` | The 31 old keys docs/migration.md lists as gone are plain unknown keys, each refused by its full path, among them `kubernetes.operator.image.registry`, `kubernetes.operator.watchBrokerNs` and `redundancy.sameHost` |
 | `TestDecodeStrictNamesTheKindOfAWrongValue` | A value of the wrong kind is refused as `<path> takes a list`, `text`, `a number`, `a block` or `true or false`, with no value, Go type or yaml.v3 wording |
 | `TestDecodeErrorFallbacks` | `decodeError` returns any other error unchanged and falls back to the bare key or "the value"; `documentRoot` handles a mapping node and an empty document |
 
@@ -764,10 +776,10 @@ shared table of values that would restructure an artifact, run against every fie
 
 | Test | What it covers |
 | --- | --- |
-| `TestValidateK8sOperatorImage` | Each part of `kubernetes.operator.image` (registry, name, tag or digest) has accepted and refused rows, injections among them; a refusal names `kubernetes.operator.image.<part>` |
+| `TestValidateK8sOperatorImage` | Each part of `kubernetes.operator.image` (name, tag or digest; no registry) has accepted and refused rows, injections among them; a refusal names `kubernetes.operator.image.<part>` |
 | `TestValidateContainerArtifactValues` | The one value this tool still writes as-is into a compose file or quadlet unit: `<platform>.ulimits.core` is -1 or a byte count that fits an int64, injections are refused, and the message names the key without echoing the value. Ports and health-check times are the shared module's |
 | `TestValidateK8sArtifactValues` | The Kubernetes values substituted raw: `kubernetes.operator.resources.cpu`/`memory` and `storage.msgNodeSize`/`monNodeSize` as Kubernetes quantities, and each `operator.watchNamespaces` entry; a refusal names the full path and does not echo the value |
-| `TestOperatorImage` | `config.Config.OperatorImage`: the operator's own registry wins, then the `image.registry` prefix, then the bare name; a `sha256:` tag joins with `@`; the defaults give the bundled image |
+| `TestOperatorImage` | `config.Config.OperatorImage`: always behind `image.registry`, the bare name when that is empty; a `sha256:` tag joins with `@`; the defaults give the bundled image |
 
 ### hostpath_test.go
 
@@ -932,12 +944,13 @@ scaling_test.go.
 
 | Test | What it covers |
 | --- | --- |
-| `TestOwnRuleNodeNames` | `redundancy.<role>.name` holds lower-case letters, digits, '-' and '.': an upper-case letter, an underscore, a space, a slash or a non-ASCII letter is refused naming the key, never echoed and never lower-cased; standalone holds a written name to the same rule; Kubernetes never reads the names |
+| `TestOwnRuleNodeNames` | `redundancy.<role>.name` holds lower-case letters, digits, '-' and '.': an upper-case letter, an underscore, a space, a slash, a non-ASCII letter, or a label that starts or ends with '-' or is empty (the module's host-name rule) is refused naming the key, never echoed and never lower-cased; standalone holds a written name to the same rules; Kubernetes never reads the names |
 | `TestOwnRuleAdditionalUsername` | The username shape on all three platforms (32 characters accepted, 33 refused), a blank name is "must be set", and '.' or '-' pass on docker but are refused on Kubernetes |
 | `TestOwnRuleK8sService` | `kubernetes.service.ports`: a name is required and held to the Kubernetes port-name rule; no two entries share a container port (targetPort, or port when it is 0, across protocols); `loadBalancer.ip` and `ipPool` only with type LoadBalancer; an empty annotation key is refused |
 | `TestOwnRuleK8sSecurityIDs` | An id of 0 is refused for each of the four security ids, since the operator reads 0 as its default; `default` on both ids of a pair, and plain numbers, pass |
 | `TestOwnRuleImageTagIsNotADigest` | An `image.tag` starting `sha256:` is refused on all three platforms, naming `image.tag`, the digest not shown |
-| `TestOwnRuleSameHostMonitorName` | Under `redundancy.sameHost` a 55-character `<platform>.name` passes and 56 is refused, since `<name>-monitor` must stay within 63; no limit without `sameHost` |
+| `TestOwnRuleDataDirHoldsTheSinkGrammar` | A `:` after the root of `<platform>.dataDir` is refused by the module's mount-source rule for the sink (compose on docker, quadlet on podman), naming the key without the path |
+| `TestRefusedWhenItCannotBeApplied` | `readOnlyRoot: true` on docker and podman is refused naming the key and saying to remove it or set false (false passes, the other platform is not asked); `podAntiAffinity` beside a spread of `preferred`, `required` or the empty default is refused naming both keys, and passes with spread `none` |
 | `TestOwnRuleDataDirIsAbsolute` | A relative `<platform>.dataDir` is refused without echoing the path, and so is the file system root however it is spelled; an empty one is a missing key |
 | `TestK8sCRValuesHoldTheirGrammar` | The values of this tool's own keys the CR writes bare -- `kubernetes.serviceAccount`, `storage.class`, the `customVolumeMount` claims and `service.loadBalancer.ipPool` (DNS-1123 subdomains), `placement.antiAffinityNamespaces` entries (DNS-1123 labels), and `service.loadBalancer.ip` (one IP address, or one IPv4 and one IPv6 joined by a comma, no zone) -- refuse a newline and a second document through both `Validate` and `LoadLight`, naming the key without the value, while the legal forms pass |
 | `TestOwnRuleHealthCheckVersionGate` | The built-in probe is refused for a tag older than 10.26 or one with no readable version, naming `<platform>.healthCheck` and its `.cmd`; an explicit cmd skips the gate; a disabled check passes on any tag |
@@ -947,7 +960,7 @@ scaling_test.go.
 
 | Test | What it covers |
 | --- | --- |
-| `TestCheckFilledNodeName` | A routername taken from the host name (`FillStandaloneNodeName`) is held to the node-name rule: one that keeps it passes; one that breaks it (upper case, underscore, space) is refused naming `redundancy.primary.name`, without the host name and without lower-casing; a name the file wrote, and an empty one, pass |
+| `TestCheckFilledNodeName` | A routername taken from the host name (`FillStandaloneNodeName`) is held to the node-name rule: one that keeps it passes; one that breaks it (upper case, underscore, space, a label starting or ending with '-', an empty label) is refused naming `redundancy.primary.name`, without the host name and without lower-casing; a name the file wrote, and an empty one, pass |
 
 ### light_test.go
 
@@ -956,7 +969,7 @@ scaling_test.go.
 | `TestPresentProblemsKeepTheValuesPresent` | The light check keeps the module's problems on the values a Config holds per platform (`kubernetes.cli` and `name`; `docker.compose`, `name` and `restart`; `podman.name` and `restart`) and drops the ones on empty values such as `image.name`; the full check finds more, and an unknown platform none |
 | `TestPresentReadsTheKeyPath` | `present` follows mappings and list indexes; a non-empty scalar, list or mapping is present, and an empty or null value, a missing key, a bad index or a path through a scalar is not |
 | `TestLoadLightRefusesAnInjectedPullPolicy` | A `kubernetes.imagePullPolicy` carrying a second manifest (a Namespace) is refused by the light load `broker remove` uses, naming the key and never showing the value |
-| `TestLoadLightHoldsThisToolsOwnValues` | The light load holds this tool's own values when present: `kubernetes.operator.namespace`, `updateStrategy`, a Service port name, `secrets.tls.existing`, `docker.ulimits.core`, an additional username on podman and a node name, each refused naming its key |
+| `TestLoadLightHoldsThisToolsOwnValues` | The light load holds this tool's own values when present: `kubernetes.operator.namespace`, `updateStrategy`, a Service port name, `secrets.tls.existing`, `docker.ulimits.core`, an additional username on podman, a node name (also the module's host-name rule), `<platform>.dataDir` with a `:` (the module's mount-source rule), `readOnlyRoot: true` and a `podAntiAffinity` beside the default spread, each refused naming its key |
 | `TestLoadLightRequiresAnAbsoluteDataDir` | The light load refuses a `docker.dataDir` of `-delete`, a relative one or the file system root, which `remove --delete-data` would hand to find |
 | `TestLoadLightHoldsTheNodeAffinityOperator` | The light load refuses a node-affinity operator outside the enum, required or preferred, naming the key without the value, since the CR writes it bare and the light remove pipes the CR into `kubectl delete`; an operator in the enum loads without the values `Validate` asks for |
 | `TestLoadLightLeavesAnUnsetVariableEmpty` | A `semp.adminPassEnv` naming an unset variable loads light with the field empty; `UnsetSecret` names the key, the admin and image-pull Secrets still count as built from `*Env` material, and the full load refuses the file |
@@ -1051,6 +1064,7 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestGenerateNoPromptWithoutOutIsHarmless` | `--no-prompt` answers the overwrite question, and with no `-o` there is no file and no question. Accepted rather than refused -- a script passing it unconditionally is not making a mistake worth an exit 2, and nothing is silently skipped |
 | `TestGenerateEmitsSecretsBeforeTheCR` | End to end through the command: the Namespace, then a Secret, then the CR. The ordering half of the generate consolidation on Kubernetes. Two commands used to print these and the operator applied them in the right order by hand; one command prints all three now, so the order is this tool's responsibility -- the Namespace before the namespaced objects, and a Secret before the CR that names it, or applying the stream to an empty cluster leaves the broker referencing something that does not exist yet |
 | `TestOperatorGenerateIsTheWholeInstallStream` | `operator generate` emits namespace -> regcred -> bundle, and the ORDER is what is pinned rather than the contents: the Secret is namespaced and its namespace only exists inside the bundle, so a stream that put it first would not apply to an empty cluster. With no pull secret configured there is simply no Secret document -- a deployable stream, not an error |
+| `TestContainerGenerateStopsOnARefusedArtifact` | A Config the module refuses at render makes the container render command return its problems on both engines |
 | `TestConfigStepsDoNotLeakSecrets` | Drives each `config apply`/`config disable` step individually against a container fixture carrying every optional value (server cert/key, a domain CA, a product key) and asserts none prints the private key material to stdout -- `config` does not aggregate these steps into a re-runnable ordering, so each needs its own direct coverage |
 | `TestConvertToStdout` | `convert` writes YAML to stdout and its warnings to stderr, so the artifact stays clean |
 | `TestConvertToFile` | `-o` writes the file, a second run refuses to clobber it, and `--no-prompt` answers the overwrite question. The converted file carries the source's secrets verbatim, which is why replacing one is worth confirming |
@@ -1441,7 +1455,7 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 ## internal/convert
 
 The legacy bash env -> YAML converter: a shell-assignment parser, the variable
-mapping, and the YAML emitter. 50 tests.
+mapping, and the YAML emitter. 51 tests.
 
 ### convert_test.go
 
@@ -1460,8 +1474,8 @@ mapping, and the YAML emitter. 50 tests.
 | `TestConvertK8sSecretNamesAreK8sOnly` | `IMAGEREPO_SECRET` and `SOLBK_SVR_SECRET` name Kubernetes Secret objects, so a container conversion drops each with a warning naming its `kubernetes.secrets.*.existing` home -- never the generic unmapped list -- and neither `existing` nor a `kubernetes:` section reaches the container YAML |
 | `TestConvertServicePorts` | `SOLBK_PORTS` entries `name=container[:service][/proto]` become `kubernetes.service.ports` entries: `name`, `port`, `targetPort` only when it differs, `protocol` upper-cased; a malformed entry is dropped by position, and the dash sits at the key's indent |
 | `TestConvertLoadBalancerAnnotations` | `SOLBK_LOADBALANCER_ANOTN` becomes the `kubernetes.service.annotations` map, written in key order, an entry with no key dropped by position; `loadBalancer.ip` and `ipPool` carry over |
-| `TestOperatorImageSplit` | `operatorImage` splits a reference into `registry`, `name` and `tag`: a registry is detected by a `.`, a `:` or `localhost` in the first part, a digest after `@` becomes the tag, and a reference with no tag warns |
-| `TestConvertOperatorImage` | The same split end to end under `kubernetes.operator.image`, with `SOLOP_CPU` and `SOLOP_MEM` landing under `operator.resources` |
+| `TestOperatorImageSplit` | `operatorImage` splits a reference into `registry`, `name` and `tag`: a registry is detected by a `.`, a `:` or `localhost` in the first part and warns (the operator has no registry key), a digest after `@` becomes the tag, and a reference with no tag warns |
+| `TestConvertOperatorImage` | The same split end to end: the name and tag land under `kubernetes.operator.image`, a registry is dropped with a warning and the output still loads strictly, with `SOLOP_CPU` and `SOLOP_MEM` landing under `operator.resources` |
 | `TestConvertContainerRuntime` | `CONTAINER_RUNTIME=docker` on docker gives `docker.cli: docker`; any other value, or docker on podman, is dropped with a warning naming the value and the platform key; an unset or matching value says nothing |
 | `TestConvertListsSitAtTheParentIndent` | Every list the converter writes -- `tls.cas`, the placement tolerations, a container's `network.ports` -- has its dashes at the parent key's indent, in block style |
 | `TestConvertContainer` | A container env file maps the node table, the flat container keys (`docker.name`, `runAs`, `dataDir`, `resources.cpuset`), network and spool scaling, emits none of the retired keys (`shmSize`, `ulimits.nofile`, `ulimits.memlock`) but carries `SOLBK_ULIMIT_CORE` into the live `ulimits.core`, and takes the tier's `cpuset` |
@@ -1485,6 +1499,7 @@ mapping, and the YAML emitter. 50 tests.
 | `TestConvertSpoolVariablesUnify` | Two legacy names for one key: the k8s bootstrap's `SOLBK_SCALING_MAXPOOL` and the container one's `SOLBK_SPOOL_MAXUSAGE` both map to `scaling.maxSpoolUsageMB`, each platform's own name wins when both are set, and the warning says which was used rather than picking in silence |
 | `TestConvertOffTierMaxConnWarns` | `SOLBK_SCALING_MAXCONN` was any integer and is now one of five tiers. An off-tier value is still written -- rewriting the operator's declared load would be worse than reporting it -- and `Convert` re-validating its own output is what surfaces it, so this needs no mapping code of its own |
 | `TestConvertBadBooleanWarns` | An unparseable boolean (`SOLOP_WATCH_SOLBK_NS`, which the bootstrap never enum-checked) warns and is not written |
+| `TestConvertWatchBrokerNamespace` | `SOLOP_WATCH_SOLBK_NS=false` lands under `kubernetes.operator.watchBrokerNamespace` (never the old `watchBrokerNs`) and the output decodes strictly with the switch off |
 | `TestGeneratedHeaderSanitisesSource` | A control character in the source name cannot end the header comment and inject document structure |
 | `TestConvertIncompleteEnvWarns` | A source env missing mandatory fields converts, but says the result is incomplete |
 | `TestConvertUnterminatedArray` | An array assignment with no closing paren is a hard error |
@@ -2329,7 +2344,7 @@ it, and that broker simply stopped reconciling.
 | Test | What it covers |
 | --- | --- |
 | `TestWatchFromContainersReadsEveryAllNamespacesSpelling` | The three ways of saying "watch everything" -- no `WATCH_NAMESPACE` entry, an empty value, a value that is only separators -- are ONE answer. Every caller either leaves an all-namespaces operator alone or refuses to narrow it, so collapsing them is what makes those callers correct |
-| `TestDesiredWatchAppendsTheBrokerNamespace` | The config half: the broker namespace is appended unless `watchBrokerNs: false`, entries are trimmed and de-duplicated, and the only route to "watch everything" from config takes saying so twice (no `watchNamespaces` AND `watchBrokerNs: false`) |
+| `TestDesiredWatchAppendsTheBrokerNamespace` | The config half: the broker namespace is appended unless `watchBrokerNamespace: false`, entries are trimmed and de-duplicated, and the only route to "watch everything" from config takes saying so twice (no `watchNamespaces` AND `watchBrokerNamespace: false`) |
 | `TestUnionWatchPreservesInstalledOrder` | Not cosmetic: the list becomes one env-var value on a pod template, so a reordered but equivalent list is a CHANGED template and rolls the operator pod for nothing. An unchanged set must render byte-identically |
 | `TestUnionWatchKeepsAnotherEnvFilesNamespace` | The point of the union as a scenario rather than set algebra: two env files, two namespaces, one operator -- deploying the second broker must not stop the first being reconciled |
 | `TestSubtractWatchEmptyRemainingMeansDelete` | The case the caller MUST NOT apply. An empty remainder is not "watch nothing"; an empty `WATCH_NAMESPACE` means watch EVERY namespace, so applying it as a removal would be a privilege escalation dressed as a teardown. The caller has to read empty as "delete the operator" |
@@ -2415,7 +2430,7 @@ instead of the first.
 | `TestValidateReadsDeploymentsOnce` | The fetch-once rule: the operator-install verdict and the version row want two different facts about the SAME operator Deployment, and each used to issue its own cluster-wide `get deployment --all-namespaces`, so every healthy `validate` paid for a full list twice. It asserts EXACTLY one, not at most one -- at most would also pass if the fetch stopped happening, so a report that silently skipped both rows would read as a successful optimisation. The verdict is ignored on purpose: against a fake that answers nothing some rows legitimately come back failed, and the call count is the same either way |
 | `TestValidateGroupsAndOrdersSections` | Pins the layout: sections render in the agreed order (Deployment, Operator, Broker, Credentials, Placement), the four leading rows (namespace, name, image, image pull) lead in order, and cpu/mem are never crammed into one compound row |
 | `TestValidateTagsEchoedConfigAsINFO` | Successor to `TestCheckDryRun`: config read back from the env file is tagged `[INFO]`, never `[ OK ]` (a report that tagged unverified config as OK would claim verification nobody did), and a preview reports every cluster-dependent check as `[SKIP]` |
-| `TestOperatorInstallVerdict` | Every answer of the operator-install verdict, read off a constructed operator Deployment: an unreadable Deployment is `unknown`; no operator, or one whose `WATCH_NAMESPACE` lacks the broker namespace, is `required` with `solace-util operator deploy`; with `watchBrokerNs: false` and the namespace missing from `watchNamespaces` the advice adds it there first; an operator in a namespace other than the resolved one says to set `kubernetes.operator.namespace` (a deploy would install a second operator); covered is `[ OK ] not required`, or `[WARN]` when the operator is stopped or lives elsewhere. When only the operator namespace could be read (`onlyNS`, the list refused), nothing there is `unknown` -- never "no operator is installed", since one elsewhere is invisible -- with both ways out named; found there, the verdict is the ordinary one |
+| `TestOperatorInstallVerdict` | Every answer of the operator-install verdict, read off a constructed operator Deployment: an unreadable Deployment is `unknown`; no operator, or one whose `WATCH_NAMESPACE` lacks the broker namespace, is `required` with `solace-util operator deploy`; with `watchBrokerNamespace: false` and the namespace missing from `watchNamespaces` the advice adds it there first; an operator in a namespace other than the resolved one says to set `kubernetes.operator.namespace` (a deploy would install a second operator); covered is `[ OK ] not required`, or `[WARN]` when the operator is stopped or lives elsewhere. When only the operator namespace could be read (`onlyNS`, the list refused), nothing there is `unknown` -- never "no operator is installed", since one elsewhere is invisible -- with both ways out named; found there, the verdict is the ordinary one |
 | `TestValidateUnderADeniedClusterWideListReadsTheOperatorNamespace` | `verifyRows` end to end for an identity that cannot list Deployments cluster-wide: the refused list is followed by the by-name read (exactly two Deployment reads), and the verdict and the running-version row come off what that read found -- the ordinary verdict when the operator is there, `unknown` (not "no operator is installed") when it is not |
 | `TestOperatorInstallVerdictShowsOnceInEveryView` | The verdict is in the Operator section of `validate` and `operator validate` and closes the Deployment section of `broker validate`, exactly once in each -- by the sections each scope renders, and end to end through the three entry points |
 | `TestValidateSparseConfigExplainsItself` | Successor to `TestCheckEnvSparseConfig`: an empty watch list explains itself as "watches ALL namespaces" rather than the reassuring opposite, unset TLS reads `(not configured)`, and an unset admin password with a named Secret reads as referenced, not missing |
@@ -2516,6 +2531,7 @@ instead of the first.
 | `TestDeleteBrokerNoPurgeIssuesNoPVCDeletes` | `purge=false` touches no PVCs at all -- only the CR delete runs, and the "PVCs kept" line is logged |
 | `TestDeleteBrokerLogsPVCOutcome` | DeleteBroker states which layer survived rather than leaving it to be inferred from the argv: `purge=false` logs "PVCs kept" naming `--delete-data`, with no per-PVC line; `purge=true` logs "deleting PVC \<name\>" for every role plus a final "PVCs deleted" |
 | `TestDeployBrokerKeepYAMLWriteError` | DeployBroker fails loud and never applies the manifest when writing .broker.yaml fails, instead of silently proceeding as if the file were saved |
+| `TestBrokerVerbsStopOnARefusedResource` | A resource name the shared module refuses stops deploy, remove and generate with the module's problems, and nothing is applied or deleted |
 | `TestDeployBrokerStopsOnPreflightFailure` | The preflight ordering guarantee: when `auth can-i` answers no, no manifest is written and no call follows the probe -- without this the probe would be decoration |
 | `TestDeleteBrokerProbesClaimsOnlyWhenPurging` | Both halves of the claim probe: a removal that will delete PersistentVolumeClaims asks permission to, and one that keeps them -- or purges with every node on a custom volume mount, which deletes none -- does not demand a permission it never uses |
 | `TestPreflightDeployAsksForEveryWriteUpFront` | `broker deploy`'s up-front preflight asks about every kind it will write -- create on the broker resource always, create on Secrets only when this env file builds one -- and issues nothing but probes, so an identity bound to `edit` but not to the broker resource is refused before its Secrets are applied. Writes only: `get` on the broker resource, which the read-back needs, is not probed |
@@ -2534,8 +2550,8 @@ instead of the first.
 
 | Test | What it covers |
 | --- | --- |
-| `TestWatchNamespace` | `WATCH_NAMESPACE` joins: broker namespace appended by default, onto a configured list, or omitted when disabled -- plus the dedupe half, since a list that already named the broker namespace (the common case, `watchBrokerNs` defaults on) listed it twice in the report and the applied Deployment. Entries are trimmed, empties and trailing commas dropped, repeats inside the list collapsed, first occurrence winning. controller-runtime's map-keyed cache hid the repeat at runtime, so only these cases can catch a regression |
-| `TestOperatorImage` | The registry-prefix rule now shared by `RenderOperator` and `CheckEnv`: prefixed when `image.registry` is set, raw when it is not. Its own test rather than only being reached through the 119 KB bundle render, because the report and the apply drifted for exactly as long as each owned a copy. Also covers the operator's own `kubernetes.operator.image.registry`, a sha256 digest joined with `@`, and equality with `config.Config.OperatorImage` |
+| `TestWatchNamespace` | `WATCH_NAMESPACE` joins: broker namespace appended by default, onto a configured list, or omitted when disabled -- plus the dedupe half, since a list that already named the broker namespace (the common case, `watchBrokerNamespace` defaults on) listed it twice in the report and the applied Deployment. Entries are trimmed, empties and trailing commas dropped, repeats inside the list collapsed, first occurrence winning. controller-runtime's map-keyed cache hid the repeat at runtime, so only these cases can catch a regression |
+| `TestOperatorImage` | The registry-prefix rule now shared by `RenderOperator` and `CheckEnv`: prefixed when `image.registry` is set, raw when it is not. Its own test rather than only being reached through the 119 KB bundle render, because the report and the apply drifted for exactly as long as each owned a copy. Also covers a sha256 digest joined with `@` behind `image.registry` (the operator has no registry of its own), and equality with `config.Config.OperatorImage` |
 | `TestRenderOperatorSubstitutions` | Every substitution point lands (namespace, watch list, image with/without registry prefix, resources, pull-secret reference) and no template marker survives -- and the bundle carries no `.dockerconfigjson`, since the reference is a name and the Secret is its own artifact. The "no pull secret" subtest now clears `image.user`/`image.pass` alongside the name, since the sample fixture also supplies credentials and the gate moved to them |
 | `TestRenderOperatorPullSecretGatesOnCredentials` | The state that had no coverage before `ManagesImagePullSecret` existed: `kubernetes.secrets.imagePull.existing` NAMES a Secret, but with no `image.user`/`image.pass` behind it that is the operator's own bring-your-own case -- the broker CR can still reference such a Secret (`render.BrokerCR`), but the operator bundle can only ever reference its OWN fixed-name regcred, and there are no credentials here to build one from, so the block must stay omitted exactly as if no name had been configured at all |
 | `TestRenderOperatorHonoursThePassedWatchList` | Why the watch list is a PARAMETER rather than something RenderOperator derives. `operator deploy` reconciles this env file against what is installed and applies the UNION, which cannot be recovered from config -- a renderer that recomputed it would discard the union and re-narrow the operator on every deploy. The list passed is deliberately unrelated to the config, so the test fails if the parameter is ignored |
@@ -2714,6 +2730,8 @@ AGE column is reproducible.
 | `TestGenSecretsIncludesTheAdditionalUsers` | The stream `broker deploy` applies and `broker generate` prints carries the Secret, and omits it entirely when no users are configured |
 | `TestDockerRegistrySecretEmptyName` | Pins the defence-in-depth guard inside `dockerRegistrySecret`, reachable through a different path than before: clearing `kubernetes.secrets.imagePull.existing` alone no longer gets here, since the sample fixture also supplies credentials and `ImagePullSecretName` falls through to the derived default. With neither a configured name nor credentials, `ImagePullSecretName` itself returns `""`, and this guard is what turns that into a build error instead of a Secret manifest with an empty name |
 | `TestDockerRegistrySecretDerivesTheDefaultName` | The state this function had no coverage for before `ImagePullSecretName` existed: credentials present, whatever the old `kubernetes.imagePullSecret` says, the Secret is still built -- under `<kubernetes.name>-image-pull` rather than failing or silently naming nothing |
+| `TestOperatorRegcredIsKeyedByTheImageRegistry` | The operator's `regcred` carries the `image.*` account under the `auths` key `image.registry` names, or Docker Hub's key when it is empty, in the operator namespace, with no label and no annotation (unowned) and the password only encoded |
+| `TestSecretBuildersReturnTheModulesProblems` | A Secret the module refuses (a missing namespace) is an error naming the Secret and carrying no secret value |
 
 ### transport_test.go
 
@@ -2742,7 +2760,7 @@ host rlimit ceilings every engine is bounded by. The engine commands are built b
 shared module's `containercli` (and `containercli/inspect`, `podman`), whose tests carry
 the argv and decode pins; these pin what the manager makes of them -- above all the
 redeploy order, compare then ask then write.
-208 tests across 8 files.
+213 tests across 9 files.
 
 ### runtime_test.go
 
@@ -2774,7 +2792,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | Test | What it covers |
 | --- | --- |
 | `TestManagerCheckDryRun` | Preflight report for docker/podman x HA/standalone: title, mode line, runtime version probe, dry-run skip note |
-| `TestCheckEnvReportsTheEngineRows` | The engine rows of the check report: the run user from `<platform>.runAs`, host or bridge (an empty `network.mode` is bridge), the podman row with no `podman.baseDir`, and the docker row naming `compose=` and the guarded compose command (default, with a context, standalone) or `(refused)` |
+| `TestCheckEnvReportsTheEngineRows` | The engine rows of the check report: the run user from `<platform>.runAs`, the network word as stated (an empty `network.mode` is the sink's default network, shown as `default`), the podman row with no `podman.baseDir`, and the docker row naming `compose=` and the guarded compose command (default, with a context, standalone) or `(refused)` |
 | `TestManagerCheckDNSFailsLoudInHA` | An unresolvable redundancy host fails the check and is named |
 | `TestManagerCheckStandaloneDNSWarnsOnly` | Standalone tolerates an unresolved name |
 | `TestManagerPrepHostRootlessUsesUnshareChown` | Rootless podman chowns via `podman unshare`, once the whole host-readiness block ahead of it has passed (`healthyRootlessOut`, rootless_test.go), and the `chmod 775` runs in the SAME namespace and lands before that chown -- asserted by call position, plus an anti-assertion that no bare host-side chmod is issued, which on a re-deploy would be refused because the directory already belongs to the subuid |
@@ -2811,7 +2829,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret` | A `tls.certPassphraseEnv` whose variable the shell does not hold still names `<name>-tls-passphrase`, so `Delete` removes the secret `deploy` created |
 | `TestManagerDeletePodmanRemovesSecrets` | Delete removes every secret `createPodmanSecrets` loaded into podman's own store (the same `render.ContainerSecrets` list), so they no longer outlive a `broker remove --delete-data`; a failing credential removal warns rather than failing a teardown that otherwise succeeded (the certificate is the exception, `TestCertSecretRemovalFailureIsFatal`) |
 | `TestManagerDeletePodmanPurgeRootless` | Rootless purge EMPTIES the data dir through `podman unshare find -mindepth 1 -delete` -- the contents belong to a subuid, so clearing them needs the namespace the chown used -- and asserts no `rm -rf` of the directory itself |
-| `TestManagerDeleteDockerComposeDown` | Delete runs `compose -f - --project-directory . down` with the file rendered now on stdin (no file on disk to find) and the secrets defined in the environment, as `RunEnv` |
+| `TestManagerDeleteDockerComposeDown` | Delete runs `compose -f - --project-directory . down` with the teardown file on stdin (no file on disk to find): it names the project and the one service and declares nothing, so `down` interpolates nothing, needs no secret defined, and the compose child gets no environment |
 | `TestManagerDeleteDockerPurgeClearsDataDir` | Delete runs `compose down` and, with purge, EMPTIES the data dir with `find -mindepth 1 -delete` -- asserting both that the contents go and that no `rm` removes the directory, which would throw away the ownership and mode prep established |
 | `TestManagerDeletePurgeRefusesUnsafeDataDir` | `Delete` with purge refuses a relative, `-delete`, empty or file-system-root `docker.dataDir` before any `find` runs, naming the key |
 | `TestManagerDeleteDockerNeedsNoComposeFile` | No compose file is looked for any more and there is no stop/rm fallback: Delete is `compose down` with the file rendered now on stdin, and no stop/rm |
@@ -3046,6 +3064,20 @@ previewability.
 | `TestDryRunNeedsNoCertificateOnDisk` | The previewability guarantee one level up from the pre-shared key's: a preview works before any certificate exists, echoes the store write labelled with the `(preview)` placeholder rather than a digest, never probes the store, and writes nothing |
 | `TestSolaceRowsRefusesAnEngineReturnedNameBackIntoArgv` | Closes a round trip that had no check: the names come out of `<runtime> ps` on this host, not from the env file, and `StatusAll` puts each straight back into an `inspect` argv. A row whose name fails `containercli.ValidName` is still SHOWN -- it is a real container and hiding it would be worse -- but its name is not returned, so nothing further runs against it, and the skip is stated |
 
+### extrahosts_test.go
+
+The podman floor `extraHosts` meets: the unit's `AddHost=` key needs podman 5.3, and the docker
+compose file takes `extra_hosts` on any release.
+
+| Test | What it covers |
+| --- | --- |
+| `TestExtraHostsBelowThePodmanFloor` | A podman older than 5.3 cannot load the `AddHost=` key a unit writes for `extraHosts`: validating, that is an error that ends with what to do ("or remove extraHosts"); on a deploy it is a warning and the deploy goes on, since the host's podman may carry the key back-ported |
+| `TestExtraHostsAtOrAboveThePodmanFloor` | Podman 5.3 and later pass without a word |
+| `TestExtraHostsWithAnUnreadablePodmanVersion` | A version that cannot be read, or a probe that fails, is a warning in both modes and never an error, since `validate` may run on a machine that is not the deploy host |
+| `TestExtraHostsFloorAsksOnlyWhenItMatters` | No probe runs without `extraHosts`, on docker (whose compose file takes `extra_hosts` on any release), or under the Echo runner |
+| `TestCheckHoldsExtraHostsToThePodmanFloor` | The floor is part of `Check`, so `validate` fails on a podman below 5.3 when `extraHosts` is stated |
+| `TestDeployStopsOnARefusedArtifact` | A description the module refuses at render stops the deploy on docker and podman with its problems, before anything is started |
+
 ---
 
 ## internal/engine
@@ -3084,8 +3116,12 @@ decided by the CLI, in one place.
 
 ## internal/render
 
-Manifest and unit-file rendering, guarded by committed goldens, plus the server
-certificate's delivery on both engines. 57 tests across 2 files.
+Manifest and unit-file rendering through the shared module's renderers (`compose.File`,
+`quadlet.Unit`, `kubernetes.Custom`), guarded by committed goldens, plus the ownership
+identity and the server certificate's delivery on both engines. `render.go` carries the
+renderers' entry points, `container.go` builds the compose and quadlet description,
+`brokercr.go` the broker resource and `owner.go` the identity and the printed problem list.
+74 tests across 5 files.
 
 ### render_test.go
 
@@ -3098,14 +3134,14 @@ certificate's delivery on both engines. 57 tests across 2 files.
 | `TestContainerSecretsNameAnUnresolvedPassphrase` | `tls.certPassphraseEnv` alone, its value empty as a light load leaves it, still lists the passphrase secret by name with no value, so remove deletes it; with neither key there is none |
 | `TestContainerSecretNamesAreHostScoped` | The de-confliction: the host-side name is `<docker.name>-<suffix>` (or `<podman.name>`) (the default name keeps the historical `solace-admin-password`), the in-container target and path never carry that prefix, and `EnvVar` maps `.`/`-` to `_` and prefixes a leading digit so the name stays exportable. Podman's certificate secret, which holds the private key, follows the same scheme: one name on every render of one file, and distinct names for two container names on one host |
 | `TestAdditionalUsersReachBothHalves` | An extra user's password becomes a per-host secret named after it (`ConfigKey` naming the env-file key), while its access level and `*filepath` pointer ride the env pairs and the password does not |
-| `TestQuadletHealthCmdEscapesPercent` | systemd expands %-specifiers in every unit assignment, not just the quoted `Environment=` ones, so a percent-encoded character in a probe URL is doubled or the line is dropped and the health check silently disabled. Quotes and backslashes stay untouched there (the value is unquoted and podman splits it itself), and compose keeps the percent literal since it has no specifier expansion |
-| `TestHealthCmdDefaultsToReadiness` | An enabled block with no cmd polls `/health-check/readiness` on 5550, and an explicit cmd wins |
+| `TestQuadletHealthCmdEscapesPercent` | systemd expands %-specifiers in every unit assignment, so a percent-encoded character in a probe URL (`%` is not a shell character, so it passes the module's quadlet rule) is doubled or the line is dropped and the health check silently disabled; compose keeps the percent literal since it has no specifier expansion |
+| `TestQuadletHealthCmdRefusesAShellToken` | A podman probe token holding whitespace or a shell character (`&`, `?`) is refused at load naming `podman.healthCheck`, and the quadlet render stops too, because the unit carries the probe as one command line podman may give to a shell; docker takes the list as it is |
 | `TestSecretPreflight` | The precondition `broker deploy` and `broker generate` share: an empty secret value is refused up front, naming the field. Standalone needs no PSK, so an empty one is fine there |
 | `TestServicePortsRenderAsTheCRWritesThem` | `kubernetes.service.ports` entries reach the CR as `containerPort` (the `targetPort`, or `port` when it is 0), `servicePort` (the `port`) and `protocol` (TCP when empty) |
 | `TestServiceTypeDefaultsToLoadBalancer` | An empty `kubernetes.service.type` renders `LoadBalancer`; `NodePort` and `ClusterIP` are emitted as stated |
 | `TestServiceAnnotationsAreSortedAndQuotedAfterTheMetalLBKeys` | The MetalLB keys come first, then the `kubernetes.service.annotations` map sorted by key with both halves quoted; with neither, no `annotations` key is written |
-| `TestSecurityIdsWrittenAsDefaultAreOmitted` | An id written as the word `default` never reaches the CR: a block holding only `default` ids is not opened, and a stated id beside a `default` one keeps only its own line |
-| `TestEmptyNetworkModeRendersBridge` | An empty `network.mode` -- no longer defaulted -- gives no host-network token in the compose file or the quadlet unit |
+| `TestSecurityIdsWrittenAsDefaultAreOmitted` | An id written as the word `default` asks for none (the cluster assigns the ids, as OpenShift does), so it never reaches the CR and a block whose ids are `default` is not opened; a pair with one id stated and the other `default` also writes no block, since the module refuses a half pair; a pair of stated ids is written as stated |
+| `TestEmptyNetworkModeRendersTheDefaultNetwork` | An empty `network.mode` -- not defaulted -- is the sink's own default network, the project network on compose and `private` on the quadlet unit, and never host |
 | `TestParseToleration` | Toleration Equal (`key=value:effect`) and Exists (`key:effect`) forms |
 | `TestScalingReachesContainersAsEnv` | Every scaling knob reaches docker and podman as a container environment variable, carrying the env file's values, including an explicit `0`, which is a real setting rather than an absent one. `max-dmr-links` -- the CR's hyphenated spelling -- must never appear there; the container gets `max_dmr_links` instead, since a systemd `Environment=` name cannot carry a hyphen |
 | `TestScalingReachesK8sAsSpecOnly` | The other half of the delivery split: on k8s the same settings are CR fields under `spec.systemScaling` and never pod environment variables. `max-dmr-links` is the one setting whose CR spelling differs from what reaches the container (`max_dmr_links`); the retired camelCase `maxSpoolUsage:` must no longer appear now that the CR uses the same `messagespool_maxspoolusage` name the containers always have |
@@ -3127,19 +3163,63 @@ certificate's delivery on both engines. 57 tests across 2 files.
 | `TestAdminCredentialsSecretFollowsTheStates` | The CR's half of `AdminSecretName`: a password with no name puts the derived `<kubernetes.name>-admin` on the admin, monitor and pre-shared-key fields; a name with no password references it and writes neither the monitor nor the key field, even for a Config built in code that carries them, since only a Secret this tool builds carries those entries; neither writes no admin field at all, so the operator generates its own |
 | `TestSecretTargetsAreAbsolutePaths` | The guard for the silent half of the secrets-directory move. Both engines resolve a BARE `target=`/`target:` under their own `/run/secrets`, so if `Target` ever went back to returning just the setting name the file would be created, the container would start, and the broker would look under `secretMount` and find nothing -- with no error from the engine, the tool, or the broker's own startup. Every credential sits under `secretMount`; the certificate, a secret on podman too now, is held to `certMount` instead -- and the writers are held to the same rule: every compose file and quadlet unit from `containerArtifacts` goes through `artifacttest.AssertSecretTargets`, which refuses a short-syntax or relative target in any shape |
 | `TestSecretsAndCertDoNotNest` | No secret's file can collide with the server certificate's mount, which is the hazard the old layout carried: the cert lived INSIDE the secrets directory, so a setting named `tls.crt` would have been the same path. They are separate trees now, and this asserts it rather than trusting it, skipping the certificate secret itself |
-| `TestComposeProjectIsDeclaredNotDerived` | With no top-level `name:`, compose takes the project name from the basename of the directory holding the file -- so it changes when the artifact is generated elsewhere or the directory is renamed, and the previous project's containers, network and volumes become orphans `down` no longer finds |
-| `TestComposeProjectFoldsToComposesGrammar` | Compose's project-name grammar is narrower than the container-name grammar config enforces: it lowercases and admits only `_` and `-`, while `My.Broker` is a container name both engines accept. Folding is the right trade -- refusing a perfectly good container name over a compose spelling rule would not be |
+| `TestComposeProjectIsDeclaredNotDerived` | With no top-level `name:`, compose takes the project name from the basename of the directory holding the file -- so it changes when the artifact is generated elsewhere or the directory is renamed, and the previous project's containers, network and volumes become orphans `down` no longer finds. The file declares `docker.projectName` (`solace-event-brokers` unless the env file names another), the same for every container name on the host, so it no longer follows `docker.name` |
 | `TestUnresolvedTierOmitsLimits` | The renderers' fail-safe branch, in two halves. A `Config` built in code -- what the executors are handed -- carries no tier, so the TIER-DERIVED caps must be omitted rather than emitted empty, which the engines and the CRD would reject; and the HARDCODED limits (`shm_size`/`ShmSize=`, the nofile pair, the `[Service]` limits) are not tier-derived and must still be there |
 | `TestArtifactsStateTheirPrivilegePosture` | Rules 1 and 2 of [container-security.md](container-security.md), emitted rather than inherited (rule 7), over every rendered shape -- primary, backup, monitor, standalone, the opt-in health check, bridge networking with ports and the host-networking opt-in on both engines, plus the rootful unit (every other shape renders the sample's rootless default), from the shared `containerArtifacts` helper. The checks are the shared module's, `artifacttest.AssertComposePosture` and `artifacttest.AssertQuadletPosture`. Each compose file carries `compose.Posture` exactly once at service indent (`privileged: false`, `cap_drop:` listing `ALL`, `security_opt:` naming `no-new-privileges=true`) and never the deprecated `:` spelling dockerd warns about on every create. Each quadlet carries each `quadlet.Posture` line (`NoNewPrivileges=true`, `DropCapability=all`) exactly once, and the check is POSITIONAL: each line must sit inside `[Container]` -- `[Service]` has a same-named `NoNewPrivileges=` that would bind the podman process instead of the container and break rootless podman's setuid id-mapping helpers, and `DropCapability=` means nothing outside `[Container]` -- so a unit carrying one in the wrong section would pass a plain `Contains` |
 | `TestArtifactsCarryNoWideningTokens` | The negative half of rule 7, and the half that survives a refactor: none of rule 1's widening tokens -- `artifacttest.Widening()`, the shared module's union list, which the document's audit greps follow -- appears in any rendered compose file or quadlet unit, across the same shapes (`artifacttest.AssertAbsent`, which drops spaces, tabs and quotes before matching and matches inside a longer word), so a `PodmanArgs=--privileged` added for one role or a key only bridge mode writes still fails. Every shape the helper renders was checked for an accidental match and has none. Host networking is not in the list, being the one permitted widening (`TestHostNetworkingIsOptIn`). It first refuses to run on fewer shapes than expected, since an empty render list would make every assertion pass |
-| `TestHostNetworkingIsOptIn` | Host networking is rule 1's one permitted widening, and only on request: every `containerArtifacts` shape that does not set `network.mode` renders the default bridge and carries neither `network_mode: host` nor `Network=host` (`artifacttest.HostNetwork()` through `artifacttest.AssertAbsent`), while the shape that asks for host carries its own engine's token exactly once. It is the rule a changed default would break without failing a golden that happened to pin host |
+| `TestHostNetworkingIsOptIn` | Host networking is rule 1's one permitted widening, and only on request: every `containerArtifacts` shape that does not set `network.mode` states the sink's default network (the project network on compose, `private` on quadlet), the shape that sets host states host and the one that sets bridge states bridge, and each artifact states exactly one network (`artifacttest.AssertNetwork`). It is the rule a changed default would break without failing a golden that happened to pin host |
 | `TestBridgePublishesOnlyTheListedPorts` | `network.ports` is passed through, never defaulted: bridge with no list writes no `PublishPort=` line and no bare `ports:` key (which compose would read as a null), and a listed range and an address-bound entry with a protocol reach both artifacts exactly as written, in order |
 | `TestBridgePublishesABarePortOnBothSides` | Bare entries (`8080`, `8300-8302`, `55555/udp`) and `[::1]:1943:1943/tcp` are written with both sides on compose and quadlet, protocol kept and IPv6 in brackets |
-| `TestPublishedPortWritesARefusedEntryAsItStands` | An entry the module refuses comes back from `publishedPort` unchanged, for the engine to refuse |
-| `TestReadOnlyRootFilesystemIsNeverRendered` | A read-only root is not supported (container-security.md, rule 6), and `kubernetes.containerSecurity.readOnlyRootFilesystem` is now an unknown key (the config tests refuse it): the CR's `brokerContainerSecurity` block carries the ids only, and no compose file or quadlet unit asks for a read-only root, as `read_only:`, `ReadOnly=` or `--read-only` |
-| `TestQuadletKeysAreWithinTheFloor` | Quadlet refuses a unit carrying a key it does not know, so every `[Container]` key is a version floor -- the way `Memory=` (podman 5.5) broke 4.7-5.4 hosts before the memory cap moved to `PodmanArgs=--memory=`. Every key emitted across the shapes that add keys (health check, bridge ports, host networking, TLS, HA, rootful, the monitor) goes through `artifacttest.AssertQuadletKeys` at the documented 4.7 floor, which holds it to the shared module's release table (read from podman's tagged source); an unknown key fails too, and the fixture must actually reach the keys it covers |
+| `TestReadOnlyRootFilesystemIsNeverRendered` | A read-only root is not supported (container-security.md, rule 6), and `kubernetes.containerSecurity.readOnlyRootFilesystem` is an unknown key (the config tests refuse it): the CR's `brokerContainerSecurity` block carries the ids only -- the pair as stated, or the operator's own pair when none is stated -- and no compose file or quadlet unit asks for a read-only root, as `read_only:`, `ReadOnly=` or `--read-only` |
+| `TestQuadletKeysAreWithinTheFloor` | Quadlet refuses a unit carrying a key it does not know, so every `[Container]` key is a version floor -- the way `Memory=` (podman 5.5) broke 4.7-5.4 hosts before the memory cap moved to `PodmanArgs=--memory=`. Every key emitted across the shapes that add keys (health check, bridge ports, host networking, TLS, HA, rootful, the monitor) goes through `artifacttest.AssertQuadletKeys` against the release table at or below the documented floor; a key missing from the table fails too. `AddHost=` (podman 5.3) is above that floor and is written only for `extraHosts`, which `TestExtraHostsReachBothEngines` pins |
 | `TestBrokerCRQuotesTheImageReference` | A tag such as `10.10` is legal and, bare, a YAML float kubectl would send as 10.1. The CR is parsed back and `spec.image.tag` and the registry-prefixed `spec.image.repository` must both come out as the exact strings configured |
 | `TestBrokerCRStatesRedundancyEitherWay` | `spec.redundancy` is written on every CR as a bare YAML boolean, so a standalone broker says `false` rather than leaving the operator to default it, and an HA one `true`. The sample is HA, so this is the only rendering of a standalone CR |
+
+### container_test.go
+
+The container artifacts through the shared module's `compose.File` and `quadlet.Unit`: what each
+key of the env file becomes, the ownership labels, the teardown file and the module's refusals
+as one list.
+
+| Test | What it covers |
+| --- | --- |
+| `TestEveryNetworkWordIsWritten` | `network.mode` is written as the word the env file states on both engines -- the sink's own words (compose: `bridge`, `host`, `none`; quadlet: `private`, `bridge`, `pasta`, `slirp4netns`, `host`, `none`) -- and each artifact states exactly one network; an empty mode is the project network on compose and `private` on quadlet |
+| `TestHostAndNoneRefusePorts` | A ports list beside a `host` or `none` network, which publish no port, stops the compose and quadlet render with the module's problem naming `<platform>.network.ports`, so no artifact quietly drops the ports |
+| `TestExtraHostsReachBothEngines` | The top-level `extraHosts` list is `extra_hosts` on docker and `AddHost=` on podman, one entry per host name, and a unit without the list carries no `AddHost=`, so it loads on the podman 4.7 floor |
+| `TestRestartAndPullPolicyTakeEffect` | `docker.restart` and `podman.restart`, and `imagePullPolicy` on both, are written as the env file states them, and an unset file gets the defaults (`always`, `missing`) |
+| `TestContainerArtifactsCarryOwnership` | The module's five ownership labels lead every compose file and quadlet unit, with the container name as the instance, and the deploy digest label is the last label on both sinks |
+| `TestComposeTeardownNamesOnlyTheProjectAndTheService` | A docker remove needs the project and the one service by name and nothing else: the teardown file declares no secret, no volume and no network, and is built from `docker.projectName` and `docker.name` alone |
+| `TestComposeTeardownRefusesWhatItCannotName` | A project or container name compose would refuse is reported, and nothing is written |
+| `TestRenderersReturnTheModulesProblemsAsOneList` | A container name the module refuses stops the compose file and the quadlet unit with the module's problems, one line each, and no partial artifact comes back |
+| `TestContainerSpecNamesTheKeyOfABadPort` | A port the module's grammar refuses (only a Config built in code gets there) is reported under the env-file key of its place in the list, beside the file's other problems |
+| `TestUnstatedRunAsIsLeftToTheImage` | `runAs: default` asks for the image's own user, so no user is written on compose, and a stated one is written as stated |
+| `TestACoreLimitTheModuleCannotReadIsReported` | A `ulimits.core` that is not a limit is reported under `<platform>.ulimits.core` by both renderers, and nothing is rendered |
+| `TestARefusedNodeStopsTheRender` | A host name the module's render refuses, though the shared keys pass its check, comes back as the module's problems from both renderers |
+
+### brokercr_test.go
+
+The broker custom resource through `kubernetes.Custom`: the security ids, the spread term, the
+ownership labels and annotations, and the name-only form a remove uses.
+
+| Test | What it covers |
+| --- | --- |
+| `TestUnsetSecurityIdsAreFilled` | An env file that states no id gets the operator's own pair, `1000001` and `1000002`, in both blocks, so the artifact states what the pods run as; the word `default` on a pair writes no block (`TestSecurityIdsWrittenAsDefaultAreOmitted`) |
+| `TestSpreadSetsTheBuiltInAntiAffinityTerm` | `kubernetes.placement.spread` `none` writes no term, `preferred` (the default) a preferred term with the weight, and `required` a required term with none; both name the broker label and the namespaces the file holds |
+| `TestSpreadNoneKeepsTheConfiguredTerms` | With spread `none` the env file's own pod anti-affinity terms are the only ones written, and the `nodeAssignment` block still appears for them |
+| `TestBrokerCRCarriesOwnership` | The CR carries the module's ownership labels with `kubernetes.name` as the instance, the lib annotation, and the tool's version annotation when the command line stamped one; the version is left out when none was |
+| `TestBrokerRefsNamesTheResourceAlone` | A delete is the resource by kind, name and namespace, with none of the keys of its spec |
+| `TestBrokerCRReturnsTheModulesProblems` | A resource name the module refuses stops the render with the problems as one list, and nothing is written |
+| `TestSecurityIdNodeIsANumberWhenItCanBe` | An id that is a plain number is written as one; anything else (only a Config built in code gets here) is written as text for the cluster to refuse, never dropped |
+| `TestBrokerCRDefaults` | An unset pull policy is `IfNotPresent`, a node selector entry with no colon is a key with an empty value, and a role with nothing to say is written as its name alone |
+
+### owner_test.go
+
+The identity every artifact carries and the way the module's refusals are printed.
+
+| Test | What it covers |
+| --- | --- |
+| `TestOwnerIsTheToolsIdentity` | The five ownership values every artifact carries, and the tool's version cleaned to the label grammar the annotation needs |
+| `TestProblemsPrintsOneLinePerProblem` | The module's joined errors become one header naming the artifact and the count, then one indented line each; nil stays nil, a single error is "1 problem", and the cause chain stays reachable for `errors.As` |
 
 ### servercert_test.go
 

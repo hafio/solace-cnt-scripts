@@ -144,12 +144,15 @@ diff broker.cli.yaml broker.yaml
 solace-util broker generate -e env.yaml --platform docker    # or podman: must load
 ```
 
-Both diffs must be empty, using literal secrets and the certificate files picked in the TLS
-section. Run it for the form's defaults (no service ports, so neither CR carries `ports:`); an
-explicit port list with a service port that differs from its container port and a `/UDP`
-entry; HA with TLS files, registry credentials, additional
-users, a monitor password and a PSK; existing claims with pod metadata and node and pod
-affinity; replication with each kind of `via`; and a rootless podman file.
+Both diffs must be empty, using literal secrets and the certificate files picked in the TLS section,
+except that the page cannot know two build-stamped annotation values: it writes
+`deploy.solace.com/lib` as `go-deploy-devel` and no `deploy.solace.com/version` line, so a released
+binary's output differs from the page's on those lines alone (the page ports `render.Owner`, the CR
+and the Secrets as the shared module writes them). Run it for the form's defaults (no service ports,
+so neither CR carries `ports:`); an explicit port list with a service port that differs from its
+container port and a `/UDP` entry; HA with TLS files, registry credentials, additional users, a
+monitor password and a PSK; existing claims with pod metadata and node and pod affinity; replication
+with each kind of `via`; and a rootless podman file.
 
 ## Tests
 
@@ -196,7 +199,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | `main.go` | Entry point (`cli.Execute()`). |
 | `internal/config` | Env-file schema, loading, defaults, validation, role helpers. The keys shared with solmq-conn-util are the module's `envblock` types, inlined; see [The env file in code](#the-env-file-in-code). |
 | `internal/engine` | Wiring over the shared `runner` package: the `--verbose` announcer, `NoEnv` (every holder but compose refuses child environment), `IsEcho`, and the stream helpers `Run`, `Output` and `Interactive`. Exec, echo and quoting are the shared module's. |
-| `internal/render` | Templating for the broker CR, operator bundle, compose/run/quadlet artifacts. The shared pieces (scalar quoting and escaping, the privilege posture, secret wiring) come from the module's `containerart` packages; the artifacts are checked with `containerart/artifacttest`. |
+| `internal/render` | The broker CR, the compose file and the quadlet unit, each described here and written by the module's `kubernetes.Custom`, `compose.File` and `quadlet.Unit` (`brokercr.go`, `container.go`; `render.go` holds the entry points and the broker's env pairs and secrets). `owner.go` is the ownership identity every artifact carries and `Problems`, which prints the module's refusals as one list. The artifacts are checked with `containerart/artifacttest`. |
 | `internal/broker` | Platform-agnostic config/verify operations over an injected transport. |
 | `internal/k8s` | Kubernetes cluster/operator operations and the kubectl transport. |
 | `internal/container` | Docker/Podman host operations (Manager) and the node-local `<runtime> exec`/`cp` transport. Its engine commands (info, compose on stdin, lifecycle, listing, exec, upload, logs) come from the module's `containercli`, container reads from `containercli/inspect`, and secret labels from `podman`; the Manager compares, asks, then writes (`deployPodman`, `deployDocker`). |

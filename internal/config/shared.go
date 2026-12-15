@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -118,16 +119,39 @@ func problemsError(ps []envblock.Problem) error {
 	return errors.New(strings.Join(lines, "\n"))
 }
 
-// refuseUnappliable refuses, on every command, a key this tool takes and applies on
-// another platform but cannot apply on p ("Refuse what cannot be applied"): extraHosts on
-// Kubernetes, where the operator's PubSubPlusEventBroker resource has no field for host
-// entries. Never dropped silently, never only a warning.
+// refuseUnappliable refuses, on every command, a key this tool takes and cannot apply as
+// written on p ("Refuse what cannot be applied"): extraHosts on Kubernetes, where the
+// operator's PubSubPlusEventBroker resource has no field for host entries; readOnlyRoot
+// true on docker and podman, since this tool supports no read-only root file system; and
+// kubernetes.placement.podAntiAffinity beside a spread other than none, since the spread is
+// the built-in anti-affinity term and the two would state the same placement twice (E14).
+// Never dropped silently, never only a warning.
 func (c *Config) refuseUnappliable(p Platform) error {
-	if p == K8s && len(c.ExtraHosts) > 0 {
+	switch {
+	case p == K8s && len(c.ExtraHosts) > 0:
 		return errors.New("extraHosts cannot be applied on Kubernetes: the operator's PubSubPlusEventBroker " +
 			"resource has no field for host entries, so the broker pods would never get them. Remove extraHosts " +
 			"from this env file, or resolve those names in the cluster's DNS instead; docker and podman write " +
 			"the entries to the container's /etc/hosts")
+	case p.IsContainer() && c.readOnlyRoot(p):
+		return fmt.Errorf("%s.readOnlyRoot is true, which this tool cannot apply: it supports no read-only "+
+			"root file system (the broker writes under its own directories). Remove the key or set it to "+
+			"false", platformKey(p))
+	case p == K8s && len(c.K8s.Placement.PodAntiAffinity) > 0 && c.K8s.Placement.Spread != "none":
+		return errors.New("kubernetes.placement.podAntiAffinity cannot be applied beside " +
+			"kubernetes.placement.spread, which is not none (its default is preferred): the spread is the " +
+			"built-in anti-affinity term, and the CR would carry both. Set kubernetes.placement.spread to none " +
+			"to state the terms yourself, or remove kubernetes.placement.podAntiAffinity")
 	}
 	return nil
+}
+
+// readOnlyRoot reports whether the env file states readOnlyRoot: true for the container
+// platform p.
+func (c *Config) readOnlyRoot(p Platform) bool {
+	ro := c.Docker.ReadOnlyRoot
+	if p == Podman {
+		ro = c.Podman.ReadOnlyRoot
+	}
+	return ro != nil && *ro
 }

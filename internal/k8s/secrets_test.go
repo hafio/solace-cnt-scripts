@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+
 	"solace/internal/config"
 	"solace/internal/render"
 )
@@ -205,7 +207,7 @@ func TestAdminSecretUnderTheDerivedName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminSecret: %v", err)
 	}
-	if !bytes.Contains(got, []byte("name: dev-broker-admin\n")) {
+	if !bytes.Contains(got, []byte("name: \"dev-broker-admin\"\n")) {
 		t.Errorf("the admin Secret must be built under the derived name:\n%s", got)
 	}
 	if bytes.Contains(got, []byte("stale-admin")) {
@@ -296,11 +298,47 @@ func TestDockerRegistrySecretDerivesTheDefaultName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DockerRegistrySecret: %v", err)
 	}
-	if !bytes.Contains(got, []byte("name: dev-broker-image-pull")) {
+	if !bytes.Contains(got, []byte("name: \"dev-broker-image-pull\"")) {
 		t.Errorf("the Secret must carry the derived name:\n%s", got)
 	}
 	if bytes.Contains(got, []byte("stale-pull")) {
 		t.Errorf("the old kubernetes.imagePullSecret key must be ignored:\n%s", got)
+	}
+}
+
+// TestOperatorRegcredIsKeyedByTheImageRegistry: the operator's regcred carries the image.*
+// account under the auths key image.registry names, or Docker Hub's key when the image names
+// no registry (an empty key would match no registry at all), and it is unowned -- no label and
+// no annotation -- because the operator install is shared by every env file in the cluster.
+func TestOperatorRegcredIsKeyedByTheImageRegistry(t *testing.T) {
+	for _, tc := range []struct{ registry, key string }{
+		{"registry.example.com", "registry.example.com"},
+		{"", kubernetes.DockerHubKey},
+	} {
+		cfg := loadK8s(t)
+		cfg.Image.Registry = tc.registry
+		cfg.Image.User, cfg.Image.Pass = "op-user", "UNIQUE-OP-PASS"
+		got, err := operatorRegcred(cfg, "op-ns")
+		if err != nil {
+			t.Fatalf("operatorRegcred(%q): %v", tc.registry, err)
+		}
+		cj := decodeDataValue(t, got, ".dockerconfigjson")
+		if !strings.Contains(cj, `"`+tc.key+`"`) || !strings.Contains(cj, `"username":"op-user"`) {
+			t.Errorf("registry %q: auths should be keyed %q with the image.* account:\n%s", tc.registry, tc.key, cj)
+		}
+		for _, want := range []string{"name: \"regcred\"\n", "namespace: \"op-ns\"\n"} {
+			if !bytes.Contains(got, []byte(want)) {
+				t.Errorf("registry %q: the regcred should carry %q:\n%s", tc.registry, want, got)
+			}
+		}
+		for _, owned := range []string{"labels:", "annotations:", "managed-by", "deploy.solace.com"} {
+			if bytes.Contains(got, []byte(owned)) {
+				t.Errorf("registry %q: the regcred is unowned and must carry no %q:\n%s", tc.registry, owned, got)
+			}
+		}
+		if bytes.Contains(got, []byte("UNIQUE-OP-PASS")) {
+			t.Errorf("registry %q: the password must be encoded:\n%s", tc.registry, got)
+		}
 	}
 }
 
@@ -313,14 +351,14 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// decodeDataValue finds `  <key>: <base64>` in a rendered secret and returns the
-// decoded plaintext. Fails the test if the key is absent or not valid base64.
+// decodeDataValue finds `  "<key>": "<base64>"` in a rendered secret (the module quotes every
+// data key and value) and returns the decoded plaintext. Fails the test if the key is absent or not valid base64.
 func decodeDataValue(t *testing.T, manifest []byte, key string) string {
 	t.Helper()
-	prefix := []byte("  " + key + ": ")
+	prefix := []byte("  \"" + key + "\": \"")
 	for _, line := range bytes.Split(manifest, []byte("\n")) {
 		if bytes.HasPrefix(line, prefix) {
-			raw := bytes.TrimPrefix(line, prefix)
+			raw := bytes.TrimSuffix(bytes.TrimPrefix(line, prefix), []byte("\""))
 			dec, err := base64.StdEncoding.DecodeString(string(raw))
 			if err != nil {
 				t.Fatalf("data[%s] is not valid base64: %v", key, err)
@@ -401,7 +439,7 @@ func TestGenSecretsBuildsATLSSecretItOwns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenSecrets: %v", err)
 	}
-	for _, want := range []string{"kubernetes.io/tls", "name: dev-broker-tls\n"} {
+	for _, want := range []string{"kubernetes.io/tls", "name: \"dev-broker-tls\"\n"} {
 		if !bytes.Contains(got, []byte(want)) {
 			t.Errorf("the built TLS Secret is missing %q:\n%s", want, got)
 		}
@@ -425,7 +463,7 @@ func TestGenSecretsBuildsATLSSecretUnderTheDerivedName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenSecrets: %v", err)
 	}
-	for _, want := range []string{"kubernetes.io/tls", "name: dev-broker-tls\n"} {
+	for _, want := range []string{"kubernetes.io/tls", "name: \"dev-broker-tls\"\n"} {
 		if !bytes.Contains(got, []byte(want)) {
 			t.Errorf("the TLS Secret built under the derived name is missing %q:\n%s", want, got)
 		}
@@ -468,7 +506,7 @@ func TestGenSecretsBuildsAnImagePullSecretUnderTheDerivedName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenSecrets: %v", err)
 	}
-	for _, want := range []string{".dockerconfigjson", "name: dev-broker-image-pull"} {
+	for _, want := range []string{".dockerconfigjson", "name: \"dev-broker-image-pull\""} {
 		if !bytes.Contains(got, []byte(want)) {
 			t.Errorf("the built pull Secret is missing %q:\n%s", want, got)
 		}
@@ -516,7 +554,7 @@ func TestAdditionalUsersSecretCarriesBothHalves(t *testing.T) {
 			t.Errorf("%s decodes to %q, want %q", key, dec, want)
 		}
 	}
-	if !bytes.Contains(got, []byte("name: dev-broker-additional-users")) {
+	if !bytes.Contains(got, []byte("name: \"dev-broker-additional-users\"")) {
 		t.Errorf("the Secret must carry the derived name:\n%s", got)
 	}
 	// Values are base64 in the data block, so the plaintext must not appear anywhere.
@@ -671,7 +709,7 @@ func TestTLSSecretCarriesItsDigest(t *testing.T) {
 	if len(digest) != 64 {
 		t.Fatalf("digest %q is not a hex sha256", digest)
 	}
-	want := "  annotations:\n    " + render.CertDigestLabel + ": \"" + digest + "\"\n"
+	want := "\n    \"" + render.CertDigestLabel + "\": \"" + digest + "\"\n"
 	if !strings.Contains(string(manifest), want) {
 		t.Errorf("the TLS Secret must carry its digest annotation (%q):\n%s", want, manifest)
 	}
@@ -683,5 +721,20 @@ func TestTLSSecretCarriesItsDigest(t *testing.T) {
 	}
 	if strings.Contains(string(withCA), digest) {
 		t.Error("adding a CA to the chain must change the digest")
+	}
+}
+
+// TestSecretBuildersReturnTheModulesProblems: a Secret the shared module refuses (here a
+// missing namespace) is an error that names the Secret and carries no secret value.
+func TestSecretBuildersReturnTheModulesProblems(t *testing.T) {
+	cfg := adminCfg()
+	cfg.SEMP.AdminPass = "UNIQUE-REFUSED-PASS"
+	cfg.K8s.Namespace = ""
+	got, err := AdminSecret(cfg)
+	if err == nil || got != nil || !strings.Contains(err.Error(), "admin Secret cannot be written") {
+		t.Fatalf("want the module's problems for the admin Secret, got %q, %v", got, err)
+	}
+	if strings.Contains(err.Error(), "UNIQUE-REFUSED-PASS") {
+		t.Errorf("the error must not carry the password: %v", err)
 	}
 }

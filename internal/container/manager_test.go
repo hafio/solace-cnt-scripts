@@ -30,6 +30,9 @@ import (
 // ctrCfg builds a container config for platform p with a full node table. TLS is
 // left unset (Check's "(not configured)" branch); tests that need it set it.
 func ctrCfg(p config.Platform, redundancy string) *config.Config {
+	// The module refuses a block that leaves readOnlyRoot, restart, imagePullPolicy or the
+	// project unstated, as config.Load fills them, so the hand-built Config states them too.
+	writable := false
 	c := &config.Config{}
 	c.Image.Name = "solace/solace-pubsub-standard"
 	c.Image.Tag = "latest"
@@ -48,7 +51,7 @@ func ctrCfg(p config.Platform, redundancy string) *config.Config {
 	// of the deploy path a real run takes.
 	c.Scaling.MaxConnections = 1000
 	c.Scaling.CPU = "2"
-	// network.mode is stated: an empty one is the engine's bridge network, and these
+	// network.mode is stated: an empty one is the sink's default network, and these
 	// tests were written against host networking. docker.cli is left empty, which is
 	// docker; podman's program is always podman.
 	switch p {
@@ -62,12 +65,17 @@ func ctrCfg(p config.Platform, redundancy string) *config.Config {
 		c.Podman.DataDir = "/opt/solace/data"
 		c.Podman.QuadletDir = "/etc/containers/systemd"
 		c.Podman.Network.Mode = "host"
+		c.Podman.Restart, c.Podman.ImagePullPolicy = "always", "missing"
+		c.Podman.ReadOnlyRoot = &writable
 	default:
 		c.Docker.Name = "solace"
 		c.Docker.RunAs = "0:0"
 		c.Docker.Resources.Memory = "6898m"
 		c.Docker.DataDir = "/opt/solace/data"
 		c.Docker.Network.Mode = "host"
+		c.Docker.Restart, c.Docker.ImagePullPolicy = "always", "missing"
+		c.Docker.ProjectName = config.DefaultProjectName
+		c.Docker.ReadOnlyRoot = &writable
 	}
 	return c
 }
@@ -183,7 +191,7 @@ func deployDigest(t *testing.T, cfg *config.Config) string {
 	if err != nil {
 		t.Fatalf("composeSecretEnv: %v", err)
 	}
-	return containercli.ComposeDigest(render.Compose(cfg, cfg.ResolveNode(config.Primary)), env)
+	return containercli.ComposeDigest(mustCompose(t, cfg, cfg.ResolveNode(config.Primary)), env)
 }
 
 // composeUp is the captured `compose ... up` call, failing the test when there is none.
@@ -306,9 +314,9 @@ func TestManagerCheckDryRun(t *testing.T) {
 }
 
 // TestCheckEnvReportsTheEngineRows: the report names each engine's own settings -- the
-// run user from <platform>.runAs, host or bridge networking (an empty network.mode is
-// the bridge network), podman's rootful and quadlet directory and nothing of the retired
-// podman.baseDir, and on docker the compose command line docker.cli, docker.compose and
+// run user from <platform>.runAs, the network word as stated (an empty network.mode is the
+// sink's default network, shown as default), podman's rootful and quadlet directory and
+// nothing of the retired podman.baseDir, and on docker the compose command line docker.cli, docker.compose and
 // docker.context make, as the guard passes it, or "(refused)" when the guard refuses it
 // -- never a command line this tool would not run.
 func TestCheckEnvReportsTheEngineRows(t *testing.T) {
@@ -336,9 +344,15 @@ func TestCheckEnvReportsTheEngineRows(t *testing.T) {
 		want []string
 	}{
 		{"defaults", func(*config.Config) {}, []string{"compose=docker compose", "0:0", "host"}},
-		{"empty mode is bridge", func(c *config.Config) {
+		{"empty mode is the default network", func(c *config.Config) {
 			c.Docker.Network = envblock.Network{Ports: []string{"18080:8080", "55555:55555"}}
-		}, []string{"bridge ports=2"}},
+		}, []string{"default ports=2"}},
+		{"a stated bridge", func(c *config.Config) {
+			c.Docker.Network = envblock.Network{Mode: "bridge", Ports: []string{"18080:8080"}}
+		}, []string{"bridge ports=1"}},
+		{"none publishes nothing", func(c *config.Config) {
+			c.Docker.Network = envblock.Network{Mode: "none"}
+		}, []string{"none"}},
 		{"context", func(c *config.Config) { c.Docker.Context = "lima-vm" },
 			[]string{"compose=docker --context lima-vm compose"}},
 		{"standalone", func(c *config.Config) { c.Docker.Compose = "standalone" },
@@ -467,7 +481,7 @@ func TestManagerDeployDockerFeedsComposeOnStdin(t *testing.T) {
 	if up.name != "docker" || !eqArgs(up.args, composeUpArgs()) {
 		t.Errorf("compose argv = %s %v, want docker %v", up.name, up.args, composeUpArgs())
 	}
-	if want := string(render.Compose(cfg, cfg.ResolveNode(config.Primary))); up.stdin != want {
+	if want := string(mustCompose(t, cfg, cfg.ResolveNode(config.Primary))); up.stdin != want {
 		t.Errorf("compose stdin is not the rendered compose file:\n%s", up.stdin)
 	}
 	if up.method != "RunEnv" {
@@ -671,7 +685,7 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 		cfg := ctrCfg(config.Podman, "false")
 		cfg.Podman.QuadletDir = dir
 		unit := filepath.Join(dir, "sol-pod.container")
-		if err := os.WriteFile(unit, render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+		if err := os.WriteFile(unit, mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		m, rr, buf := newCapMgr(cfg, config.Podman)
@@ -732,7 +746,7 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		cfg.Podman.QuadletDir = dir
 		older := ctrCfg(config.Podman, "false")
 		older.Image.Tag = "previous"
-		old = render.Quadlet(older, older.ResolveNode(config.Primary))
+		old = mustQuadlet(t, older, older.ResolveNode(config.Primary))
 		unit = filepath.Join(dir, "sol-pod.container")
 		if err := os.WriteFile(unit, old, 0o600); err != nil {
 			t.Fatal(err)
@@ -1017,7 +1031,7 @@ func TestManagerRedeployRotatedPasswordAsks(t *testing.T) {
 		cfg.Redundancy.PSK = "test-psk"
 		cfg.Podman.QuadletDir = dir
 		if err := os.WriteFile(filepath.Join(dir, "sol-pod.container"),
-			render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+			mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		m, rr, _ := newCapMgr(cfg, config.Podman)
@@ -1057,7 +1071,7 @@ func TestManagerRedeployPodmanDeclinedRotationWritesNothing(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = dir
 	if err := os.WriteFile(filepath.Join(dir, "sol-pod.container"),
-		render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+		mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
@@ -1120,11 +1134,11 @@ func TestManagerDeployDockerPassesSecretsAsEnv(t *testing.T) {
 		// looks (render.ContainerSecret.Target). It must match the *filepath value
 		// on the line below, which is the whole point of the two being one
 		// expression.
-		"target: /mnt/secrets/username_admin_password",
-		"environment: SOLACE_ADMIN_PASSWORD",
-		"username_admin_passwordfilepath: \"/mnt/secrets/username_admin_password\"",
+		`target: "/mnt/secrets/username_admin_password"`,
+		`environment: "SOLACE_ADMIN_PASSWORD"`,
+		`"username_admin_passwordfilepath": "/mnt/secrets/username_admin_password"`,
 		// The label compose recreates on, filled from the child's environment.
-		render.DeployDigestLabel + `: "${` + render.DeployDigestEnvVar + `:-}"`,
+		`"` + render.DeployDigestLabel + `": "${` + render.DeployDigestEnvVar + `:-}"`,
 	} {
 		if !strings.Contains(up.stdin, want) {
 			t.Errorf("compose file should contain %q:\n%s", want, up.stdin)
@@ -1729,10 +1743,10 @@ func TestManagerDeletePodmanPurgeRootless(t *testing.T) {
 	}
 }
 
-// TestManagerDeleteDockerComposeDown: a removal feeds the file rendered now to
-// `compose down` on stdin, so no compose file has to be on the host. Down interpolates the
-// whole model, so every secret is defined, and the deploy-digest variable falls back to the
-// empty default the label gives it.
+// TestManagerDeleteDockerComposeDown: a removal feeds the teardown file on stdin to
+// `compose down`, so no compose file has to be on the host. The file names the project and
+// the one service and declares nothing, so down interpolates nothing and needs no secret
+// defined: the compose child gets no environment.
 func TestManagerDeleteDockerComposeDown(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
 	m, rr, _ := newCapMgr(cfg, config.Docker)
@@ -1749,16 +1763,21 @@ func TestManagerDeleteDockerComposeDown(t *testing.T) {
 	if down.name != "docker" || !eqArgs(down.args, want) {
 		t.Fatalf("Delete should compose down with the file on stdin, got %s %v:\n%+v", down.name, down.args, rr.calls)
 	}
-	if down.stdin != string(render.Compose(cfg, cfg.ResolveNode(config.Primary))) {
-		t.Errorf("down's stdin is not the rendered compose file:\n%s", down.stdin)
+	teardown, err := render.ComposeTeardown(cfg)
+	if err != nil {
+		t.Fatalf("ComposeTeardown: %v", err)
 	}
-	// Defined, so compose can interpolate; the certificate is the one value down never
-	// reads from disk (TestTeardownVerbsDoNotReadTheCertificate).
-	if !containsStr(down.env, "SOLACE_ADMIN_PASSWORD=secret-pass") {
-		t.Errorf("down needs the secrets defined, got %v", maskedKeys(down.env))
+	if down.stdin != string(teardown) {
+		t.Errorf("down's stdin is not the teardown file:\n%s", down.stdin)
 	}
-	if down.method != "RunEnv" {
-		t.Errorf("down carries its environment the same way up does, got %s", down.method)
+	if strings.Contains(down.stdin, "secrets") || strings.Contains(down.stdin, "secret-pass") {
+		t.Errorf("down's file must declare no secret and carry no value:\n%s", down.stdin)
+	}
+	if len(down.env) != 0 {
+		t.Errorf("down needs no environment, got %v", maskedKeys(down.env))
+	}
+	if down.method != "RunInput" {
+		t.Errorf("down reads its file on stdin and nothing else, got %s", down.method)
 	}
 }
 
@@ -2415,7 +2434,7 @@ func TestManagerRedeployPodmanUnchangedRestartsForRotation(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = dir
 	if err := os.WriteFile(filepath.Join(dir, "sol-pod.container"),
-		render.Quadlet(cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
+		mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m, rr, buf := newCapMgr(cfg, config.Podman)

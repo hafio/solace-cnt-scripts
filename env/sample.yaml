@@ -125,10 +125,6 @@ tls:                                # uncomment cert+certKey together once you h
 # brokers, so it is opted into rather than inherited.
 redundancy:
   enabled: true
-  # sameHost: false                 # docker/podman: true runs all three nodes on this
-                                    # one host as <name>-primary, -backup and -monitor
-                                    # (a test bed, not a resilient group); <name>-monitor
-                                    # must stay within 63 characters
   primary:
     name: solace-primary            # the broker's routername: lower-case letters,
                                     # digits, - and . only. MANDATORY on containers in
@@ -307,10 +303,11 @@ kubernetes:
   # imagePullPolicy: IfNotPresent   # Always | IfNotPresent | Never
   updateStrategy: automatedRolling  # automatedRolling | manualPodRestart
   serviceAccount: solace-sa         # optional
-  # securityContext:                # omitted entirely when unset: the operator applies
-                                    # its own 1000001/1000002. Both ids or neither, as
-                                    # plain decimals, or default on both. 0 is refused:
-                                    # the operator would read it as its default
+  # securityContext:                # a pair left unset is written as 1000001 (user) and
+                                    # 1000002 (group, fsGroup). Both ids or neither, as
+                                    # plain decimals, or default on both (no block:
+                                    # write default on OpenShift, where the cluster
+                                    # assigns the ids). 0 is refused
   #   runAsUser: "1000001"
   #   fsGroup: "1000002"
   # containerSecurity:              # the same rules
@@ -331,16 +328,15 @@ kubernetes:
   #   memory: 3410Mi                # fixed by scaling.maxConnections. Defaults to the
                                     # scaling tier's memory
   # operator:                       # cluster-scoped EventBroker Operator
-  #   image:
-  #     registry: ""                # unset: image.registry is prefixed when set, so a
-                                    # mirrored operator needs no second registry key
+  #   image:                        # name and tag only: the operator image is always
+                                    # pulled from image.registry, with the image.* account
   #     name: solace/pubsubplus-eventbroker-operator
   #     tag: "1.4.2"
   #   namespace: pubsubplus-operator-system
   #   watchNamespaces: ""           # comma-separated, de-duplicated. `operator deploy`
                                     # UNIONS this with what the installed operator
                                     # already watches, so several env files can share one
-  #   watchBrokerNs: true           # also watch kubernetes.namespace. false with an
+  #   watchBrokerNamespace: true    # also watch kubernetes.namespace. false with an
                                     # empty watchNamespaces watches EVERY namespace
   #   resources:
   #     cpu: 500m
@@ -437,7 +433,7 @@ kubernetes:
   #     topologyKey: kubernetes.io/hostname    # matchLabels and namespaces
   #     matchLabels:
   #       app: my-client
-  #   podAntiAffinity:              # the same shape
+  #   podAntiAffinity:              # the same shape; refused unless spread is none
   #   - weight: 0
   #     topologyKey: kubernetes.io/hostname
   #     matchLabels:
@@ -452,8 +448,8 @@ docker:
   # compose: plugin                 # plugin (`docker compose`, the default) or
                                     # standalone (the v1 `docker-compose` binary)
   # context: remote-host            # the docker context every command runs against
-  # projectName: solace-event-brokers   # the compose project name; reaches the
-                                    # compose file in the next release
+  # projectName: solace-event-brokers   # the compose project name, written as
+                                    # the compose file's name:
   # name: solace                    # container name; also prefixes this host's secret
                                     # names, so two brokers on one host cannot clash
   # restart: always                 # no | always | unless-stopped | on-failure
@@ -463,7 +459,7 @@ docker:
                                     # broker image's own user and group (default says
                                     # the same). "0:0" would be host root here, since
                                     # docker's engine is privileged
-  # readOnlyRoot: false             # this tool supports no read-only root file system
+  # readOnlyRoot: false             # no read-only root file system: true is refused
   dataDir: /opt/solace/data         # mandatory, must be ABSOLUTE. Also what
                                     # `broker remove --delete-data` empties (the directory
                                     # itself stays)
@@ -496,12 +492,14 @@ docker:
   #   retries: 3
   #   startPeriod: 60s
   # network:
-  #   mode: bridge                  # unset is the engine's bridge network, which
+  #   mode: bridge                  # bridge | host | none. Unset is the project network.
+                                    # A written bridge is docker's shared bridge and
                                     # publishes network.ports and nothing else. host is
                                     # an opt-in widening: the container shares this
                                     # host's network, every listener binds on every
                                     # interface, and only the host firewall decides
-                                    # what reaches it
+                                    # what reaches it. host and none publish no ports (a
+                                    # ports list beside them is refused)
   #   ports:                        # host:container, optionally [ip:] first and /tcp or
   #   - 8080:8080                   # /udp last; either side may be a lo-hi range. A
   #   - 55555:55555                 # bare port (8080) is the same on both sides and is
@@ -548,6 +546,8 @@ podman:
   # healthCheck:                    # same shape as docker.healthCheck
   #   enabled: true                 # built-in readiness probe; needs broker 10.26+
   # network:                        # same rules as docker.network
-  #   mode: bridge
+  #   mode: private                 # private | bridge | pasta | slirp4netns | host |
+                                    # none. Unset is private. On rootless podman a
+                                    # written bridge is podman's bridge
   #   ports:
   #   - 8080:8080

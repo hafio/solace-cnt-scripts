@@ -1,19 +1,20 @@
-name: "solace"
+name: "solace-event-brokers"
 services:
   "solace":
-    image: registry.example.com/solace-pubsub-standard:10.26.0.8755
+    image: "registry.example.com/solace-pubsub-standard:10.26.0.8755"
+    pull_policy: "missing"
     container_name: "solace"
     hostname: "solace-primary"
     user: "1000001:0"
-    restart: always
+    restart: "always"
     privileged: false
     cap_drop:
     - ALL
     security_opt:
     - no-new-privileges=true
+    mem_limit: "6898m"
     cpuset: "0-1"
-    mem_limit: 6898m
-    shm_size: 2g
+    shm_size: "2g"
     ulimits:
       nofile:
         soft: 2448
@@ -21,32 +22,37 @@ services:
       memlock: -1
       core: -1
     network_mode: host
-    volumes:
-      - "/opt/solace/data:/var/lib/solace:Z"
     environment:
-      routername: "solace-primary"
-      nodetype: "message_routing"
-      redundancy_enable: "no"
-      tls_servercertificate_filepath: "/mnt/certs/server/tls.pem"
-      system_scaling_maxconnectioncount: "1000"
-      system_scaling_maxqueuemessagecount: "100"
-      system_scaling_maxkafkabridgecount: "0"
-      system_scaling_maxkafkabrokerconnectioncount: "0"
-      system_scaling_maxbridgecount: "25"
-      system_scaling_maxsubscriptioncount: "50000"
-      system_scaling_maxguaranteedmessagesize: "10"
-      messagespool_maxspoolusage: "100000"
-      username_admin_globalaccesslevel: "admin"
-      username_admin_passwordfilepath: "/mnt/secrets/username_admin_password"
-    labels:
-      solace-util.deploy-sha256: "${SOLACE_DEPLOY_SHA256:-}"
+      "routername": "solace-primary"
+      "nodetype": "message_routing"
+      "redundancy_enable": "no"
+      "tls_servercertificate_filepath": "/mnt/certs/server/tls.pem"
+      "system_scaling_maxconnectioncount": "1000"
+      "system_scaling_maxqueuemessagecount": "100"
+      "system_scaling_maxkafkabridgecount": "0"
+      "system_scaling_maxkafkabrokerconnectioncount": "0"
+      "system_scaling_maxbridgecount": "25"
+      "system_scaling_maxsubscriptioncount": "50000"
+      "system_scaling_maxguaranteedmessagesize": "10"
+      "messagespool_maxspoolusage": "100000"
+      "username_admin_globalaccesslevel": "admin"
+      "username_admin_passwordfilepath": "/mnt/secrets/username_admin_password"
     secrets:
-      - source: "solace-admin-password"
-        target: /mnt/secrets/username_admin_password
-      - source: "solace-tls-servercertificate"
-        target: /mnt/certs/server/tls.pem
+    - source: "solace-admin-password"
+      target: "/mnt/secrets/username_admin_password"
+    - source: "solace-tls-servercertificate"
+      target: "/mnt/certs/server/tls.pem"
+    volumes:
+    - "/opt/solace/data:/var/lib/solace:Z"
+    labels:
+      "app.kubernetes.io/managed-by": "solace-util"
+      "services.solace.com/product": "solace-util"
+      "services.solace.com/solution": "accelerator"
+      "services.solace.com/developed-by": "apac-psg"
+      "deploy.solace.com/instance": "solace"
+      "solace-util.deploy-sha256": "${SOLACE_DEPLOY_SHA256:-}"
 secrets:
   "solace-admin-password":
-    environment: SOLACE_ADMIN_PASSWORD
+    environment: "SOLACE_ADMIN_PASSWORD"
   "solace-tls-servercertificate":
-    environment: SOLACE_TLS_SERVERCERTIFICATE
+    environment: "SOLACE_TLS_SERVERCERTIFICATE"

@@ -818,8 +818,21 @@ func TestConvertBadBooleanWarns(t *testing.T) {
 	if !hasWarning(res.Warnings, "SOLOP_WATCH_SOLBK_NS") {
 		t.Errorf("warnings = %v, want a bad-boolean warning", res.Warnings)
 	}
-	if strings.Contains(string(res.YAML), "watchBrokerNs") {
+	if strings.Contains(string(res.YAML), "watchBrokerNamespace") {
 		t.Errorf("an unparseable bool must not be written:\n%s", res.YAML)
+	}
+}
+
+// SOLOP_WATCH_SOLBK_NS lands under kubernetes.operator.watchBrokerNamespace (renamed from
+// watchBrokerNs), and the output decodes strictly with the switch off.
+func TestConvertWatchBrokerNamespace(t *testing.T) {
+	res := convertOK(t, "SOLBK_NAME=\"b\"\nSOLOP_WATCH_SOLBK_NS=\"false\"\n", config.K8s)
+	if !strings.Contains(string(res.YAML), "watchBrokerNamespace: false") ||
+		strings.Contains(string(res.YAML), "watchBrokerNs") {
+		t.Errorf("SOLOP_WATCH_SOLBK_NS must land under watchBrokerNamespace:\n%s", res.YAML)
+	}
+	if strictDecode(t, res.YAML).K8s.Operator.WatchBrokerNSEnabled() {
+		t.Errorf("the switch must read as off:\n%s", res.YAML)
 	}
 }
 
@@ -1325,9 +1338,10 @@ func TestConvertLoadBalancerAnnotations(t *testing.T) {
 }
 
 // TestOperatorImageSplit covers SOLOP_IMAGE, one reference string, split into
-// kubernetes.operator.image's registry, name and tag. The first path part is the registry
-// when it holds a '.' or a ':' or is localhost; a digest after '@' becomes the tag; a
-// reference with no tag is reported, and nothing is invented for it.
+// a registry, a name and a tag. The first path part is the registry when it holds a '.' or a
+// ':' or is localhost, and a registry is reported (the operator has no registry key); a
+// digest after '@' becomes the tag; a reference with no tag is reported, and nothing is
+// invented for it.
 func TestOperatorImageSplit(t *testing.T) {
 	for _, tc := range []struct {
 		ref  string
@@ -1337,13 +1351,13 @@ func TestOperatorImageSplit(t *testing.T) {
 		{"", imageRef{}, false},
 		{"  ", imageRef{}, false},
 		{"solace/pubsubplus-eventbroker-operator:1.4.2", imageRef{"", "solace/pubsubplus-eventbroker-operator", "1.4.2"}, false},
-		{"ghcr.io/solacedev/op:1.5", imageRef{"ghcr.io", "solacedev/op", "1.5"}, false},
-		{"localhost/op:1", imageRef{"localhost", "op", "1"}, false},
-		{"reg:5000/op:1", imageRef{"reg:5000", "op", "1"}, false},
+		{"ghcr.io/solacedev/op:1.5", imageRef{"ghcr.io", "solacedev/op", "1.5"}, true},
+		{"localhost/op:1", imageRef{"localhost", "op", "1"}, true},
+		{"reg:5000/op:1", imageRef{"reg:5000", "op", "1"}, true},
 		{"op:1", imageRef{"", "op", "1"}, false},
 		{" op:1 ", imageRef{"", "op", "1"}, false},
 		{"op@sha256:abc", imageRef{"", "op", "sha256:abc"}, false},
-		{"ghcr.io/x/op@sha256:abc", imageRef{"ghcr.io", "x/op", "sha256:abc"}, false},
+		{"ghcr.io/x/op@sha256:abc", imageRef{"ghcr.io", "x/op", "sha256:abc"}, true},
 		{"ghcr.io/x/op", imageRef{"ghcr.io", "x/op", ""}, true},
 		{"localhost:5000/op", imageRef{"localhost:5000", "op", ""}, true},
 		{"op", imageRef{"", "op", ""}, true},
@@ -1358,20 +1372,28 @@ func TestOperatorImageSplit(t *testing.T) {
 	}
 }
 
-// TestConvertOperatorImage is the same split end to end: the three keys land under
-// kubernetes.operator.image, SOLOP_CPU and SOLOP_MEM under operator.resources, and a
-// reference with no tag leaves the tag unset with the warning.
+// TestConvertOperatorImage is the same split end to end: the name and the tag land under
+// kubernetes.operator.image, SOLOP_CPU and SOLOP_MEM under operator.resources, a registry
+// in the reference is dropped with a warning (the key is not in the schema, so the output
+// still loads strictly), and a reference with no tag leaves the tag unset with the warning.
 func TestConvertOperatorImage(t *testing.T) {
 	res := convertOK(t, k8sEnv+"SOLOP_IMAGE=\"ghcr.io/solacedev/op:1.5\"\nSOLOP_CPU=\"250m\"\nSOLOP_MEM=\"1Gi\"\n", config.K8s)
 	op := strictDecode(t, res.YAML).K8s.Operator
-	if op.Image.Registry != "ghcr.io" || op.Image.Name != "solacedev/op" || op.Image.Tag != "1.5" {
+	if op.Image.Name != "solacedev/op" || op.Image.Tag != "1.5" {
 		t.Errorf("operator.image = %+v", op.Image)
+	}
+	if strings.Contains(string(res.YAML), "ghcr.io") {
+		t.Errorf("the registry has no key to land under:\n%s", res.YAML)
+	}
+	if !hasWarning(res.Warnings, "SOLOP_IMAGE names the registry ghcr.io") {
+		t.Errorf("a registry in SOLOP_IMAGE must be reported: %v", res.Warnings)
 	}
 	if op.Resources.CPU != "250m" || op.Resources.Memory != "1Gi" {
 		t.Errorf("operator.resources = %+v", op.Resources)
 	}
+	res = convertOK(t, k8sEnv+"SOLOP_IMAGE=\"solacedev/op:1.5\"\n", config.K8s)
 	if hasWarning(res.Warnings, "SOLOP_IMAGE") {
-		t.Errorf("a full reference needs no warning: %v", res.Warnings)
+		t.Errorf("a name and a tag need no warning: %v", res.Warnings)
 	}
 
 	res = convertOK(t, k8sEnv+"SOLOP_IMAGE=\"solace/op\"\n", config.K8s)

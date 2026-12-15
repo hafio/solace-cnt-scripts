@@ -73,8 +73,8 @@ func TestValidateContainerArtifactValues(t *testing.T) {
 	}
 }
 
-// TestValidateK8sOperatorImage holds the operator image, the module's three-part
-// reference (registry, name, tag), to the module's rules for each part, checked as
+// TestValidateK8sOperatorImage holds the operator image, a name and a tag with no registry
+// of its own, to the module's rules for each part, checked as
 // kubernetes.operator.image.<part>. A tag that starts with sha256: is a digest and
 // must be 64 lower-case hex digits. Every injection is refused in every part.
 func TestValidateK8sOperatorImage(t *testing.T) {
@@ -85,9 +85,6 @@ func TestValidateK8sOperatorImage(t *testing.T) {
 		good []string
 		bad  []string
 	}{
-		{"kubernetes.operator.image.registry", func(c *Config, v string) { c.K8s.Operator.Image.Registry = v },
-			[]string{"registry.example.com", "localhost:5000", "10.0.0.5:5000", "ghcr.io"},
-			[]string{"https://registry.example.com", "registry.example.com/", "-registry", "reg istry", "reg:port"}},
 		{"kubernetes.operator.image.name", func(c *Config, v string) { c.K8s.Operator.Image.Name = v },
 			[]string{"solace/pubsubplus-eventbroker-operator", "solace/op", "team/sub/op-1"},
 			[]string{"Solace/Op", "solace//op", "/solace", "solace/", "-solace", "solace op", "ghcr.io/solace/op"}},
@@ -183,28 +180,24 @@ func TestValidateK8sArtifactValues(t *testing.T) {
 	}
 }
 
-// TestOperatorImage pins how the operator image reference is built from the three keys:
-// the operator's own registry first, else the broker's image.registry as the prefix it has
-// always taken, else the bare name; a tag that starts with sha256: is joined with '@'
+// TestOperatorImage pins how the operator image reference is built from the two keys: always
+// behind the broker's image.registry (the operator states no registry of its own), the bare
+// name when image.registry is empty; a tag that starts with sha256: is joined with '@'
 // instead of ':'; and with nothing stated the defaults give the bundled operator image.
 func TestOperatorImage(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("b", 64)
 	for _, tc := range []struct {
-		name, opRegistry, imgRegistry, opName, tag, want string
+		name, imgRegistry, opName, tag, want string
 	}{
-		{"operator registry wins", "ops.example.com", "img.example.com", "solace/op", "1.4.2", "ops.example.com/solace/op:1.4.2"},
-		{"image registry prefixes an operator with none", "", "img.example.com", "solace/op", "1.4.2", "img.example.com/solace/op:1.4.2"},
-		{"neither registry is the bare name", "", "", "solace/op", "1.4.2", "solace/op:1.4.2"},
-		{"a digest tag joins with @", "", "", "solace/op", digest, "solace/op@" + digest},
-		{"a digest tag keeps the operator registry", "ops.example.com", "img.example.com", "solace/op", digest,
-			"ops.example.com/solace/op@" + digest},
-		{"a digest tag keeps the image registry prefix", "", "img.example.com", "solace/op", digest,
+		{"image registry prefixes the operator", "img.example.com", "solace/op", "1.4.2", "img.example.com/solace/op:1.4.2"},
+		{"no registry is the bare name", "", "solace/op", "1.4.2", "solace/op:1.4.2"},
+		{"a digest tag joins with @", "", "solace/op", digest, "solace/op@" + digest},
+		{"a digest tag keeps the image registry prefix", "img.example.com", "solace/op", digest,
 			"img.example.com/solace/op@" + digest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Config{}
 			c.Image.Registry = tc.imgRegistry
-			c.K8s.Operator.Image.Registry = tc.opRegistry
 			c.K8s.Operator.Image.Name = tc.opName
 			c.K8s.Operator.Image.Tag = tc.tag
 			if got := c.OperatorImage(); got != tc.want {

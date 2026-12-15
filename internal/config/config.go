@@ -49,10 +49,10 @@ type Config struct {
 	Timezone string `yaml:"timezone"`
 
 	// ExtraHosts is the shared module's optional top-level list of host entries,
-	// written to the container's /etc/hosts on docker and podman (from step 2 of the
-	// adoption round; until then it is checked and not yet rendered). On Kubernetes it
-	// is refused at load in every command (refuseUnappliable): the operator's
-	// PubSubPlusEventBroker resource has no field for host entries.
+	// written to the container's /etc/hosts on docker (extra_hosts) and podman (AddHost=,
+	// which needs podman 5.3). On Kubernetes it is refused at load in every command
+	// (refuseUnappliable): the operator's PubSubPlusEventBroker resource has no field for
+	// host entries.
 	ExtraHosts []envblock.ExtraHost `yaml:"extraHosts"`
 
 	Image       Image       `yaml:"image"`
@@ -94,7 +94,21 @@ type Config struct {
 	// this shell has not set, keyed by the secret field it would have filled. The field
 	// stays empty; a command that uses it asks UnsetSecret and fails naming the key.
 	unset map[*string]error
+
+	// toolVersion is this tool's own version, which the Kubernetes documents carry as the
+	// deploy.solace.com/version annotation. Unexported for the reason baseDir is: no env file
+	// can set it. The command line stamps it after the load (SetToolVersion); empty leaves the
+	// annotation out.
+	toolVersion string
 }
+
+// ToolVersion is the version this tool was built at, as the command line stamped it, or ""
+// when none was (a Config built in code, a test).
+func (c *Config) ToolVersion() string { return c.toolVersion }
+
+// SetToolVersion records the tool's own version, which the Kubernetes documents carry as an
+// annotation. It is held to the label-value grammar when written, not here.
+func (c *Config) SetToolVersion(v string) { c.toolVersion = v }
 
 // UnsetSecret reports why the secret field at f is empty after a light load: the error
 // names its ...Env key and the variable that is not set. It is nil when the field was
@@ -724,14 +738,22 @@ func (s Storage) UsesCustomMounts() bool {
 
 // Operator is the cluster-scoped EventBroker Operator configuration.
 type Operator struct {
-	// Image is the operator image as the module's image reference (registry, name, tag),
-	// defaulted to solace/pubsubplus-eventbroker-operator:1.4.2. An empty registry keeps
-	// the broker's image.registry in front of it (OperatorImage), as before.
-	Image           envblock.ImageRef `yaml:"image"`
-	Namespace       string            `yaml:"namespace"`       // SOLOP_NS (blank -> defaultOperatorNS)
-	WatchNamespaces string            `yaml:"watchNamespaces"` // SOLOP_WATCH_NS
-	WatchBrokerNS   *bool             `yaml:"watchBrokerNs"`   // SOLOP_WATCH_SOLBK_NS (nil -> default true)
-	Resources       OperatorResources `yaml:"resources"`
+	// Image is the operator image's name and tag, defaulted to
+	// solace/pubsubplus-eventbroker-operator:1.4.2. It has no registry: the operator is
+	// always pulled from the broker's image.registry (OperatorImage), with that image's
+	// account.
+	Image                OperatorImageRef  `yaml:"image"`
+	Namespace            string            `yaml:"namespace"`            // SOLOP_NS (blank -> defaultOperatorNS)
+	WatchNamespaces      string            `yaml:"watchNamespaces"`      // SOLOP_WATCH_NS
+	WatchBrokerNamespace *bool             `yaml:"watchBrokerNamespace"` // SOLOP_WATCH_SOLBK_NS (nil -> default true)
+	Resources            OperatorResources `yaml:"resources"`
+}
+
+// OperatorImageRef is kubernetes.operator.image: the name and the tag, and no registry, so a
+// registry under it is an unknown key. A tag starting sha256: is a digest.
+type OperatorImageRef struct {
+	Name string `yaml:"name"`
+	Tag  string `yaml:"tag"`
 }
 
 // OperatorResources is the operator Deployment's CPU and memory, both Kubernetes
@@ -745,14 +767,13 @@ type OperatorResources struct {
 // broker namespace. Unset (nil) defaults to true, matching the bash default
 // SOLOP_WATCH_SOLBK_NS=true; set it to false in YAML to opt out.
 func (o Operator) WatchBrokerNSEnabled() bool {
-	return o.WatchBrokerNS == nil || *o.WatchBrokerNS
+	return o.WatchBrokerNamespace == nil || *o.WatchBrokerNamespace
 }
 
 // OperatorImage is the operator image reference the operator Deployment runs:
-// kubernetes.operator.image, with image.registry in front when the operator's own
-// registry is empty and the broker image names one -- the prefix the operator image has
-// always taken. Which credentials pull an operator image with a registry of its own is
-// decided in step 2 of the adoption round.
+// kubernetes.operator.image behind image.registry, or bare when image.registry is empty.
+// The operator states no registry of its own, so it is always pulled from the broker
+// image's registry, with the image.* account (the regcred Secret).
 func (c *Config) OperatorImage() string {
 	img := c.K8s.Operator.Image
 	sep := ":"
@@ -761,10 +782,7 @@ func (c *Config) OperatorImage() string {
 		sep = "@"
 	}
 	ref := img.Name + sep + img.Tag
-	switch {
-	case img.Registry != "":
-		return img.Registry + "/" + ref
-	case c.Image.Registry != "":
+	if c.Image.Registry != "" {
 		return c.Image.Registry + "/" + ref
 	}
 	return ref
@@ -803,7 +821,8 @@ func (s ContainerSecurity) Configured() bool {
 
 // Placement controls broker pod scheduling (tolerations, node labels, anti-affinity),
 // with the module's spread key inlined (none, preferred or required; preferred when
-// unset). The spread is checked now and reaches the CR from step 2 of the adoption round.
+// unset). The spread is the built-in anti-affinity term of the CR: none writes no term,
+// preferred a preferred one with antiAffinityWeight, required a required one.
 type Placement struct {
 	envblock.Placement `yaml:",inline"`
 
@@ -949,9 +968,8 @@ func (d *CertDir) UnmarshalYAML(value *yaml.Node) error {
 //
 // cli, compose and context make the command lines this tool runs (execguard.go) until
 // the module's client takes them over in step 3 of the adoption round. projectName,
-// restart, imagePullPolicy, readOnlyRoot and network.mode are checked now and reach the
-// compose file from step 2; until then the file keeps the project name it has always
-// derived from docker.name (render.ComposeProject).
+// restart, imagePullPolicy and network.mode reach the compose file as written
+// (render.Compose); readOnlyRoot true is refused at load.
 type DockerConfig struct {
 	envblock.Docker `yaml:",inline"`
 	Engine          `yaml:",inline"`
@@ -1173,13 +1191,6 @@ type Redundancy struct {
 	// name, so it is not ours to choose.
 	PSK    string `yaml:"psk"`    // SOLBK_REDUNDANCY_PSK (secret)
 	PSKEnv string `yaml:"pskEnv"` // env var holding psk instead
-
-	// SameHost states that the three brokers of an HA group run on one host, so each
-	// container is named after its role: <name>-primary, <name>-backup and
-	// <name>-monitor, where <name> is <platform>.name. Checked now (validateOwn holds
-	// <name>-monitor to 63 characters) and read by the renderers from step 2 of the
-	// adoption round; until then every role keeps the one container name.
-	SameHost bool `yaml:"sameHost"`
 }
 
 // Node is one redundancy-group member.

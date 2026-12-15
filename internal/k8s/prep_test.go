@@ -163,7 +163,7 @@ func TestCreateSecretsAdminOnly(t *testing.T) {
 	if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(got.stdin, "name: dev-broker-admin") || !strings.Contains(got.stdin, "type: Opaque") {
+	if !strings.Contains(got.stdin, "name: \"dev-broker-admin\"") || !strings.Contains(got.stdin, "type: Opaque") {
 		t.Errorf("admin secret missing from stdin:\n%s", got.stdin)
 	}
 	if strings.Contains(got.stdin, "kubernetes.io/tls") || strings.Contains(got.stdin, ".dockerconfigjson") {
@@ -205,7 +205,7 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	if strings.Count(got.stdin, "---") != 2 {
 		t.Errorf("expected 3 joined docs (2 separators):\n%s", got.stdin)
 	}
-	for _, want := range []string{"name: dev-broker-admin", "name: dev-broker-tls", "name: dev-broker-image-pull"} {
+	for _, want := range []string{"name: \"dev-broker-admin\"", "name: \"dev-broker-tls\"", "name: \"dev-broker-image-pull\""} {
 		if !strings.Contains(got.stdin, want) {
 			t.Errorf("stdin missing %q", want)
 		}
@@ -562,7 +562,7 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
 			t.Fatalf("UpdateServerCertSecret argv = %+v", got)
 		}
-		if !strings.Contains(got.stdin, "kubernetes.io/tls") || !strings.Contains(got.stdin, "name: dev-broker-tls") {
+		if !strings.Contains(got.stdin, "kubernetes.io/tls") || !strings.Contains(got.stdin, "name: \"dev-broker-tls\"") {
 			t.Errorf("stdin is not the TLS secret:\n%s", got.stdin)
 		}
 	})
@@ -589,7 +589,7 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		if got := rr.last(); !strings.Contains(got.stdin, "name: dev-broker-tls") {
+		if got := rr.last(); !strings.Contains(got.stdin, "name: \"dev-broker-tls\"") {
 			t.Errorf("the rotation must apply the Secret under the derived name the CR references:\n%s", got.stdin)
 		}
 	})
@@ -678,7 +678,7 @@ func TestGenBrokerLeadsWithTheNamespace(t *testing.T) {
 	// Order is the whole point: a namespaced object ahead of its namespace does not apply.
 	nsAt := strings.Index(string(got), "kind: Namespace")
 	secretAt := strings.Index(string(got), "kind: Secret")
-	crAt := strings.Index(string(got), "kind: PubSubPlusEventBroker")
+	crAt := strings.Index(string(got), "kind: \"PubSubPlusEventBroker\"")
 	if !(nsAt < secretAt && secretAt < crAt) {
 		t.Errorf("documents out of apply order (ns=%d secret=%d cr=%d):\n%s", nsAt, secretAt, crAt, got)
 	}
@@ -822,7 +822,7 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 			if got := secretNamesIn(string(stream)); !eqArgs(got, tc.secrets) {
 				t.Errorf("generate prints Secrets %v, want %v:\n%s", got, tc.secrets, stream)
 			}
-			adminLine := "  adminCredentialsSecret: " + tc.crAdmin + "\n"
+			adminLine := "  adminCredentialsSecret: \"" + tc.crAdmin + "\"\n"
 			switch {
 			case tc.crAdmin != "" && !strings.Contains(string(stream), adminLine):
 				t.Errorf("CR must reference the admin Secret %q:\n%s", tc.crAdmin, stream)
@@ -907,7 +907,7 @@ func secretNamesIn(stream string) []string {
 		}
 		for _, line := range strings.Split(doc, "\n") {
 			if name, ok := strings.CutPrefix(line, "  name: "); ok {
-				names = append(names, name)
+				names = append(names, strings.Trim(name, "\""))
 				break
 			}
 		}

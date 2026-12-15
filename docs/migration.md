@@ -18,23 +18,22 @@ then run `validate`
 ([How to check the result](#how-to-check-the-result)). The rest of the schema is documented in
 [configuration.md](configuration.md).
 
-- [Before you start](#before-you-start-take-the-old-compose-project-down)
-- [Keys that moved](#keys-that-moved)
-- [Keys that went](#keys-that-went)
-- [New keys](#new-keys)
-- [Rules that got narrower](#rules-that-got-narrower)
-- [The Secret change](#the-secret-change)
-- [Converting a bash env file with `convert`](#converting-a-bash-env-file-with-convert)
-- [How to check the result](#how-to-check-the-result)
+- [Before you start](#before-you-start-take-the-old-compose-project-down) - [Keys that
+  moved](#keys-that-moved) - [Keys that went](#keys-that-went) - [New keys](#new-keys) - [What step
+  2 changed in the artifacts](#what-step-2-of-the-shared-module-adoption-changed-in-the-artifacts) -
+  [Rules that got narrower](#rules-that-got-narrower) - [The Secret change](#the-secret-change) -
+  [Converting a bash env file with `convert`](#converting-a-bash-env-file-with-convert) - [How to
+  check the result](#how-to-check-the-result)
 
 ## Before you start: take the old compose project down
 
-**Docker only.** The compose project name changes. Until now the generated file named its
-project after the container (`docker.container.name`, lower-cased, anything outside
-`[a-z0-9_-]` folded to `-`; `solace` by default). The new key `docker.projectName` defaults to
-`solace-event-brokers`, and the generated file uses it from step 2 of the shared-module
-adoption. The container name is fixed, so a deploy under the new project would find the old
-container still holding its name and fail on a conflict. Take the old project down with the
+**Docker only.** The compose project name changes. Until now the generated file named its project
+after the container (`docker.container.name`, lower-cased, anything outside `[a-z0-9_-]` folded to
+`-`; `solace` by default). The new key `docker.projectName` defaults to `solace-event-brokers`, and
+the generated file writes it as the compose file's `name:`. An earlier build derived the project
+from `docker.name`, so the project to take down is named after the container, not
+`solace-event-brokers`. The container name is fixed, so a deploy under the new project would find
+the old container still holding its name and fail on a conflict. Take the old project down with the
 build you deployed it with, or by hand:
 
 ```
@@ -79,7 +78,8 @@ project name.
 | `kubernetes.loadBalancer.ipPool` | `kubernetes.service.loadBalancer.ipPool` |
 | `kubernetes.loadBalancer.annotations` (a list of `key: value` strings) | `kubernetes.service.annotations` (a map) |
 | `kubernetes.ports` (a list of `name=container[:service][/proto]` strings) | `kubernetes.service.ports` (a list of maps) |
-| `kubernetes.operator.image` (one string) | `kubernetes.operator.image.registry`, `.name` and `.tag` |
+| `kubernetes.operator.image` (one string) | `kubernetes.operator.image.name` and `.tag`; the registry is `image.registry`, the same as the broker's |
+| `kubernetes.operator.watchBrokerNs` | `kubernetes.operator.watchBrokerNamespace` |
 | `kubernetes.operator.cpu` | `kubernetes.operator.resources.cpu` |
 | `kubernetes.operator.mem` | `kubernetes.operator.resources.memory` |
 | `replication.sites[].via.kubernetes.command` | `replication.sites[].via.kubernetes.cli`, `.contextFile` and `.context` |
@@ -141,6 +141,9 @@ nothing.
 | `podman.quadletDir` | Follows from `podman.rootful`: `/etc/containers/systemd` rootful, else `$XDG_CONFIG_HOME/containers/systemd` or `$HOME/.config/containers/systemd` |
 | `podman.baseDir` | Drop it. This release no longer deletes the legacy `<name>-tls-servercertificate.pem` under it: if an old host still holds one (it contains the private key), delete it by hand |
 | `kubernetes.containerSecurity.readOnlyRootFilesystem` | Drop it: a read-only root file system is not supported on any platform |
+| `kubernetes.operator.image.registry` | Drop it: the operator image is always behind `image.registry`, with the `image.*` account; state the registry there |
+| `kubernetes.operator.watchBrokerNs` | Renamed `kubernetes.operator.watchBrokerNamespace` (see above) |
+| `redundancy.sameHost` | Drop it: running all three HA nodes on one host is parked until after v1 |
 | `kubernetes.msgNode.cpu` | Broker CPU is fixed by `scaling.maxConnections` |
 | `<docker\|podman>.resources.cpu` | Not a key on docker or podman: which cpus is `resources.cpuset`, how many is the tier |
 | `kubernetes.runtime`, `docker.runtime`, `podman.runtime` | See `cli` above; the engine program has no free-form key |
@@ -162,13 +165,12 @@ nothing.
 | `docker.projectName` | The compose project name (default `solace-event-brokers`) |
 | `<docker\|podman>.restart` | The restart policy (default `always`) |
 | `<docker\|podman>.imagePullPolicy` | When the engine pulls the image (default `missing`) |
-| `<docker\|podman>.readOnlyRoot` | `true` or `false` (default `false`); this tool supports no read-only root file system, so leave it `false` |
+| `<docker\|podman>.readOnlyRoot` | `false` (the default); this tool supports no read-only root file system, so `true` is refused |
 | `kubernetes.contextFile`, `kubernetes.context` | The kubeconfig file and context, replacing what `kubernetes.command` carried |
 | `kubernetes.secrets.additionalUsers.existing` | A Secret that already holds the additional users |
 | `kubernetes.placement.spread` | `none`, `preferred` (the default) or `required` |
 | `kubernetes.service.type` | `ClusterIP`, `NodePort` or `LoadBalancer` (the default) |
-| `redundancy.sameHost` | Run all three HA nodes on one docker or podman host |
-| `extraHosts` | Host entries for the container's `/etc/hosts`: docker and podman only, written to the artifacts from step 2. **Refused at load on Kubernetes, in every command**, because the operator's resource has no field for host entries |
+| `extraHosts` | Host entries for the container's `/etc/hosts`: docker and podman only (docker `extra_hosts`, podman `AddHost=`, which needs podman 5.3). **Refused at load on Kubernetes, in every command**, because the operator's resource has no field for host entries |
 
 ### New defaults
 
@@ -181,15 +183,45 @@ These are filled when the key is absent, so a file that did not state them behav
 | `<docker\|podman>.imagePullPolicy` | `missing` |
 | `<docker\|podman>.readOnlyRoot` | `false` |
 | `<docker\|podman>.runAs` | the word `default`, which is this tool's default: `1000001:0`, or `1000:0` on rootless podman |
-| `<docker\|podman>.network.mode` | none is filled any more: empty is bridge |
+| `<docker\|podman>.network.mode` | none is filled any more: empty is the project network on docker and `private` on podman |
 | `kubernetes.imagePullPolicy` | `IfNotPresent` |
 | `kubernetes.service.type` | `LoadBalancer` |
 | `kubernetes.placement.spread` | `preferred` |
 
-Keys checked now but not yet applied until step 2: `docker.projectName`, `restart`,
-`imagePullPolicy`, `readOnlyRoot`, the extra `network.mode` words, `redundancy.sameHost`,
-`kubernetes.placement.spread` and `extraHosts`. They are validated at load, and change nothing
-in the generated artifacts until then.
+## What step 2 of the shared-module adoption changed in the artifacts
+
+The keys `docker.projectName`, `restart`, `imagePullPolicy`, the extra `network.mode` words,
+`kubernetes.placement.spread` and `extraHosts` were checked at load from step 1. From step 2
+they take effect on the generated artifacts. Read this before the first deploy:
+
+- **The first deploy after the upgrade redeploys.** The artifacts changed (ownership labels, the
+  compose project name, the deploy digest), so the broker is replaced once. The data directory is
+  untouched.
+- **Docker: the project is renamed.** Take the old project down first, as
+  [above](#before-you-start-take-the-old-compose-project-down). An earlier build derived the project
+  from `docker.name`; it is now `docker.projectName`, default `solace-event-brokers`.
+- **`network.mode` words are all written.** Empty is the project network on docker and `private` on
+  podman. A written `bridge` is docker's shared bridge, and on rootless podman it is podman's bridge
+  (an empty mode there is `private`, which is pasta or slirp4netns). `host` and `none` publish no
+  ports, so a `network.ports` list beside them is refused at load.
+- **Kubernetes security ids are filled.** A pair left unset (`kubernetes.securityContext`
+  `runAsUser` and `fsGroup`, or `kubernetes.containerSecurity` `runAsUser` and `runAsGroup`) is
+  written as `1000001` for the user and `1000002` for the group and `fsGroup`; an unstated file
+  gets both blocks. On OpenShift, where the cluster's security context constraint assigns the ids,
+  write `default` on each pair: it writes no block.
+- **`extraHosts` needs podman 5.3** for podman's `AddHost=`: `validate` errors below it and
+  `deploy` warns and goes on.
+- **`kubernetes.placement.spread`** `none` writes no built-in anti-affinity term, `preferred`
+  writes a preferred term and `required` a required one.
+- **Every artifact carries ownership labels** and Kubernetes documents carry annotations; the
+  operator's `regcred` Secret is unowned. The Secret `data` is base64 only, and the CR and Secrets
+  quote every scalar.
+- **A description the shared module refuses stops the command** with one list: a header
+  (`the <artifact> cannot be written: the shared module found N problem(s); fix each one in the env
+  file ...`) and one indented line per problem.
+- **`remove`** on Kubernetes deletes the broker resource by kind, name and namespace; on docker it
+  feeds a small teardown compose file (project and service name only) to `compose down`, so it no
+  longer needs secret values defined.
 
 ## Rules that got narrower
 
@@ -206,7 +238,11 @@ now:
   digits, `-` and `.`, at most 32 characters.
 - `<docker|podman>.runAs` is `uid:gid` in numbers (or `default`); a user name is refused.
 - Health check times are whole seconds (`5s`, `1m30s`; `500ms` is refused), and on podman a
-  probe token may not hold whitespace or a shell character.
+  `healthCheck.cmd` token may not hold whitespace or a shell character (such as `&`, `?` or
+  `;`): load refuses it naming `podman.healthCheck`, because the unit carries the probe as one
+  command line. A URL with a query string needs another probe, such as a script.
+- `network.ports` beside `network.mode` `host` or `none` is refused: those networks publish no
+  port.
 - `kubernetes.resources.memory` is a Kubernetes quantity (`3410Mi`); it was not checked before.
 - `kubernetes.securityContext` and `containerSecurity` ids come in pairs (or the word `default`
   on both), and `0` is refused.
@@ -229,7 +265,15 @@ This tool adds rules of its own:
   `kubernetes.service.loadBalancer.ip` is one IP address, or one IPv4 and one IPv6 address
   joined by a comma. None was checked before.
 - `<docker|podman>.dataDir` may not be the file system root, and a drive letter or a leading
-  `\` is refused off Windows.
+  `\` is refused off Windows. It is also held to the grammar of the file it is written into: a
+  `:` after the root is refused, and on podman so are whitespace, `$`, a quote and a backtick.
+- `redundancy.<node>.name` is also the container's host name, so a label that starts or ends
+  with `-`, or an empty one (`a..b`), is refused.
+- `<docker|podman>.readOnlyRoot: true` is refused; the key may stay at `false`.
+- `kubernetes.placement.podAntiAffinity` is refused unless `kubernetes.placement.spread` is
+  `none`.
+- `kubernetes.operator.image.registry` and `redundancy.sameHost` are gone and refused as
+  unknown keys; the operator image is always behind `image.registry`.
 
 ## The Secret change
 

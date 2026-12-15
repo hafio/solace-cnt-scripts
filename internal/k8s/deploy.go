@@ -21,7 +21,8 @@ import (
 // directory (020:206-210).
 const brokerYAMLFile = ".broker.yaml"
 
-// DeployBroker renders the PubSubPlusEventBroker CR and applies it on stdin
+// DeployBroker renders the PubSubPlusEventBroker CR (through the shared module's
+// kubernetes.Manifest) and applies it on stdin
 // (020:211). When keepYAML is set it also writes the manifest to .broker.yaml in
 // the current directory for inspection/version control (020:206-210). The CR
 // carries only secret *names*, never secret values, so applying on stdin -- rather
@@ -35,7 +36,10 @@ func (c *Cluster) DeployBroker(ctx context.Context, keepYAML bool) error {
 	if err := c.Preflight(ctx, "create", brokerResource); err != nil {
 		return err
 	}
-	manifest := render.BrokerCR(c.Cfg)
+	manifest, err := render.BrokerCR(c.Cfg)
+	if err != nil {
+		return err
+	}
 	if keepYAML {
 		if err := os.WriteFile(brokerYAMLFile, manifest, 0o644); err != nil {
 			return fmt.Errorf("writing %s: %w", brokerYAMLFile, err)
@@ -161,7 +165,7 @@ func (c *Cluster) PreflightRemoval(ctx context.Context, purge bool) error {
 }
 
 // DeleteBroker removes the broker CR (120:55) via `delete -f - --ignore-not-found`
-// of the rendered manifest, so a repeat teardown is a no-op. When purge is set it
+// of the manifest's name-only form (render.BrokerRefs), so a repeat teardown is a no-op. When purge is set it
 // then deletes the per-role data PVCs (data-<name>-pubsubplus-<role>-0; 120:65-69),
 // one delete per role rather than aborting on the first failure -- an RBAC gap on
 // one PVC must not leave the others behind. `--ignore-not-found` already absorbs
@@ -183,8 +187,15 @@ func (c *Cluster) DeleteBroker(ctx context.Context, purge bool) error {
 	if err := c.PreflightAll(ctx, probes...); err != nil {
 		return err
 	}
+	// By name alone (kubernetes.Manifest.Refs): a delete reads no other key of the env file,
+	// so the whole resource is not rendered -- and a remove on the light load path cannot be
+	// refused for a key it never uses.
+	refs, err := render.BrokerRefs(c.Cfg)
+	if err != nil {
+		return err
+	}
 	c.logf("deleting broker %s in %s", c.Cfg.K8s.Name, c.ns())
-	if err := c.deleteStdin(ctx, render.BrokerCR(c.Cfg)); err != nil {
+	if err := c.deleteStdin(ctx, refs); err != nil {
 		return err
 	}
 	if !purge {

@@ -1,72 +1,87 @@
-name: "solace"
+name: "solace-event-brokers"
 services:
   "solace":
-    image: registry.example.com/solace-pubsub-standard:10.26.0.5
+    image: "registry.example.com/solace-pubsub-standard:10.26.0.5"
+    pull_policy: "missing"
     container_name: "solace"
     hostname: "solace-primary"
     user: "1000001:0"
-    restart: always
+    restart: "always"
     privileged: false
     cap_drop:
     - ALL
     security_opt:
     - no-new-privileges=true
+    mem_limit: "6898m"
     cpuset: "0-1"
-    mem_limit: 6898m
-    shm_size: 2g
+    shm_size: "2g"
     ulimits:
       nofile:
         soft: 2448
         hard: 1048576
       memlock: -1
       core: -1
-    healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:5550/health-check/readiness"]
-      interval: 5s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
-    volumes:
-      - "/opt/solace/data:/var/lib/solace:Z"
+    networks:
+    - default
     environment:
-      routername: "solace-primary"
-      nodetype: "message_routing"
-      redundancy_activestandbyrole: "primary"
-      redundancy_enable: "yes"
-      configsync_enable: "yes"
-      redundancy_group_node_solace-primary_connectvia: "10.0.0.11"
-      redundancy_group_node_solace-primary_nodetype: "message_routing"
-      redundancy_group_node_solace-backup_connectvia: "10.0.0.12"
-      redundancy_group_node_solace-backup_nodetype: "message_routing"
-      redundancy_group_node_solace-monitor_connectvia: "10.0.0.13"
-      redundancy_group_node_solace-monitor_nodetype: "monitoring"
-      configsync_tls_enable: "yes"
-      redundancy_matelink_tls_enable: "yes"
-      tls_servercertificate_filepath: "/mnt/certs/server/tls.pem"
-      system_scaling_maxconnectioncount: "1000"
-      system_scaling_maxqueuemessagecount: "100"
-      system_scaling_maxkafkabridgecount: "0"
-      system_scaling_maxkafkabrokerconnectioncount: "0"
-      system_scaling_maxbridgecount: "25"
-      system_scaling_maxsubscriptioncount: "50000"
-      system_scaling_maxguaranteedmessagesize: "10"
-      messagespool_maxspoolusage: "100000"
-      username_admin_globalaccesslevel: "admin"
-      username_admin_passwordfilepath: "/mnt/secrets/username_admin_password"
-      redundancy_authentication_presharedkey_keyfilepath: "/mnt/secrets/redundancy_authentication_presharedkey_key"
-    labels:
-      solace-util.deploy-sha256: "${SOLACE_DEPLOY_SHA256:-}"
+      "routername": "solace-primary"
+      "nodetype": "message_routing"
+      "redundancy_activestandbyrole": "primary"
+      "redundancy_enable": "yes"
+      "configsync_enable": "yes"
+      "redundancy_group_node_solace-primary_connectvia": "10.0.0.11"
+      "redundancy_group_node_solace-primary_nodetype": "message_routing"
+      "redundancy_group_node_solace-backup_connectvia": "10.0.0.12"
+      "redundancy_group_node_solace-backup_nodetype": "message_routing"
+      "redundancy_group_node_solace-monitor_connectvia": "10.0.0.13"
+      "redundancy_group_node_solace-monitor_nodetype": "monitoring"
+      "configsync_tls_enable": "yes"
+      "redundancy_matelink_tls_enable": "yes"
+      "tls_servercertificate_filepath": "/mnt/certs/server/tls.pem"
+      "system_scaling_maxconnectioncount": "1000"
+      "system_scaling_maxqueuemessagecount": "100"
+      "system_scaling_maxkafkabridgecount": "0"
+      "system_scaling_maxkafkabrokerconnectioncount": "0"
+      "system_scaling_maxbridgecount": "25"
+      "system_scaling_maxsubscriptioncount": "50000"
+      "system_scaling_maxguaranteedmessagesize": "10"
+      "messagespool_maxspoolusage": "100000"
+      "username_admin_globalaccesslevel": "admin"
+      "username_admin_passwordfilepath": "/mnt/secrets/username_admin_password"
+      "redundancy_authentication_presharedkey_keyfilepath": "/mnt/secrets/redundancy_authentication_presharedkey_key"
     secrets:
-      - source: "solace-admin-password"
-        target: /mnt/secrets/username_admin_password
-      - source: "solace-redundancy-psk"
-        target: /mnt/secrets/redundancy_authentication_presharedkey_key
-      - source: "solace-tls-servercertificate"
-        target: /mnt/certs/server/tls.pem
+    - source: "solace-admin-password"
+      target: "/mnt/secrets/username_admin_password"
+    - source: "solace-redundancy-psk"
+      target: "/mnt/secrets/redundancy_authentication_presharedkey_key"
+    - source: "solace-tls-servercertificate"
+      target: "/mnt/certs/server/tls.pem"
+    volumes:
+    - "/opt/solace/data:/var/lib/solace:Z"
+    healthcheck:
+      test:
+      - "CMD"
+      - "curl"
+      - "-fs"
+      - "http://localhost:5550/health-check/readiness"
+      interval: "5s"
+      timeout: "5s"
+      retries: 3
+      start_period: "60s"
+    labels:
+      "app.kubernetes.io/managed-by": "solace-util"
+      "services.solace.com/product": "solace-util"
+      "services.solace.com/solution": "accelerator"
+      "services.solace.com/developed-by": "apac-psg"
+      "deploy.solace.com/instance": "solace"
+      "solace-util.deploy-sha256": "${SOLACE_DEPLOY_SHA256:-}"
+networks:
+  default:
+    driver: bridge
 secrets:
   "solace-admin-password":
-    environment: SOLACE_ADMIN_PASSWORD
+    environment: "SOLACE_ADMIN_PASSWORD"
   "solace-redundancy-psk":
-    environment: SOLACE_REDUNDANCY_PSK
+    environment: "SOLACE_REDUNDANCY_PSK"
   "solace-tls-servercertificate":
-    environment: SOLACE_TLS_SERVERCERTIFICATE
+    environment: "SOLACE_TLS_SERVERCERTIFICATE"

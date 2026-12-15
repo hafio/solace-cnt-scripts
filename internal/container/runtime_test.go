@@ -58,6 +58,10 @@ func TestCtrExecutorRefusesUnapprovedRuntime(t *testing.T) {
 			})
 		}},
 		{"podman deploy", func(cfg *config.Config, rr *capRunner) error {
+			// The unit is rendered before anything runs, and the module refuses an empty
+			// podman block, so the block is filled as a load would fill it: the refusal
+			// under test is the runtime's, not the renderer's.
+			cfg.Podman = ctrCfg(config.Podman, "true").Podman
 			return mgrOver(rr, cfg).deployPodman(context.Background(), cfg.ResolveNode(config.Primary), nil)
 		}},
 		{"listing", func(cfg *config.Config, rr *capRunner) error {

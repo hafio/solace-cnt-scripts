@@ -89,7 +89,9 @@ func TestLoadLightRefusesAnInjectedPullPolicy(t *testing.T) {
 // grammars on the light load too, each only when present -- the operator namespace the
 // operator bundle writes, a Service port name and the update strategy the CR writes, the
 // core-dump limit the compose file writes, an additional username that names a podman
-// secret remove deletes, and a node name.
+// secret remove deletes, a node name (also held to the module's host-name rule), the data
+// directory (also held to the module's mount-source rule for its sink), readOnlyRoot true and
+// a podAntiAffinity beside the default spread, both refused as keys this tool cannot apply.
 func TestLoadLightHoldsThisToolsOwnValues(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, tc := range []struct {
@@ -105,6 +107,14 @@ func TestLoadLightHoldsThisToolsOwnValues(t *testing.T) {
 		{Docker, "docker:\n  ulimits:\n    core: \"-1\\nprivileged: true\"\n", "docker.ulimits.core"},
 		{Podman, "semp:\n  additionalUsers:\n  - username: \"app; rm\"\n", "semp.additionalUsers[0].username"},
 		{Docker, "redundancy:\n  primary:\n    name: Pri_Host\n", "redundancy.primary.name"},
+		{Docker, "redundancy:\n  primary:\n    name: pri-\n", "redundancy.primary.name"},
+		{Podman, "redundancy:\n  backup:\n    name: -bkp\n", "redundancy.backup.name"},
+		{Docker, "docker:\n  dataDir: /srv/data:/etc\n", "docker.dataDir"},
+		{Podman, "podman:\n  dataDir: /srv/data:/etc\n", "podman.dataDir"},
+		{Docker, "docker:\n  readOnlyRoot: true\n", "docker.readOnlyRoot"},
+		{Podman, "podman:\n  readOnlyRoot: true\n", "podman.readOnlyRoot"},
+		{K8s, "kubernetes:\n  placement:\n    podAntiAffinity:\n    - topologyKey: kubernetes.io/hostname\n",
+			"kubernetes.placement.podAntiAffinity"},
 	} {
 		_, err := LoadLight(writeTempYAML(t, tc.body), tc.p)
 		if err == nil || !strings.Contains(err.Error(), tc.key) {

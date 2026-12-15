@@ -447,13 +447,12 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 			})
 			d.block("operator", func(d *doc) {
 				d.block("image", func(d *doc) {
-					d.kv("registry", opImage.registry)
 					d.kv("name", opImage.name)
 					d.kv("tag", opImage.tag)
 				})
 				d.kv("namespace", v.s("SOLOP_NS"))
 				d.kv("watchNamespaces", v.s("SOLOP_WATCH_NS"))
-				boolean(d, "watchBrokerNs", "SOLOP_WATCH_SOLBK_NS")
+				boolean(d, "watchBrokerNamespace", "SOLOP_WATCH_SOLBK_NS")
 				d.block("resources", func(d *doc) {
 					d.kv("cpu", v.s("SOLOP_CPU"))
 					d.kv("memory", v.s("SOLOP_MEM"))
@@ -789,35 +788,42 @@ func lbAnnotations(entries []string) (map[string]string, []string) {
 	return out, warns
 }
 
-// imageRef is a kubernetes.operator.image block as the converter writes it.
+// imageRef is a kubernetes.operator.image block as the converter writes it. The registry
+// is read from SOLOP_IMAGE only to be reported: the operator has no registry key, and its
+// image is always behind image.registry.
 type imageRef struct{ registry, name, tag string }
 
-// operatorImage splits SOLOP_IMAGE, one reference string, into the registry, name and tag
-// of kubernetes.operator.image. The first path part is the registry when it holds a '.' or
-// a ':' or is localhost, the rule docker itself applies; a digest becomes the tag, which
-// the schema reads as a digest when it starts with sha256:.
+// operatorImage splits SOLOP_IMAGE, one reference string, into the registry, name and tag.
+// The first path part is the registry when it holds a '.' or a ':' or is localhost, the rule
+// docker itself applies; a digest becomes the tag, which the schema reads as a digest when
+// it starts with sha256:. Only the name and the tag are written (kubernetes.operator.image
+// has no registry key), so a registry is dropped with a warning that says where it goes.
 func operatorImage(ref string) (imageRef, []string) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return imageRef{}, nil
 	}
 	var out imageRef
+	var warns []string
 	rest := ref
 	if first, after, ok := strings.Cut(rest, "/"); ok &&
 		(strings.ContainsAny(first, ".:") || first == "localhost") {
 		out.registry, rest = first, after
+		warns = append(warns, "SOLOP_IMAGE names the registry "+first+", which was omitted: the operator image is "+
+			"always pulled from image.registry, so state that registry there (the broker image's, with its "+
+			"account) and keep kubernetes.operator.image to the name and the tag")
 	}
 	if name, digest, ok := strings.Cut(rest, "@"); ok {
 		out.name, out.tag = name, digest
-		return out, nil
+		return out, warns
 	}
 	if j := strings.LastIndex(rest, ":"); j >= 0 {
 		out.name, out.tag = rest[:j], rest[j+1:]
-		return out, nil
+		return out, warns
 	}
 	out.name = rest
-	return out, []string{"SOLOP_IMAGE has no tag; kubernetes.operator.image.tag was left unset, so this tool's " +
-		"default operator tag applies"}
+	return out, append(warns, "SOLOP_IMAGE has no tag; kubernetes.operator.image.tag was left unset, so this tool's "+
+		"default operator tag applies")
 }
 
 // redundancy normalises the two bash spellings: the k8s bootstrap wrote

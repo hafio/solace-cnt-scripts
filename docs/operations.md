@@ -200,6 +200,7 @@ of them at runtime**:
 | --- | --- | --- | --- |
 | Docker Compose | 2.23.1 | The `environment:` secret source in the generated compose file, and `-f -` (the file read from stdin, with `--project-directory` for its relative paths -- documented for compose v2 and for standalone v1; nerdctl compose reads it through compose-go, which is not verified here) | `broker deploy` fails on the secret source or the stdin file. Loud. On a host with only the standalone v1 binary, set `docker.compose: docker-compose` |
 | podman | 4.7 | `ShmSize=` and `Ulimit=` in the quadlet unit. Below them: `HostName=` (4.6), `Secret=...,type=mount` with an absolute target and the `Health*=` keys (4.5), `NoNewPrivileges=` and `DropCapability=` (4.4), and `secret create --label` for every secret's change-detection label (4.3). The memory cap rides `PodmanArgs=--memory=` rather than quadlet's own `Memory=` key, which needs **5.5** | Quadlet refuses a unit carrying a key it does not know, so the unit fails to load at deploy time. Loud. `TestQuadletKeysAreWithinTheFloor` holds every key the unit emits to this floor |
+| podman 5.3 (extraHosts only) | 5.3 | `AddHost=` in the quadlet unit, written only when `extraHosts` is stated | `validate` errors on a podman below 5.3 (ending "or remove extraHosts"); `deploy` warns and goes on; an unreadable version is a warning in both |
 | podman 4.7 (adaptive) | 4.7 | `secret create --replace`, which `broker deploy` uses to store a secret in one command | Not a floor: the deploy asks `podman version` once and, when the answer is older than 4.7 or cannot be read, removes the secret with `secret rm --ignore` and then creates it. A preview shows that older pair |
 | Solace broker image | 10.26 | The built-in readiness endpoint the opt-in health check uses with no `cmd` of its own | Refused at load: an older tag and an unidentifiable one are both rejected. This is the one floor that IS checked, because the tag is in the env file rather than on the host |
 | EventBroker operator | bundled 1.4.2 | The `PubSubPlusEventBroker` schema this tool renders | `operator deploy` installs the bundled version. A newer operator already in the cluster prompts before a downgrade -- one the deploy can see; an identity that cannot list Deployments cluster-wide sees only the operator namespace ([Bringing up a fresh cluster](#bringing-up-a-fresh-cluster)) |
@@ -260,7 +261,7 @@ to do:
 - **required** when no operator is installed, or the one running does not watch this
   namespace (`solace-util operator deploy` installs it, or adds the namespace to its watch
   list).
-- The advice changes when `operator deploy` alone would not help: with `watchBrokerNs: false`
+- The advice changes when `operator deploy` alone would not help: with `watchBrokerNamespace: false`
   and the namespace missing from `kubernetes.operator.watchNamespaces` it says to add it
   there first, and when the operator runs in a namespace other than the one
   `kubernetes.operator.namespace` resolves to it says to set that key, since a deploy would
@@ -562,10 +563,9 @@ confirms the redundancy hostnames resolve, and logs in to the configured registr
 creating the engine secrets and writing and starting the artifact.
 
 **The compose project name is declared, not derived.** The generated compose file carries a
-top-level `name:`. Today that is `docker.name`, lowercased with anything outside
-`[a-z0-9_-]` folded to `-`; from step 2 of the shared-module adoption it is `docker.projectName`
-(default `solace-event-brokers`), checked at load already, and **a host deployed under the old
-name needs the old project taken down first** -- see
+top-level `name:`. It is `docker.projectName` (default `solace-event-brokers`); an earlier
+build derived it from `docker.name`, lowercased with anything outside `[a-z0-9_-]` folded to
+`-`, so **a host deployed under the old name needs the old project taken down first** -- see
 [migration.md](migration.md#before-you-start-take-the-old-compose-project-down). Without it,
 compose names the project after the *directory* the file happens to sit in, so generating the
 artifact somewhere else -- or renaming that directory -- silently starts a new project and
@@ -659,15 +659,15 @@ the backup's SEMP service is reachable (before anything is disturbed), releases 
 un-releases activity so the backup takes over, then reverts the backup and waits for
 activity to come home. Backup and monitor hosts are rejected loud. `broker perform
 assert-leader` needs none of this: it acts on this host's own broker, asks first on a backup
-host and refuses the monitor. Prerequisite for `redundancy-test`: the backup's SEMP port must
-be reachable from the primary host. Under the default `network.mode: bridge` nothing is published unless it is
-listed, so every member's `network.ports` has to publish the redundancy ports (8300-8302,
-8741, 55555) for the group to form at all, and the backup's has to publish SEMP too -- 8080,
-or 1943 with TLS; the primary reaches it at the host side of that entry. Under
+host and refuses the monitor. Prerequisite for `redundancy-test`: the backup's SEMP port must be
+reachable from the primary host. On the default network (`network.mode` unset) nothing is
+published unless it is listed, so every member's `network.ports` has to publish the redundancy
+ports (8300-8302, 8741, 55555) for the group to form at all, and the backup's has to publish
+SEMP too -- 8080, or 1943 with TLS; the primary reaches it at the host side of that entry. Under
 `network.mode: host` it is 8080 or 1943 on the backup's own address. A working HA group only
-proves the redundancy ports are open, so the preflight fails loud with the address it tried
-when SEMP is firewalled, and refuses before anything is disturbed when the list maps no SEMP
-port at all.
+proves the redundancy ports are open, so the preflight fails loud with the address it tried when
+SEMP is firewalled, and refuses before anything is disturbed when the list maps no SEMP port at
+all.
 
 **If a `broker perform redundancy-test` run dies partway** (including Ctrl-C, which runs no cleanup), the
 group can be left released or failed over. Restore it with `no redundancy release-activity`
@@ -782,7 +782,8 @@ changed artifact -- see [Re-deploying is safe and explicit](#re-deploying-is-saf
 
 **Networking moves in the same upgrade.** Earlier builds defaulted
 `<docker|podman>.network.mode` to `host`, and gave `mode: bridge` with no `ports` the 17
-Kubernetes default ports. Now an env file with no `network` block renders `bridge`, and
+Kubernetes default ports. Now an env file with no `network` block gets the engine's default
+network (the project network on docker, `private` on podman), and
 `network.ports` is never defaulted, so nothing is published: approving that restart takes a
 host-networked broker off the network -- clients cannot connect, and an HA group cannot
 re-form -- and declining it still leaves the new artifact in place for the next restart to

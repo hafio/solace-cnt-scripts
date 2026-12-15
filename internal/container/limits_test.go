@@ -13,7 +13,6 @@ import (
 	"github.com/hafio/go-deploy-utility/rootless"
 
 	"solace/internal/config"
-	"solace/internal/render"
 )
 
 // The healthy answers every other test's fixture leans on. nr_open at the kernel
@@ -795,7 +794,7 @@ func TestPamCoreValue(t *testing.T) {
 // artifact does not ask for would pass while the broker started under-provisioned.
 func TestLimitsCheckAssertsWhatTheArtifactAsks(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
-	unit := string(render.Quadlet(cfg, cfg.ResolveNode(config.Primary)))
+	unit := string(mustQuadlet(t, cfg, cfg.ResolveNode(config.Primary)))
 	for _, want := range []string{
 		"Ulimit=nofile=" + config.ContainerNoFile(),
 		"LimitNOFILE=" + config.ContainerNoFile(),
@@ -805,7 +804,7 @@ func TestLimitsCheckAssertsWhatTheArtifactAsks(t *testing.T) {
 		}
 	}
 	dcfg := ctrCfg(config.Docker, "false")
-	compose := string(render.Compose(dcfg, dcfg.ResolveNode(config.Primary)))
+	compose := string(mustCompose(t, dcfg, dcfg.ResolveNode(config.Primary)))
 	if !strings.Contains(compose, "hard: 1048576") {
 		t.Errorf("compose must ask for the same hard limit the check asserts:\n%s", compose)
 	}

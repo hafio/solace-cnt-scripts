@@ -381,8 +381,7 @@ func (c *Config) applyK8sDefaults() {
 	setDefault(&c.K8s.Operator.Resources.Memory, "512Mi")
 
 	// The Service the CR has always asked for, and the spread the built-in anti-affinity
-	// below has always given. Both are checked now; the spread reaches the CR from step 2
-	// of the adoption round.
+	// below has always given.
 	setDefault(&c.K8s.Service.Type, "LoadBalancer")
 	setDefault(&c.K8s.Placement.Spread, "preferred")
 
@@ -402,13 +401,13 @@ func (c *Config) applyK8sDefaults() {
 	// is in internal/k8s/assets/operator-1.4.2.yaml.tmpl and, commented out, in
 	// internal/examples/assets/full.yaml).
 
-	// The four security ids are not filled: unset writes no securityContext block, and
-	// the operator applies its own 1000001/1000002. The module takes an unset pair as
-	// stating none.
+	// The four security ids are not filled here: the CR renderer writes 1000001 and 1000002
+	// for an unset pair (render.DefaultUserID), and none for the word default, which is what
+	// an OpenShift cluster needs. The module takes an unset pair as stating none.
 }
 
-// The default compose project name (docker.projectName). Checked now; the compose file
-// takes it from step 2 of the adoption round.
+// The default compose project name (docker.projectName), written as the compose file's
+// `name:`.
 const DefaultProjectName = "solace-event-brokers"
 
 func (c *Config) applyContainerDefaults(p Platform) {
@@ -445,8 +444,8 @@ func (c *Config) applyContainerDefaults(p Platform) {
 	applyEngineDefaults(&c.Podman.Engine)
 
 	// network.mode is NOT filled: empty is the engine's own default network, and host
-	// networking is an opt-in widening (docs/container-security.md, rule 1). The
-	// renderers write bridge for anything but host until step 2 of the adoption round.
+	// networking is an opt-in widening (docs/container-security.md, rule 1). A word that is
+	// stated is written as it stands (render.Compose, render.Quadlet).
 	// network.ports is passed through as written and never defaulted, so an empty list
 	// publishes nothing.
 
@@ -558,8 +557,8 @@ func (c *Config) NetworkBlock(p Platform) envblock.Network {
 }
 
 // HostNetwork reports whether the platform p shares the host's network (network.mode
-// host). Every other mode, the empty one included, is written as today's bridge until
-// step 2 of the adoption round.
+// host). Every other mode, the empty one included, is a network of its own, and the
+// artifacts write the word as it stands (render.Compose, render.Quadlet).
 func (c *Config) HostNetwork(p Platform) bool { return c.NetworkBlock(p).Mode == "host" }
 
 func setDefault(p *string, v string) {

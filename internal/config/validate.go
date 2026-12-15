@@ -272,10 +272,20 @@ func (c *Config) validateHostPaths(p Platform) error {
 // is deployed.
 var nodeNameRE = regexp.MustCompile(`^[a-z0-9.-]+$`)
 
-// validNodeName holds one node name to nodeNameRE, ignoring an empty value: emptiness is
-// requireAll's job, and a standalone file may leave every name out.
+// validNodeName holds one node name to nodeNameRE and to the module's host-name rule,
+// ignoring an empty value: emptiness is requireAll's job, and a standalone file may leave
+// every name out.
 func validNodeName(field, value string) error {
-	if value == "" || nodeNameRE.MatchString(value) {
+	if value == "" {
+		return nil
+	}
+	if nodeNameRE.MatchString(value) {
+		// The name is also the container's host name, written into the compose file and the
+		// quadlet unit: the module's RFC 1123 rule applies on top (a label that starts or ends
+		// with '-', an empty label). The stricter of the two holds.
+		if fe := workload.ValidHostName(value); fe != nil {
+			return fe.At(field)
+		}
 		return nil
 	}
 	return fmt.Errorf("%s may hold only lower-case letters, digits, '-' and '.' (the value is not shown): it "+
@@ -1436,15 +1446,6 @@ func (c *Config) validateContainer(p Platform) error {
 			return err
 		}
 	}
-	// Under sameHost each role's container is <name>-<role>, and the longest of those,
-	// <name>-monitor, has to stay a name the module's rule accepts.
-	if c.Redundancy.SameHost {
-		if n := len(cb.Name) + len("-monitor"); n > maxDNSLabelLen {
-			return fmt.Errorf("%s.name is %d characters, too long under redundancy.sameHost: the monitor's "+
-				"container is <name>-monitor, %d characters, and a container name stops at %d. Use at most %d "+
-				"characters", key, len(cb.Name), n, maxDNSLabelLen, maxDNSLabelLen-len("-monitor"))
-		}
-	}
 	// The tier decides HOW MANY cpus the broker gets; resources.cpuset decides which. A
 	// set of the wrong size silently resizes the broker, which is the one mistake the
 	// tier exists to prevent -- and it is invisible afterwards, since nothing downstream
@@ -1490,6 +1491,16 @@ func (c *Config) validateContainer(p Platform) error {
 // it too: remove --delete-data empties this directory.
 func validDataDir(key, dir string) error {
 	if SafeDataDir(dir) {
+		// The path is written as-is into the compose volume or the quadlet Volume= line, so
+		// it is held to that sink's grammar too: a leading '\', a UNC path or a ':' after
+		// the root is refused (the module's rule).
+		sink := workload.SinkCompose
+		if key == "podman" {
+			sink = workload.SinkQuadlet
+		}
+		if fe := workload.CheckMountSource(sink, dir); fe != nil {
+			return fe.At(key + ".dataDir")
+		}
 		return nil
 	}
 	return fmt.Errorf("%s.dataDir must be an absolute path below the file system root (the value is not shown; "+

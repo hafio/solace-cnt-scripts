@@ -478,7 +478,7 @@ const installKey = "operator install"
 // this broker AND as not installed. Now the one Deployment findOperatorDeployment resolves
 // decides it, and the advice is what would actually fix it -- `operator deploy` alone
 // cannot add the broker namespace when this env file leaves it out of the watch list
-// (watchBrokerNs: false), and it installs a SECOND operator when the running one lives in
+// (watchBrokerNamespace: false), and it installs a SECOND operator when the running one lives in
 // another namespace.
 //
 // onlyNS is set when the cluster-wide list was refused and only that namespace was read.
@@ -501,7 +501,7 @@ func (c *Cluster) operatorInstallRow(opNS string, dep *deploymentItem, onlyNS st
 		fixes = append(fixes, fmt.Sprintf("set kubernetes.operator.namespace: %s", dep.Metadata.Namespace))
 	}
 	if desired := desiredWatch(c.Cfg); len(desired) > 0 && !containsString(desired, ns) {
-		fixes = append(fixes, fmt.Sprintf("add %q to kubernetes.operator.watchNamespaces (watchBrokerNs is false)", ns))
+		fixes = append(fixes, fmt.Sprintf("add %q to kubernetes.operator.watchNamespaces (watchBrokerNamespace is false)", ns))
 	}
 	if dep == nil && onlyNS != "" {
 		return warnRow(installKey, "unknown -- no operator in %s, and the rest of the cluster could not be "+

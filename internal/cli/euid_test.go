@@ -158,7 +158,7 @@ func TestGenerateIgnoresTheEUID(t *testing.T) {
 			if err != nil {
 				t.Fatalf("generate renders from any account: %v", err)
 			}
-			if !strings.HasPrefix(out, "[Unit]") {
+			if !strings.Contains(out, "\n[Unit]\n") {
 				t.Errorf("expected a quadlet unit on stdout, got:\n%s", out)
 			}
 			if len(rr.calls) != 0 {

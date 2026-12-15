@@ -413,9 +413,17 @@ func opCtrGenArtifact(a *App) error {
 	}
 	id := a.Cfg.ResolveNode(role)
 	if a.Platform == config.Podman {
-		return emitOrWrite(a, render.Quadlet(a.Cfg, id), "quadlet unit")
+		unit, err := render.Quadlet(a.Cfg, id)
+		if err != nil {
+			return err
+		}
+		return emitOrWrite(a, unit, "quadlet unit")
 	}
-	return emitOrWrite(a, render.Compose(a.Cfg, id), "compose file")
+	file, err := render.Compose(a.Cfg, id)
+	if err != nil {
+		return err
+	}
+	return emitOrWrite(a, file, "compose file")
 }
 
 // opCtrGenSecrets renders the shell that supplies this host's secrets (podman:

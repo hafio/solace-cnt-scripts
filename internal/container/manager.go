@@ -231,7 +231,50 @@ func (m *Manager) Check(ctx context.Context) error {
 	}
 	// fix=false: `validate` promises a run that disturbs nothing, so the linger row
 	// reports rather than enabling (rootless.go).
-	return errors.Join(m.checkLimits(ctx, false), m.checkDNS(ctx), m.checkPodmanHost(ctx, false))
+	return errors.Join(m.checkLimits(ctx, false), m.checkDNS(ctx), m.checkPodmanHost(ctx, false),
+		m.checkExtraHostsFloor(ctx, true))
+}
+
+// checkExtraHostsFloor holds this host's podman to the module's floor for extraHosts
+// (podman.Floor, 5.3), the first release whose quadlet takes the AddHost= key a unit writes
+// for them. It asks only when the env file states extraHosts on podman: nothing else the unit
+// writes needs more than this tool's own 4.7.
+//
+// Below the floor it is an error when validating, so the file is not passed with a unit that
+// may not load, and a warning on a deploy, which goes on: the host's own podman may have the
+// key back-ported, and only a start tells. A podman whose version cannot be read, or told, is
+// a warning either way: `validate` may be run on a machine that is not the deploy host, and
+// a failure here means the answer could not be read, not that the file is wrong. Under the
+// Echo runner nothing is probed, as everywhere else.
+func (m *Manager) checkExtraHostsFloor(ctx context.Context, validating bool) error {
+	if m.P != config.Podman || len(m.Cfg.ExtraHosts) == 0 || m.isEcho() {
+		return nil
+	}
+	unreadable := func(why any) error {
+		m.progress().Warn("extraHosts was not checked against this host's podman (the unit's AddHost= needs "+
+			"podman %s): %v", podman.Floor, why)
+		return nil
+	}
+	base, err := m.base()
+	if err != nil {
+		return unreadable(err)
+	}
+	out, err := engine.Output(ctx, m.R, podman.Version(base))
+	if err != nil {
+		return unreadable(err)
+	}
+	err = podman.CheckFloor(strings.TrimSpace(string(out)), podman.Floor)
+	var below *podman.FloorError
+	switch {
+	case err == nil:
+		return nil
+	case !errors.As(err, &below):
+		return unreadable(err)
+	case validating:
+		return fmt.Errorf("extraHosts: %w; or remove extraHosts", err)
+	}
+	m.progress().Warn("extraHosts: %v; or remove extraHosts. The deploy goes on", err)
+	return nil
 }
 
 // CheckEnv writes the effective container configuration, mirroring k8s.CheckEnv.
@@ -246,9 +289,11 @@ func (m *Manager) CheckEnv() {
 		mode = "HA redundancy group (primary + backup + monitor)"
 	}
 
-	network := "host"
-	if !cfg.HostNetwork(m.P) {
-		network = fmt.Sprintf("bridge ports=%d", len(nw.Ports))
+	// The network word as the artifact states it; empty is the sink's own default (the
+	// project's network on docker, private on podman). host and none publish no port.
+	network := orValue(nw.Mode, "default")
+	if nw.Mode != "host" && nw.Mode != "none" {
+		network = fmt.Sprintf("%s ports=%d", network, len(nw.Ports))
 	}
 
 	tls := "(not configured)"
@@ -495,6 +540,8 @@ func (m *Manager) Deploy(ctx context.Context, role config.Role) error {
 		if err := m.checkPodmanEUID(); err != nil {
 			return err
 		}
+		// A warning only: the deploy goes on (checkExtraHostsFloor).
+		_ = m.checkExtraHostsFloor(ctx, false)
 	}
 	secrets, err := m.prepareSecrets()
 	if err != nil {
@@ -753,7 +800,10 @@ func (m *Manager) cancelled() {
 func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secrets []render.ContainerSecret) error {
 	unit := filepath.ToSlash(filepath.Join(m.Cfg.Podman.QuadletDir, m.name()+".container"))
 	svc := m.name() + ".service"
-	body := render.Quadlet(m.Cfg, id)
+	body, err := render.Quadlet(m.Cfg, id)
+	if err != nil {
+		return err
+	}
 
 	unitChanged := m.unitChanged(unit, body)
 	base, err := m.base()
@@ -840,7 +890,10 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 	if err != nil {
 		return err
 	}
-	file := render.Compose(m.Cfg, id)
+	file, err := render.Compose(m.Cfg, id)
+	if err != nil {
+		return err
+	}
 	env, err := m.composeSecretEnv(m.isEcho())
 	if err != nil {
 		return err
@@ -1070,25 +1123,27 @@ func (m *Manager) removePodmanSecrets(ctx context.Context) error {
 	return keyErr
 }
 
-// deleteDocker takes the compose project down, with the file rendered now fed on stdin
-// like the deploy's, so no compose file has to be on this host. compose finds the project
-// by the file's own name: key, so a deployment an earlier build created from a file on
-// disk comes down the same way, and a project that is not there is not an error. Down
-// interpolates the whole model, so every secret is DEFINED (as a placeholder: nothing
-// reads a value, which is why a moved certificate cannot block a teardown) and the
-// deploy-digest variable falls back to its empty default. Primary is the identity
-// because a down needs the service and project names, which no role changes.
+// deleteDocker takes the compose project down, with the teardown file rendered now fed on
+// stdin like the deploy's, so no compose file has to be on this host. The file names the
+// project and its one service and nothing else (render.ComposeTeardown), so a remove needs
+// only docker.projectName and docker.name of the env file, and a moved certificate or an
+// unset secret cannot block a teardown: nothing is declared, so nothing is interpolated and
+// no value is read. compose finds the project by the file's own name: key, so a deployment an
+// earlier build created from a file on disk comes down the same way, and a project that is
+// not there is not an error. (The project is docker.projectName; an earlier build derived it
+// from docker.name, so a deployment of that build is taken down before the upgrade --
+// docs/migration.md.) The down form of the module's own is settled in step 3 of the adoption
+// round.
 func (m *Manager) deleteDocker(ctx context.Context) error {
 	c, err := m.composeCmd()
 	if err != nil {
 		return err
 	}
-	env, err := m.composeSecretEnv(true)
+	file, err := render.ComposeTeardown(m.Cfg)
 	if err != nil {
 		return err
 	}
-	file := render.Compose(m.Cfg, m.Cfg.ResolveNode(config.Primary))
-	return engine.Run(ctx, m.R, containercli.ComposeDown(c.Argv(), file, m.projectDir(), env))
+	return engine.Run(ctx, m.R, containercli.ComposeDown(c.Argv(), file, m.projectDir(), nil))
 }
 
 // purgeData empties <platform>.dataDir and LEAVES THE DIRECTORY. Removing it would

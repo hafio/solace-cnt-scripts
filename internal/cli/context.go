@@ -177,6 +177,9 @@ func (a *App) load(cmd *cobra.Command) error {
 			return err
 		}
 	}
+	// The Kubernetes documents carry the tool's version as an annotation; the version is the
+	// linker's, so it is stamped here rather than read from the env file.
+	cfg.SetToolVersion(version)
 	a.Cfg = cfg
 	if err := a.fillStandaloneNodeName(full); err != nil {
 		return err

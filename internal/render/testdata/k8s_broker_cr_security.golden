@@ -1,44 +1,52 @@
-apiVersion: pubsubplus.solace.com/v1beta1
-kind: PubSubPlusEventBroker
+apiVersion: "pubsubplus.solace.com/v1beta1"
+kind: "PubSubPlusEventBroker"
 metadata:
-  namespace: solace
-  name: dev-broker
+  name: "dev-broker"
+  namespace: "solace"
+  labels:
+    "app.kubernetes.io/managed-by": "solace-util"
+    "services.solace.com/product": "solace-util"
+    "services.solace.com/solution": "accelerator"
+    "services.solace.com/developed-by": "apac-psg"
+    "deploy.solace.com/instance": "dev-broker"
+  annotations:
+    "deploy.solace.com/lib": "go-deploy-devel"
 spec:
   image:
     repository: "registry.example.com/solace-pubsub-standard"
     tag: "10.26.0.8755"
-    pullPolicy: IfNotPresent
+    pullPolicy: "IfNotPresent"
     pullSecrets:
-    - name: dev-broker-image-pull
+    - name: "dev-broker-image-pull"
   serviceAccount:
-    name: solace-sa
-  adminCredentialsSecret: dev-broker-admin
-  monitoringCredentialsSecret: dev-broker-admin
+    name: "solace-sa"
+  adminCredentialsSecret: "dev-broker-admin"
+  monitoringCredentialsSecret: "dev-broker-admin"
   redundancy: true
-  preSharedAuthKeySecret: dev-broker-admin
-  updateStrategy: automatedRolling
+  preSharedAuthKeySecret: "dev-broker-admin"
+  updateStrategy: "automatedRolling"
   podDisruptionBudgetForHA: true
   systemScaling:
-    system_scaling_maxconnectioncount: 100
-    system_scaling_maxqueuemessagecount: 100
-    system_scaling_maxkafkabridgecount: 0
-    system_scaling_maxkafkabrokerconnectioncount: 0
-    system_scaling_maxbridgecount: 25
-    system_scaling_maxsubscriptioncount: 50000
-    system_scaling_maxguaranteedmessagesize: 10
-    messagespool_maxspoolusage: 10000
+    "system_scaling_maxconnectioncount": 100
+    "system_scaling_maxqueuemessagecount": 100
+    "system_scaling_maxkafkabridgecount": 0
+    "system_scaling_maxkafkabrokerconnectioncount": 0
+    "system_scaling_maxbridgecount": 25
+    "system_scaling_maxsubscriptioncount": 50000
+    "system_scaling_maxguaranteedmessagesize": 10
+    "messagespool_maxspoolusage": 10000
     messagingNodeCpu: "2"
-    messagingNodeMemory: 3410Mi
+    messagingNodeMemory: "3410Mi"
   storage:
-    useStorageClass: standard
-    messagingNodeStorageSize: 30Gi
-    monitorNodeStorageSize: 5Gi
+    useStorageClass: "standard"
+    messagingNodeStorageSize: "30Gi"
+    monitorNodeStorageSize: "5Gi"
   timezone: "Asia/Singapore"
   tls:
-    serverTlsConfigSecret: dev-broker-tls
+    serverTlsConfigSecret: "dev-broker-tls"
     enabled: true
-    certFilename: tls.crt
-    certKeyFilename: tls.key
+    certFilename: "tls.crt"
+    certKeyFilename: "tls.key"
   securityContext:
     runAsUser: 1000001
     fsGroup: 1000002
@@ -46,47 +54,47 @@ spec:
     runAsUser: 1000001
     runAsGroup: 1000002
   nodeAssignment:
-  - name: Primary
+  - name: "Primary"
     spec:
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
           - weight: 100
             podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
+              topologyKey: "kubernetes.io/hostname"
               labelSelector:
                 matchLabels:
-                  app.kubernetes.io/name: pubsubpluseventbroker
+                  "app.kubernetes.io/name": "pubsubpluseventbroker"
               namespaces:
-              - solace
-  - name: Backup
+              - "solace"
+  - name: "Backup"
     spec:
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
           - weight: 100
             podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
+              topologyKey: "kubernetes.io/hostname"
               labelSelector:
                 matchLabels:
-                  app.kubernetes.io/name: pubsubpluseventbroker
+                  "app.kubernetes.io/name": "pubsubpluseventbroker"
               namespaces:
-              - solace
-  - name: Monitor
+              - "solace"
+  - name: "Monitor"
     spec:
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
           - weight: 100
             podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
+              topologyKey: "kubernetes.io/hostname"
               labelSelector:
                 matchLabels:
-                  app.kubernetes.io/name: pubsubpluseventbroker
+                  "app.kubernetes.io/name": "pubsubpluseventbroker"
               namespaces:
-              - solace
+              - "solace"
   service:
-    type: LoadBalancer
+    type: "LoadBalancer"
     annotations:
-      metallb.universe.tf/loadBalancerIPs: 10.0.0.50
-      metallb.io/loadBalancerIPs: 10.0.0.50
+      "metallb.universe.tf/loadBalancerIPs": "10.0.0.50"
+      "metallb.io/loadBalancerIPs": "10.0.0.50"

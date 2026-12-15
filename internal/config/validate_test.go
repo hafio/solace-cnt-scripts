@@ -28,8 +28,10 @@ func engineOf(c *Config, p Platform) *Engine {
 // TestOwnRuleNodeNames: a node name is the broker's routername, so it holds only
 // lower-case letters, digits, '-' and '.'. An upper-case letter is refused and the value
 // is never lower-cased, so the file says exactly what is deployed; the refusal names the
-// role's key and does not show the name. Standalone holds a written name to the same rule
-// and may leave it out. Kubernetes never reads the three names.
+// role's key and does not show the name. The name is also the container's host name, so the
+// module's RFC 1123 rule holds it too: a label that starts or ends with '-' or is empty is
+// refused. Standalone holds a written name to the same rules and may leave it out.
+// Kubernetes never reads the three names.
 func TestOwnRuleNodeNames(t *testing.T) {
 	roles := []struct {
 		field string
@@ -52,7 +54,8 @@ func TestOwnRuleNodeNames(t *testing.T) {
 					t.Errorf("%s: %s = %q must be accepted: %v", p, r.field, good, err)
 				}
 			}
-			for _, bad := range []string{"Solace-P", "solace_p", "solace p", "node/1", "n\u00f6de"} {
+			for _, bad := range []string{"Solace-P", "solace_p", "solace p", "node/1", "n\u00f6de", "-solace", "broker-", "a..b",
+				"mq.-1"} {
 				c := validContainerConfig(p, "true")
 				r.set(c, bad)
 				err := c.Validate(p)
@@ -304,37 +307,6 @@ func TestOwnRuleImageTagIsNotADigest(t *testing.T) {
 	}
 }
 
-// TestOwnRuleSameHostMonitorName: under redundancy.sameHost each role's container is
-// <name>-<role>, and the longest, <name>-monitor, has to stay within the 63 characters of
-// a container name. The refusal names <platform>.name and the key that makes it matter.
-func TestOwnRuleSameHostMonitorName(t *testing.T) {
-	for _, p := range []Platform{Docker, Podman} {
-		key := platformKey(p) + ".name"
-		c := validContainerConfig(p, "true")
-		c.Redundancy.SameHost = true
-		setContainerName(c, p, strings.Repeat("a", 55))
-		if err := c.Validate(p); err != nil {
-			t.Errorf("%s: a name of 55 characters leaves <name>-monitor at 63 and must be accepted: %v", p, err)
-		}
-		setContainerName(c, p, strings.Repeat("a", 56))
-		err := c.Validate(p)
-		if err == nil {
-			t.Errorf("%s: a name of 56 characters makes <name>-monitor 64 and must be refused", p)
-			continue
-		}
-		for _, want := range []string{key, "redundancy.sameHost", "-monitor"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("%s: error %q should mention %q", p, err, want)
-			}
-		}
-		// Without sameHost the name is only the module's to bound.
-		c.Redundancy.SameHost = false
-		if err := c.Validate(p); err != nil {
-			t.Errorf("%s: without sameHost a 56-character name is valid: %v", p, err)
-		}
-	}
-}
-
 // TestOwnRuleDataDirIsAbsolute: the data directory is the host side of a bind mount and
 // what --delete-data empties, so it must be absolute -- a relative one is read by podman as
 // a named volume. The refusal names <platform>.dataDir without showing the path; an empty
@@ -366,6 +338,80 @@ func TestOwnRuleDataDirIsAbsolute(t *testing.T) {
 		if err := c.Validate(p); err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("%s: an empty %s: err = %v, want it named as missing", p, key, err)
 		}
+	}
+}
+
+// TestOwnRuleDataDirHoldsTheSinkGrammar: the data directory is written as-is into the compose
+// volume (docker) or the quadlet Volume= line (podman), so the module's mount-source rule for
+// that sink holds it on top of this tool's own: a ':' after the root would add a field to the
+// mount line. The refusal names <platform>.dataDir and does not show the path.
+func TestOwnRuleDataDirHoldsTheSinkGrammar(t *testing.T) {
+	for _, p := range []Platform{Docker, Podman} {
+		key := platformKey(p) + ".dataDir"
+		c := validContainerConfig(p, "false")
+		engineOf(c, p).DataDir = "/srv/solace-secret-dir:/etc"
+		err := c.Validate(p)
+		if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "':'") {
+			t.Fatalf("%s: a ':' in %s: err = %v, want the mount-source refusal naming the key", p, key, err)
+		}
+		if strings.Contains(err.Error(), "solace-secret-dir") {
+			t.Errorf("%s: the error must not show the path: %v", p, err)
+		}
+	}
+}
+
+// TestRefusedWhenItCannotBeApplied: readOnlyRoot true on docker and podman (this tool supports
+// no read-only root file system) and kubernetes.placement.podAntiAffinity beside a spread other
+// than none are refused, each naming the key (both keys for the second) with what to do.
+// False, unstated and spread none pass, and the platform not loaded is not asked.
+func TestRefusedWhenItCannotBeApplied(t *testing.T) {
+	on, off := true, false
+	for _, p := range []Platform{Docker, Podman} {
+		key := platformKey(p) + ".readOnlyRoot"
+		c := validContainerConfig(p, "false")
+		ro := &c.Docker.ReadOnlyRoot
+		if p == Podman {
+			ro = &c.Podman.ReadOnlyRoot
+		}
+		*ro = &off
+		if err := c.Validate(p); err != nil {
+			t.Errorf("%s: %s false must be accepted: %v", p, key, err)
+		}
+		*ro = &on
+		err := c.Validate(p)
+		if err == nil || !strings.Contains(err.Error(), key+" is true") || !strings.Contains(err.Error(), "set it to false") {
+			t.Errorf("%s: %s true: err = %v, want a refusal naming the key and saying to remove it or set false", p, key, err)
+		}
+		other := Docker
+		if p == Docker {
+			other = Podman
+		}
+		if err := c.refuseUnappliable(other); err != nil {
+			t.Errorf("%s: %s true is not asked on %s: %v", p, key, other, err)
+		}
+	}
+
+	term := []PodAffinityTerm{{TopologyKey: "kubernetes.io/hostname"}}
+	for _, spread := range []string{"", "preferred", "required"} {
+		c := validK8sConfig()
+		c.K8s.Placement.PodAntiAffinity = term
+		c.K8s.Placement.Spread = spread
+		err := c.Validate(K8s)
+		if err == nil || !strings.Contains(err.Error(), "kubernetes.placement.podAntiAffinity") ||
+			!strings.Contains(err.Error(), "kubernetes.placement.spread") {
+			t.Errorf("spread %q: err = %v, want a refusal naming podAntiAffinity and spread", spread, err)
+		}
+	}
+	c := validK8sConfig()
+	c.K8s.Placement.PodAntiAffinity = term
+	c.K8s.Placement.Spread = "none"
+	if err := c.Validate(K8s); err != nil {
+		t.Errorf("podAntiAffinity with spread none must be accepted: %v", err)
+	}
+	c.K8s.Placement.Spread = "required"
+	c.K8s.Placement.PodAntiAffinity = nil
+	if err := c.Validate(K8s); err != nil {
+		t.Errorf("a spread with no podAntiAffinity must be accepted: %v", err)
 	}
 }
 

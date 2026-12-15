@@ -32,7 +32,7 @@ only own the first, which is what this document is about.
 
 | # | Rule | Docker | Podman | Kubernetes | Passes when |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Deny extended privileges | `privileged: false`, `cap_drop: [ALL]`, bridge networking unless host is asked for | `DropCapability=all`, the engine's private network (bridge rootful, pasta or slirp4netns rootless) unless host is asked for; there is no `Privileged=` key, so never widen | operator's job | audit greps 2 and 3 find the negatives, 4 finds nothing, 5 finds only asked-for host networking |
+| 1 | Deny extended privileges | `privileged: false`, `cap_drop: [ALL]`, the project network unless host or none is asked for | `DropCapability=all`, `Network=` left to podman's `private` default (bridge rootful, pasta or slirp4netns rootless) unless host or none is asked for; there is no `Privileged=` key, so never widen | operator's job | audit greps 2 and 3 find the negatives, 4 finds nothing, 5 finds only asked-for host networking |
 | 2 | Deny privilege escalation | `security_opt: no-new-privileges=true` | `NoNewPrivileges=true` | operator's job (`allowPrivilegeEscalation: false` in a raw pod spec) | grep 1 finds it in every container artifact |
 | 3 | Run as a non-root identity | `user:` always emitted | `User=` always emitted, `Group=` whenever the run user carries a gid | non-zero `runAsUser`/`runAsGroup`/`fsGroup`, or unset where the operator or an SCC assigns them | grep 7 finds an identity in every artifact, never uid 0 on a privileged engine, and grep 10 finds SCC handling where OpenShift is a target |
 | 4 | Bind only non-root ports | published ports are the operator's own list, passed through | same | `kubernetes.service.ports` passed through, or the operator's default Service ports (8008/1443/1943 among them) when unset | grep 8 finds none of 80, 443 or 843 |
@@ -68,15 +68,17 @@ the same image on Kubernetes, below, is the evidence that nothing the broker doe
 
 **Host networking is a widening too -- the one this document permits, and only on an explicit
 opt-in.** `network_mode: host`, `Network=host` or `hostNetwork: true` put the container in the
-host's network namespace: it sees every host interface, loopback included, binds its listeners
-on all of them, and what can reach it is left to the host firewall. Default to the engine's
-own private network -- a bridge on docker and rootful podman; rootless podman's default is
-pasta, or slirp4netns before podman 5.0 -- publish only the ports the operator lists, and
-render host networking only when the operator asks for it, so the choice is visible in the
-artifact (rule 7). This tool
-treats an unset `network.mode` as `bridge` (no default is filled) and passes `network.ports`
-through with both sides of each entry written, so an empty list publishes nothing -- and an
-HA member on bridge must list its redundancy and SEMP ports itself.
+host's network namespace: it sees every host interface, loopback included, binds its listeners on
+all of them, and what can reach it is left to the host firewall. Default to the engine's own private
+network -- the project network on docker; on podman `private`, a bridge when rootful, pasta or
+slirp4netns before podman 5.0 when rootless -- publish only the ports the operator lists, and render
+host networking only when the operator asks for it, so the choice is visible in the artifact (rule
+7). This tool writes every `network.mode` word as stated (docker: `bridge`, `host`, `none`; podman:
+`private`, `bridge`, `pasta`, `slirp4netns`, `host`, `none`) and fills no default: unset is the
+project network on docker and `private` on podman. It passes `network.ports` through with both sides
+of each entry written, so an empty list publishes nothing, and `host` and `none` publish no ports at
+all (a ports list beside them is refused at load). An HA member on a bridge must list its redundancy
+and SEMP ports itself.
 
 The Solace `PubSubPlusEventBroker` CRD exposes no `privileged` field, so a tool rendering
 that CR cannot state this rule either way. The operator hardcodes `privileged: false` plus
@@ -126,7 +128,9 @@ means a future image tag silently changes who your broker runs as. The one place
 unset is Kubernetes when the operator or an OpenShift SecurityContextConstraints object (an
 SCC, OpenShift's admission policy for pod identities and privileges) assigns the ids for you -- then
 document the default you inherit (the Solace operator's 1000001/1000002 with
-`runAsNonRoot: true`), because that default is now part of your posture.
+`runAsNonRoot: true`), because that default is now part of your posture. This tool writes
+`1000001` (user) and `1000002` (group and `fsGroup`) into the CR itself for each pair left
+unset, and writes no block for a pair stated as `default`: OpenShift users write `default`.
 
 Which uid depends on whether the engine is privileged, and this is the part that is easy to
 get wrong:
@@ -140,13 +144,13 @@ get wrong:
 Group 0 is not root-the-user: the Solace image expects gid 0 for its own files, and under
 rootless podman container gid 0 maps to the invoking account's primary group.
 
-Two corollaries worth enforcing rather than documenting. First, **refuse uid 0 where the
-engine is privileged** -- accepting it means accepting host root, and a format check on
-`uid[:gid]` will not catch it. Under rootless podman `0:0` is safe, because container uid 0
-is only the invoking user. Second, on OpenShift leave the Kubernetes ids **unset** (or `0`,
-which asks for auto-assignment): the restricted SCC assigns ids from the project's range, and
-a concrete uid outside that range fails admission. A tool that suggests a literal uid in its
-sample configuration should say this next to the suggestion.
+Two corollaries worth enforcing rather than documenting. First, **refuse uid 0 where the engine is
+privileged** -- accepting it means accepting host root, and a format check on `uid[:gid]` will not
+catch it. Under rootless podman `0:0` is safe, because container uid 0 is only the invoking user.
+Second, on OpenShift state the Kubernetes ids as `default` (this tool fills unset ids with
+1000001/1000002, and `0` is refused): the restricted SCC assigns ids from the project's range, and a
+concrete uid outside that range fails admission. A tool that suggests a literal uid in its sample
+configuration should say this next to the suggestion.
 
 The same identity governs the data directory: chown it to the run user on every deploy, and
 under rootless podman (the default here) do it inside the namespace (`podman unshare chown`), since
@@ -238,8 +242,8 @@ whatever scratch paths the broker writes, stay writable. The broker accepts one 
 floor the operator's CRD states for `readOnlyRootFilesystem`), but **this tool does not support
 it on any platform yet**. Nothing it renders asks for one, and
 `kubernetes.containerSecurity.readOnlyRootFilesystem` is an unknown key, and the docker and
-podman `readOnlyRoot` key defaults to `false`. The key is checked at load now, but it is
-applied only from step 2 of the adoption round, so no env file can believe it is in effect.
+podman `readOnlyRoot` key defaults to `false`; `true` is refused at load, by every command, so
+no env file can believe it is in effect.
 Turning it on needs the paths the broker writes outside its data
 directory established per engine -- docker gives a read-only container no writable scratch
 space of its own -- and proven against a running broker. Until then the root stays writable,
@@ -275,25 +279,34 @@ health-check interval, an image tag -- can carry a newline and start a key of it
 grammar of the line it lands on at load, and test that the injections are refused, not just
 that the rendered defaults are clean.
 
+Every artifact is written by the shared module's renderers (compose file, quadlet unit, broker CR
+and Secrets), which quote every scalar and refuse a description they cannot write with one list of
+problems. Each artifact also carries five ownership labels: `app.kubernetes.io/managed-by`
+(`solace-util`), `services.solace.com/product` (`solace-util`), `services.solace.com/solution`
+(`accelerator`), `services.solace.com/developed-by` (`apac-psg`) and `deploy.solace.com/instance`
+(the instance name). Kubernetes documents add the library and tool version annotations. The
+operator's `regcred` Secret is unowned (no labels or annotations). The compose file and the
+quadlet unit both carry the deploy digest as a label (`solace-util.deploy-sha256`).
+
 ### 8. Document the version floor each setting needs
 
-Security settings have floors like any other feature, and a floor failure at deploy time is
-better than a setting that silently does nothing. `NoNewPrivileges=` and `DropCapability=`
-arrived with Quadlet in podman 4.4. The quadlet `Secret=` key needs 4.5 (an absolute `target=` on `--secret` has been
-accepted since 4.4, so the key, not the path, is the 4.5 dependency). Quadlet refuses a unit
+Security settings have floors like any other feature, and a floor failure at deploy time is better
+than a setting that silently does nothing. `NoNewPrivileges=` and `DropCapability=` arrived with
+Quadlet in podman 4.4. The quadlet `Secret=` key needs 4.5 (an absolute `target=` on `--secret` has
+been accepted since 4.4, so the key, not the path, is the 4.5 dependency). Quadlet refuses a unit
 carrying a key it does not know, so every key is a floor: `ShmSize=` and `Ulimit=` need 4.7,
-and `Memory=` needs 5.5 -- a memory cap written as `PodmanArgs=--memory=` needs only the
-podman run flag, which every supported podman has. Check each key against the release that
-introduced it, and pin that in a test rather than a comment: `artifacttest.AssertQuadletKeys`
-holds every `[Container]` key to a release table kept in the shared module. This tool documents
-Compose 2.23.1 as its floor for the `environment:` secret source (and for reading the file
-from stdin, `-f -`, which v2, standalone v1 and nerdctl compose all document); the public record (compose
-PR #10084, merged 2022-12, already applying uid/gid to environment-sourced secrets) shows the
-source accepted well before that, so treat such a number as the floor a project chose, not the
-one the feature needs, and say which. Put them in the same table as your other floors and say
-whether anything enforces them -- this tool's table is in
-[operations.md](operations.md#version-floors), and it says plainly that nothing enforces the
-compose floor at runtime.
+`AddHost=` (from `extraHosts`) needs 5.3, and `Memory=` needs 5.5 -- a memory cap written as
+`PodmanArgs=--memory=` needs only the podman run flag, which every supported podman has. Check each
+key against the release that introduced it, and pin that in a test rather than a comment:
+`artifacttest.AssertQuadletKeys` holds every `[Container]` key to a release table kept in the shared
+module. This tool documents Compose 2.23.1 as its floor for the `environment:` secret source (and
+for reading the file from stdin, `-f -`, which v2, standalone v1 and nerdctl compose all document);
+the public record (compose PR #10084, merged 2022-12, already applying uid/gid to
+environment-sourced secrets) shows the source accepted well before that, so treat such a number as
+the floor a project chose, not the one the feature needs, and say which. Put them in the same table
+as your other floors and say whether anything enforces them -- this tool's table is in
+[operations.md](operations.md#version-floors), and it says plainly that nothing enforces the compose
+floor at runtime.
 
 On Kubernetes the floor is the operator you install. Its CRD decides which security-relevant
 fields the CR can carry at all -- the two security contexts, and the Secret references

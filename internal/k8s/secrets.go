@@ -2,67 +2,41 @@ package k8s
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
-	"strconv"
-	"strings"
+
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 
 	"solace/internal/broker"
 	"solace/internal/config"
 	"solace/internal/render"
 )
 
-// secretManifest is a core/v1 Secret rendered to YAML with base64-encoded data,
-// matching the shape of `kubectl create secret ... -o yaml`. Building the manifest
-// in Go and applying it on stdin (`apply -f -`) is behavior-equivalent to the bash
-// `create secret --from-literal=...` form (012) but keeps every secret value off
-// the argv and out of an echoed command, which the bash form leaked (012:26,36,39,
-// 43).
-type secretManifest struct {
-	name        string
-	namespace   string
-	typ         string
-	annotations map[string]string
-	data        map[string][]byte
+// The Secrets this tool builds are the shared module's documents (kubernetes.Secret,
+// TLSSecret and RegistrySecret), written by kubernetes.Manifest, which matches the shape of
+// `kubectl create secret ... -o yaml`: data only, every value base64, every key quoted and
+// sorted, and the ownership labels and the lib annotation on every one. Building the
+// manifest in Go and applying it on stdin (`apply -f -`) is behavior-equivalent to the bash
+// `create secret --from-literal=...` form (012) but keeps every secret value off the argv and
+// out of an echoed command, which the bash form leaked (012:26,36,39,43).
+
+// renderSecrets writes docs as one manifest owned by owner. The error is the module's
+// problems, one per line, none of which carries a secret value (render.Problems); what names
+// the artifact in it.
+func renderSecrets(owner workload.Identity, what string, docs ...kubernetes.Doc) ([]byte, error) {
+	b, err := kubernetes.Manifest{Owner: owner, Docs: docs}.Render()
+	if err != nil {
+		return nil, render.Problems(what, err)
+	}
+	return b, nil
 }
 
-// render emits the manifest. Data keys are sorted so the output is deterministic
-// and golden-testable; kubectl is order-insensitive.
-func (s secretManifest) render() []byte {
-	var b strings.Builder
-	b.WriteString("apiVersion: v1\n")
-	b.WriteString("kind: Secret\n")
-	b.WriteString("metadata:\n")
-	b.WriteString("  name: " + s.name + "\n")
-	b.WriteString("  namespace: " + s.namespace + "\n")
-	if len(s.annotations) > 0 {
-		// Values quoted: an annotation value is a string, and a hex digest that
-		// happens to be all digits would otherwise be read as a number.
-		b.WriteString("  annotations:\n")
-		names := make([]string, 0, len(s.annotations))
-		for k := range s.annotations {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		for _, k := range names {
-			b.WriteString("    " + k + ": " + strconv.Quote(s.annotations[k]) + "\n")
-		}
-	}
-	b.WriteString("type: " + s.typ + "\n")
-	b.WriteString("data:\n")
-	keys := make([]string, 0, len(s.data))
-	for k := range s.data {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		b.WriteString("  " + k + ": " + base64.StdEncoding.EncodeToString(s.data[k]) + "\n")
-	}
-	return []byte(b.String())
+// brokerOwner is the identity the broker's Secrets carry: the instance is kubernetes.name, as
+// the broker resource's own is.
+func brokerOwner(cfg *config.Config) workload.Identity {
+	return render.Owner(cfg.K8s.Name, cfg.ToolVersion())
 }
 
 // pskSecretKey is the entry the operator reads a pre-shared key from. Fixed by the CRD
@@ -117,12 +91,10 @@ func AdminSecret(cfg *config.Config) ([]byte, error) {
 	if psk := cfg.Redundancy.PSK; psk != "" {
 		data[pskSecretKey] = []byte(psk)
 	}
-	return secretManifest{
-		name:      name,
-		namespace: cfg.K8s.Namespace,
-		typ:       "Opaque",
-		data:      data,
-	}.render(), nil
+	return renderSecrets(brokerOwner(cfg), "admin Secret", kubernetes.Secret{
+		Meta: kubernetes.Meta{Name: name, Namespace: cfg.K8s.Namespace},
+		Data: data,
+	})
 }
 
 // AdditionalUsersSecret builds the Opaque Secret behind admin.additionalUsers, which the
@@ -152,12 +124,10 @@ func AdditionalUsersSecret(cfg *config.Config) ([]byte, error) {
 		data["username_"+u.Username+"_globalaccesslevel"] = []byte(u.AccessLevel)
 		data["username_"+u.Username+"_password"] = []byte(u.Password)
 	}
-	return secretManifest{
-		name:      cfg.AdditionalUsersSecretName(),
-		namespace: cfg.K8s.Namespace,
-		typ:       "Opaque",
-		data:      data,
-	}.render(), nil
+	return renderSecrets(brokerOwner(cfg), "additional users Secret", kubernetes.Secret{
+		Meta: kubernetes.Meta{Name: cfg.AdditionalUsersSecretName(), Namespace: cfg.K8s.Namespace},
+		Data: data,
+	})
 }
 
 // TLSSecret builds the kubernetes.io/tls secret from the configured server
@@ -181,16 +151,15 @@ func TLSSecret(cfg *config.Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return secretManifest{
-		name:        name,
-		namespace:   cfg.K8s.Namespace,
-		typ:         "kubernetes.io/tls",
-		annotations: map[string]string{render.CertDigestLabel: tlsDigest(key, crt)},
-		data: map[string][]byte{
-			"tls.crt": crt,
-			"tls.key": key,
+	return renderSecrets(brokerOwner(cfg), "TLS Secret", kubernetes.TLSSecret{
+		Meta: kubernetes.Meta{
+			Name:        name,
+			Namespace:   cfg.K8s.Namespace,
+			Annotations: []kubernetes.Annotation{{Key: render.CertDigestLabel, Value: tlsDigest(key, crt)}},
 		},
-	}.render(), nil
+		Cert: crt,
+		Key:  key,
+	})
 }
 
 // readTLSMaterial reads the TLS Secret's two entries off disk: the key, and the
@@ -228,47 +197,24 @@ func tlsDigest(key, crt []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// dockerAuthEntry is one registry credential in a .dockerconfigjson payload. The
-// field order (username, password, auth) is fixed by struct order so the rendered
-// secret is deterministic and golden-testable.
-type dockerAuthEntry struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Auth     string `json:"auth"`
-}
-
-// dockerConfigJSON is the .dockerconfigjson document of an image-pull secret.
-type dockerConfigJSON struct {
-	Auths map[string]dockerAuthEntry `json:"auths"`
-}
-
-// dockerRegistrySecret builds a kubernetes.io/dockerconfigjson pull secret named
-// name in namespace ns for cfg.Image's registry/user/pass, porting 012:43. It backs
-// both the broker image-pull secret (DockerRegistrySecret) and the operator's fixed
-// "regcred" (operatorRegcred, 010:29), which live in different namespaces.
-func dockerRegistrySecret(name, ns string, cfg *config.Config) ([]byte, error) {
-	if name == "" {
-		return nil, fmt.Errorf("image-pull secret name must not be empty")
+// registrySecret is the kubernetes.io/dockerconfigjson pull secret named name in namespace
+// ns for cfg.Image's registry, user and password, porting 012:43. It backs both the broker
+// image-pull secret (DockerRegistrySecret) and the operator's fixed "regcred"
+// (operatorRegcred, 010:29), which live in different namespaces. The auths key is
+// image.registry, or Docker Hub's key (kubernetes.DockerHubKey) when the image names no
+// registry: an empty key would match no registry at all.
+func registrySecret(cfg *config.Config, name, ns string, unowned bool) kubernetes.RegistrySecret {
+	registry := cfg.Image.Registry
+	if registry == "" {
+		registry = kubernetes.DockerHubKey
 	}
-	auth := base64.StdEncoding.EncodeToString([]byte(cfg.Image.User + ":" + cfg.Image.Pass))
-	payload, err := json.Marshal(dockerConfigJSON{
-		Auths: map[string]dockerAuthEntry{
-			cfg.Image.Registry: {
-				Username: cfg.Image.User,
-				Password: cfg.Image.Pass,
-				Auth:     auth,
-			},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal dockerconfigjson: %w", err)
+	return kubernetes.RegistrySecret{
+		Meta:     kubernetes.Meta{Name: name, Namespace: ns},
+		Registry: registry,
+		Username: cfg.Image.User,
+		Password: cfg.Image.Pass,
+		Unowned:  unowned,
 	}
-	return secretManifest{
-		name:      name,
-		namespace: ns,
-		typ:       "kubernetes.io/dockerconfigjson",
-		data:      map[string][]byte{".dockerconfigjson": payload},
-	}.render(), nil
 }
 
 // DockerRegistrySecret builds the broker image-pull secret -- named
@@ -276,7 +222,11 @@ func dockerRegistrySecret(name, ns string, cfg *config.Config) ([]byte, error) {
 // namespace. Called only when
 // ManagesImagePullSecret is true, so the derived name is always a real name here, never "".
 func DockerRegistrySecret(cfg *config.Config) ([]byte, error) {
-	return dockerRegistrySecret(cfg.ImagePullSecretName(), cfg.K8s.Namespace, cfg)
+	name := cfg.ImagePullSecretName()
+	if name == "" {
+		return nil, fmt.Errorf("image-pull secret name must not be empty")
+	}
+	return renderSecrets(brokerOwner(cfg), "image-pull Secret", registrySecret(cfg, name, cfg.K8s.Namespace, false))
 }
 
 // operatorRegcredName is the fixed name of the operator's image-pull Secret. Named
@@ -289,8 +239,17 @@ func DockerRegistrySecret(cfg *config.Config) ([]byte, error) {
 // file names its own kubernetes.secrets.imagePull.existing.
 const operatorRegcredName = "regcred"
 
-// operatorRegcred builds the operator's image-pull secret under the fixed name
-// "regcred" in the operator namespace opNS (010:29).
+// operatorRegcred builds the operator's image-pull secret under the fixed name "regcred" in
+// the operator namespace opNS (010:29), from the image.* account for image.registry: the
+// operator image is always pulled from that registry. It is written unowned (K10): no label
+// and no annotation, since the operator is shared by every env file in the cluster and the
+// Secret is handled by its name. The owner the module still asks for names the operator, and
+// none of it is written.
 func operatorRegcred(cfg *config.Config, opNS string) ([]byte, error) {
-	return dockerRegistrySecret(operatorRegcredName, opNS, cfg)
+	return renderSecrets(render.Owner(operatorOwnerInstance, ""), "operator image-pull Secret",
+		registrySecret(cfg, operatorRegcredName, opNS, true))
 }
+
+// operatorOwnerInstance is the instance of the identity operatorRegcred hands the module,
+// which writes nothing of it for an unowned document.
+const operatorOwnerInstance = "operator"

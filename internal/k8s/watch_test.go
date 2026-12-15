@@ -74,7 +74,7 @@ func TestDesiredWatchAppendsTheBrokerNamespace(t *testing.T) {
 		c := &config.Config{}
 		c.K8s.Namespace = "solace"
 		c.K8s.Operator.WatchNamespaces = watch
-		c.K8s.Operator.WatchBrokerNS = brokerNS
+		c.K8s.Operator.WatchBrokerNamespace = brokerNS
 		return c
 	}
 	no := false
@@ -562,7 +562,7 @@ func TestReconcileWatchFlagsAWideningAsAQuestion(t *testing.T) {
 	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	no := false
-	cfg.K8s.Operator.WatchBrokerNS = &no // with no watchNamespaces: "watch everything"
+	cfg.K8s.Operator.WatchBrokerNamespace = &no // with no watchNamespaces: "watch everything"
 	rr := &recRunner{out: deployJSON("team-a")}
 	buf := &bytes.Buffer{}
 	c := &Cluster{R: rr, Cfg: cfg, Out: buf,
@@ -674,7 +674,7 @@ func TestFindOperatorDeploymentIgnoresOtherDeployments(t *testing.T) {
 }
 
 // TestOperatorApplyDoesNotAskForAFirstInstallThatWatchesEveryNamespace: with nothing installed
-// there is no watch list to widen, so an env file that asks for every namespace (watchBrokerNs:
+// there is no watch list to widen, so an env file that asks for every namespace (watchBrokerNamespace:
 // false and no watchNamespaces) installs exactly that WITHOUT the question -- which exists to stop
 // a deploy from widening a SHARED operator, not to second-guess a fresh one. It is still said out
 // loud, because every namespace is the widest scope the operator has and the least likely to have
@@ -683,7 +683,7 @@ func TestOperatorApplyDoesNotAskForAFirstInstallThatWatchesEveryNamespace(t *tes
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.K8s.Operator.WatchNamespaces = ""
-	cfg.K8s.Operator.WatchBrokerNS = boolPtr(false)
+	cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false)
 	rr := &recRunner{} // nothing installed
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, buf)
