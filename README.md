@@ -354,7 +354,7 @@ command that cannot use it is refused by name rather than quietly ignored.
 | `-e`, `--env <file>` | `env.yaml` | Env file to load: a file name searched in the base dir then `<base-dir>/env`, or a path used as-is |
 | `--base-dir <dir>` | current dir | Directory searched for the env file, and holding `env/` |
 | `--platform <name>` | -- | Platform to drive: `kubernetes` (`kube`), `docker` (`dk`) or `podman` (`pm`). Default: the one the env file declares, or a prompt if it declares several |
-| `-v`, `--verbose` | `false` | Announce every external command as it runs (`==> exec: <resolved path> <args>`). By default the binaries this env file names are resolved and listed once, up front |
+| `-v`, `--verbose` | `false` | Announce every external command as it runs (`:: exec: <resolved path> <args>`). By default the binaries this env file names are resolved and listed once, up front |
 
 The program a command runs is named by the env file's `cli` keys (`kubernetes.cli`,
 `docker.cli`, `podman.cli`): any single program, a bare name or an absolute path, run

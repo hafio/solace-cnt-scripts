@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
@@ -87,13 +88,13 @@ func (m *Manager) rootlessPodman() bool {
 func (m *Manager) checkLimits(ctx context.Context, fix bool) error {
 	r := m.report()
 	if m.isEcho() {
-		r.KVRow(reportKeyWidth, "limits", "skipped (preview)")
+		r.KVRowAt(output.LevelSkip, reportKeyWidth, "limits", "skipped (preview)")
 		return nil
 	}
 	if m.Geteuid() < 0 {
 		// Windows: no POSIX rlimits, no shell to read them with, and an engine whose
 		// kernel is inside a VM this process cannot see.
-		r.KVRow(reportKeyWidth, "limits", "skipped (no POSIX rlimits here)")
+		r.KVRowAt(output.LevelSkip, reportKeyWidth, "limits", "skipped (no POSIX rlimits here)")
 		return nil
 	}
 	// Resolved once, and only where a row can actually print it: both rootless
@@ -114,13 +115,15 @@ func (m *Manager) checkLimits(ctx context.Context, fix bool) error {
 	// whichever of them were written -- so it is said once, at the end, rather than
 	// by each of the rows that commonly fail together on a stock host. nr_open needs
 	// no restart: sysctl is live immediately.
-	if err := errors.Join(nrOpen, userMgr, session, sessionCore); err != nil {
-		if userMgr != nil || session != nil || sessionCore != nil {
-			return fmt.Errorf("%w\n  Then run: sudo loginctl terminate-user %d", err, m.Geteuid())
+	if userMgr != nil || session != nil || sessionCore != nil {
+		if m.validating {
+			m.report().Info("then run: sudo loginctl terminate-user %d", m.Geteuid())
+			return m.keep(nrOpen, userMgr, session, sessionCore)
 		}
-		return err
+		return fmt.Errorf("%w\n  Then run: sudo loginctl terminate-user %d",
+			errors.Join(nrOpen, userMgr, session, sessionCore), m.Geteuid())
 	}
-	return nil
+	return m.keep(nrOpen)
 }
 
 // checkNrOpen asserts the kernel ceiling, and raises it when prep runs as root.
@@ -134,8 +137,7 @@ func (m *Manager) checkNrOpen(ctx context.Context, fix bool) error {
 		return nil
 	}
 	if err != nil {
-		r.Fail("nr_open: cannot read %s", nrOpenPath)
-		return err
+		return m.failRow(r, err, "nr_open: cannot read %s", nrOpenPath)
 	}
 	if got >= config.ContainerNoFileHard {
 		r.OK("nr_open: %s (need %d)", rootless.LimitText(got), config.ContainerNoFileHard)
@@ -143,15 +145,15 @@ func (m *Manager) checkNrOpen(ctx context.Context, fix bool) error {
 	}
 	if fix && m.Geteuid() == 0 {
 		if err := m.raiseNrOpen(ctx); err != nil {
-			r.Fail("nr_open: %d, and raising it failed", got)
-			return fmt.Errorf("%w\n%s", err, m.nrOpenRemedy())
+			return m.failRow(r, fmt.Errorf("%w\n%s", err, m.nrOpenRemedy()),
+				"nr_open: %d, and raising it failed", got)
 		}
 		r.OK("nr_open: raised to %d (was %d)", config.ContainerNoFileHard, got)
 		return nil
 	}
-	r.Fail("nr_open: %d (need %d)", got, config.ContainerNoFileHard)
-	return fmt.Errorf("fs.nr_open is %d, needs %d.\n%s",
-		got, config.ContainerNoFileHard, m.nrOpenRemedy())
+	return m.failRow(r, fmt.Errorf("fs.nr_open is %d, needs %d.\n%s",
+		got, config.ContainerNoFileHard, m.nrOpenRemedy()),
+		"nr_open: %d (need %d)", got, config.ContainerNoFileHard)
 }
 
 // raiseNrOpen applies the value now and writes the drop-in that survives a reboot.
@@ -187,8 +189,8 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 	// and this is a question for the SYSTEM manager about a system unit.
 	sc, err := m.systemdClient(ctx)
 	if err != nil {
-		r.Fail("user manager: cannot read %s limits", unit)
-		return fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err)
+		return m.failRow(r, fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err),
+			"user manager: cannot read %s limits", unit)
 	}
 	got, _, err := sc.Show(ctx, unit, systemd.ShowOptions{System: true}, "LimitNOFILE", "LimitNOFILESoft",
 		"LimitMEMLOCK", "LimitCORE", "DelegateControllers")
@@ -200,8 +202,8 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 		return nil
 	}
 	if err != nil {
-		r.Fail("user manager: cannot read %s limits", unit)
-		return fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err)
+		return m.failRow(r, fmt.Errorf("cannot read %s limits (`systemctl show %s`): %w", unit, unit, err),
+			"user manager: cannot read %s limits", unit)
 	}
 	// A property systemd cannot answer is omitted rather than guessed at, so the loop
 	// below fails loud on it.
@@ -224,13 +226,13 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 	} {
 		raw, ok := props[want.prop]
 		if !ok {
-			r.Fail("user manager: %s did not report %s", unit, want.prop)
-			return fmt.Errorf("`systemctl show %s` did not report %s", unit, want.prop)
+			return m.failRow(r, fmt.Errorf("`systemctl show %s` did not report %s", unit, want.prop),
+				"user manager: %s did not report %s", unit, want.prop)
 		}
 		got, parseErr := rootless.ParseLimit(raw, "systemctl show "+unit)
 		if parseErr != nil {
-			r.Fail("user manager: %s reported %s=%q", unit, want.prop, raw)
-			return parseErr
+			return m.failRow(r, parseErr,
+				"user manager: %s reported %s=%q", unit, want.prop, raw)
 		}
 		if got < want.min {
 			short = append(short, fmt.Sprintf("%s is %s, needs %s", want.prop, rootless.LimitText(got), rootless.LimitText(want.min)))
@@ -252,8 +254,7 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 		r.OK("user manager: %s limits are sufficient (nofile soft %s)", unit, softText)
 		return nil
 	}
-	r.Fail("user manager: %s", strings.Join(short, "; "))
-	return fmt.Errorf("%s: %s.\n"+
+	return m.failRow(r, fmt.Errorf("%s: %s.\n"+
 		"  Create %s as root:\n"+
 		"    [Service]\n"+
 		"    %s\n"+
@@ -271,7 +272,8 @@ func (m *Manager) checkUserManagerLimits(ctx context.Context, user string) error
 		unit, strings.Join(short, "; "), fmt.Sprintf(userUnitDropInFmt, m.Geteuid()), delegateSetting(),
 		config.ContainerNoFile(), config.ContainerLimitMemLock, cb.SystemdCoreLimit(),
 		pamLimitsDropIn, user, config.ContainerNoFileHard, user, config.ContainerNoFileSoft,
-		user, user, user, pamCoreValue(coreMin), user, pamCoreValue(coreMin))
+		user, user, user, pamCoreValue(coreMin), user, pamCoreValue(coreMin)),
+		"user manager: %s", strings.Join(short, "; "))
 }
 
 // coreFloor is the core-dump limit a host has to grant. ulimits.core is the one limit the
@@ -317,20 +319,19 @@ func (m *Manager) checkSessionNoFile(ctx context.Context, user string) error {
 		return nil
 	}
 	if err != nil {
-		r.Fail("session nofile: cannot read this session's hard limit")
-		return err
+		return m.failRow(r, err, "session nofile: cannot read this session's hard limit")
 	}
 	if got >= config.ContainerNoFileHard {
 		r.OK("session nofile: %s (need %d)", rootless.LimitText(got), config.ContainerNoFileHard)
 		return nil
 	}
-	r.Fail("session nofile: %s (need %d)", rootless.LimitText(got), config.ContainerNoFileHard)
-	return fmt.Errorf("session nofile is %s, needs %d.\n"+
+	return m.failRow(r, fmt.Errorf("session nofile is %s, needs %d.\n"+
 		"  Create %s as root:\n"+
 		"    %s hard nofile %d\n"+
 		"    %s soft nofile %d",
 		rootless.LimitText(got), config.ContainerNoFileHard, pamLimitsDropIn,
-		user, config.ContainerNoFileHard, user, config.ContainerNoFileSoft)
+		user, config.ContainerNoFileHard, user, config.ContainerNoFileSoft),
+		"session nofile: %s (need %d)", rootless.LimitText(got), config.ContainerNoFileHard)
 }
 
 // checkSessionCore is checkSessionNoFile's twin for core dumps. `podman exec` gives the
@@ -354,21 +355,20 @@ func (m *Manager) checkSessionCore(ctx context.Context, user string) error {
 		return nil
 	}
 	if err != nil {
-		r.Fail("session core: cannot read this session's hard limit")
-		return err
+		return m.failRow(r, err, "session core: cannot read this session's hard limit")
 	}
 	refusal := rootless.CheckCore(got, want)
 	if refusal == nil {
 		r.OK("session core: %s (need %s)", rootless.LimitText(got), rootless.LimitText(want))
 		return nil
 	}
-	r.Fail("session core: %s (need %s)", rootless.LimitText(got), rootless.LimitText(want))
-	return fmt.Errorf("%w.\n"+
+	return m.failRow(r, fmt.Errorf("%w.\n"+
 		"  Create %s as root:\n"+
 		"    %s hard core %s\n"+
 		"    %s soft core %s\n"+
 		"  Or, to keep core dumps limited, set podman.ulimits.core to %d or less and run broker deploy again",
-		refusal, pamLimitsDropIn, user, pamCoreValue(want), user, pamCoreValue(want), got)
+		refusal, pamLimitsDropIn, user, pamCoreValue(want), user, pamCoreValue(want), got),
+		"session core: %s (need %s)", rootless.LimitText(got), rootless.LimitText(want))
 }
 
 // sessionCoreLimit reads this session's HARD core limit, in bytes, from

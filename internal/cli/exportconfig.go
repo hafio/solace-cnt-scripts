@@ -6,9 +6,9 @@ import (
 
 	"github.com/hafio/go-deploy-utility/exitcode"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/broker"
 	"solace/internal/config"
-	"solace/internal/output"
 )
 
 // The shared bodies behind `broker perform export-config` and `import-config`.
@@ -63,7 +63,7 @@ func runImport(a *App, o *broker.Ops, role config.Role, file string) error {
 	plan.Report(output.New(os.Stdout))
 
 	if ok, err := confirmImport(a, plan); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 
 	// Apply, report, and STOP if anything failed. The diff below runs only after a
@@ -96,13 +96,11 @@ func runImport(a *App, o *broker.Ops, role config.Role, file string) error {
 	if err != nil {
 		return err
 	}
-	broker.RenderDiffResult(output.New(os.Stdout), diff)
-	if !diff.OK() {
-		return fmt.Errorf("import verification failed: %d block(s) did not match the artifact and "+
-			"%d were absent from the broker -- see the report above",
-			len(diff.Differing), len(diff.Missing))
-	}
-	return nil
+	// The verification is a report of its own: its rows are counted apart from the plan and
+	// the apply above, and its summary is the command's closing line and exit status.
+	var verified output.Tally
+	broker.RenderDiffResult(output.New(os.Stdout).Counting(&verified), diff)
+	return output.New(os.Stdout).Summary("import verification", &verified)
 }
 
 // confirmImport asks the one question an import gets, at the strength the plan

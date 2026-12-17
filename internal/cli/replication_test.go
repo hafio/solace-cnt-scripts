@@ -12,6 +12,7 @@ import (
 
 	"solace/internal/broker"
 	"solace/internal/config"
+	"solace/internal/engine"
 )
 
 // replication_test.go covers the wiring internal/cli owns for data replication: which
@@ -939,8 +940,8 @@ func TestOpPerformReplicationDeclinedConfirmationWritesNothing(t *testing.T) {
 					!strings.Contains(err.Error(), "pass --no-prompt instead") {
 					t.Fatalf("an unanswered confirmation err = %v, want the EOF error naming --no-prompt", err)
 				}
-			} else if err != nil {
-				t.Fatalf("a declined confirmation is an answer, not a failure: %v", err)
+			} else if !errors.Is(err, engine.ErrDeclined) {
+				t.Fatalf("a declined confirmation err = %v, want the declined error", err)
 			}
 			if g.asked != 1 {
 				t.Errorf("the question was asked %d time(s), want once", g.asked)
@@ -1623,8 +1624,8 @@ func TestOpConfigureReplicationDeclinedLeavesTheBrokerUntouched(t *testing.T) {
 					!strings.Contains(err.Error(), "pass --no-prompt instead") {
 					t.Fatalf("an unanswered confirmation err = %v, want the EOF error naming --no-prompt", err)
 				}
-			} else if err != nil {
-				t.Fatalf("a declined confirmation is an answer, not a failure: %v", err)
+			} else if !errors.Is(err, engine.ErrDeclined) {
+				t.Fatalf("a declined confirmation err = %v, want the declined error", err)
 			}
 			if g.asked != 1 {
 				t.Errorf("the question was asked %d time(s), want once", g.asked)

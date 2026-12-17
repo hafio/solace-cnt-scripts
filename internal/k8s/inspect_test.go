@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"solace/internal/output"
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // The fixtures under testdata/ are REAL objects, captured from a live minikube
@@ -167,11 +167,46 @@ func TestDecodePodsFromLiveCapture(t *testing.T) {
 		if ready != total || restarts != 0 {
 			t.Errorf("%s: ready=%d/%d restarts=%d, want fully ready and unrestarted", name, ready, total, restarts)
 		}
-		if lvl := podHealth(list.Items[i].Status.Phase, ready, total, restarts); lvl != output.LevelOK {
+		if lvl := podHealth(list.Items[i].Status.Phase, ready, total, restarts, list.waitingReason(i)); lvl != output.LevelOK {
 			t.Errorf("%s classified %v, want LevelOK", name, lvl)
 		}
 		if roleRank(name) == 3 {
 			t.Errorf("%s: role not recognised from the pod name, so it would sort last", name)
+		}
+	}
+}
+
+// TestWaitingReasonIsReadFromTheContainerState pins where the reason comes from: the first
+// container that is waiting, and "" when none is.
+func TestWaitingReasonIsReadFromTheContainerState(t *testing.T) {
+	var list podList
+	raw := `{"items":[` +
+		`{"status":{"containerStatuses":[{"ready":true},{"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}},` +
+		`{"status":{"containerStatuses":[{"ready":true}]}},` +
+		`{"status":{"containerStatuses":[{"state":{"waiting":{"reason":"ContainerCreating"}}},` +
+		`{"state":{"waiting":{"reason":"ErrImagePull"}}}]}},` +
+		`{"status":{"initContainerStatuses":[{"state":{"waiting":{"reason":"CrashLoopBackOff"}}}],` +
+		`"containerStatuses":[{"state":{"waiting":{"reason":"PodInitializing"}}}]}},` +
+		`{"status":{"containerStatuses":[{"state":{"waiting":{"reason":"ContainerCreating"}}}]}}]}`
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatal(err)
+	}
+	// A stuck reason wins over a container still being created, init containers included.
+	for i, want := range []string{"CrashLoopBackOff", "", "ErrImagePull", "CrashLoopBackOff", "ContainerCreating"} {
+		if got := list.waitingReason(i); got != want {
+			t.Errorf("waitingReason(%d) = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// TestReportLevelDropsTheTagOfAValueOnlyRead: in a report LevelInfo prints as no tag.
+func TestReportLevelDropsTheTagOfAValueOnlyRead(t *testing.T) {
+	for in, want := range map[output.Level]output.Level{
+		output.LevelInfo: output.LevelNone, output.LevelOK: output.LevelOK, output.LevelWarn: output.LevelWarn,
+		output.LevelSkip: output.LevelSkip, output.LevelFail: output.LevelFail, output.LevelNone: output.LevelNone,
+	} {
+		if got := reportLevel(in); got != want {
+			t.Errorf("reportLevel(%v) = %v, want %v", in, got, want)
 		}
 	}
 }
@@ -181,21 +216,28 @@ func TestPodHealthRules(t *testing.T) {
 		name                   string
 		phase                  string
 		ready, total, restarts int
+		waiting                string
 		want                   output.Level
 	}{
-		{"running and ready", "Running", 1, 1, 0, output.LevelOK},
-		{"ready but has restarted", "Running", 1, 1, 4, output.LevelWarn},
-		{"pending", "Pending", 0, 1, 0, output.LevelWarn},
-		{"running, not all ready", "Running", 0, 1, 0, output.LevelWarn},
-		{"failed", "Failed", 0, 1, 0, output.LevelFail},
-		{"unknown", "Unknown", 0, 1, 0, output.LevelFail},
-		{"completed is not a broker problem", "Succeeded", 0, 1, 0, output.LevelInfo},
-		{"no container statuses yet", "Running", 0, 0, 0, output.LevelWarn},
+		{"running and ready", "Running", 1, 1, 0, "", output.LevelOK},
+		{"ready but has restarted", "Running", 1, 1, 4, "", output.LevelWarn},
+		{"pending", "Pending", 0, 1, 0, "", output.LevelWarn},
+		{"running, not all ready", "Running", 0, 1, 0, "", output.LevelWarn},
+		{"failed", "Failed", 0, 1, 0, "", output.LevelFail},
+		{"unknown", "Unknown", 0, 1, 0, "", output.LevelFail},
+		{"completed is not a broker problem", "Succeeded", 0, 1, 0, "", output.LevelInfo},
+		{"no container statuses yet", "Running", 0, 0, 0, "", output.LevelWarn},
+		{"crash loop", "Running", 0, 1, 7, "CrashLoopBackOff", output.LevelFail},
+		{"image cannot be pulled", "Pending", 0, 1, 0, "ImagePullBackOff", output.LevelFail},
+		{"image pull error", "Pending", 0, 1, 0, "ErrImagePull", output.LevelFail},
+		{"bad container config", "Pending", 0, 1, 0, "CreateContainerConfigError", output.LevelFail},
+		{"still being created", "Pending", 0, 1, 0, "ContainerCreating", output.LevelWarn},
+		{"initialising", "Pending", 0, 1, 0, "PodInitializing", output.LevelWarn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := podHealth(tc.phase, tc.ready, tc.total, tc.restarts); got != tc.want {
-				t.Errorf("podHealth(%q,%d,%d,%d) = %v, want %v",
-					tc.phase, tc.ready, tc.total, tc.restarts, got, tc.want)
+			if got := podHealth(tc.phase, tc.ready, tc.total, tc.restarts, tc.waiting); got != tc.want {
+				t.Errorf("podHealth(%q,%d,%d,%d,%q) = %v, want %v",
+					tc.phase, tc.ready, tc.total, tc.restarts, tc.waiting, got, tc.want)
 			}
 		})
 	}

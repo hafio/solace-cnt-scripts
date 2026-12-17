@@ -10,6 +10,8 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
+
+	"solace/internal/engine"
 )
 
 func TestImageTag(t *testing.T) {
@@ -129,7 +131,7 @@ func TestConfirmNoDowngradeIsSilentInAPreview(t *testing.T) {
 	if err := c.confirmNoDowngrade(newer); err != nil {
 		t.Errorf("a preview must not block: %v", err)
 	}
-	if strings.Contains(buf.String(), "WARNING") {
+	if strings.Contains(buf.String(), "newer than") {
 		t.Errorf("a preview must not warn about an installed version it cannot read: %q", buf.String())
 	}
 }
@@ -163,8 +165,8 @@ func TestConfirmNoDowngradeRefusesByDefault(t *testing.T) {
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
 	}}
 	c := NewCluster(rr, cfg, nil, nil)
-	if err := c.OperatorApply(context.Background()); err == nil {
-		t.Fatal("a downgrade with no Confirm must be refused")
+	if err := c.OperatorApply(context.Background()); !errors.Is(err, engine.ErrDeclined) {
+		t.Fatalf("a downgrade with no Confirm must be refused as declined, got %v", err)
 	}
 	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
 	if len(calls) != 1 {
@@ -182,8 +184,8 @@ func TestConfirmNoDowngradeRefusedWhenConfirmDeclines(t *testing.T) {
 	}}
 	c := NewCluster(rr, cfg, nil, nil)
 	c.Confirm = func(string) (bool, error) { return false, nil }
-	if err := c.OperatorApply(context.Background()); err == nil {
-		t.Fatal("declining the confirm must refuse the downgrade")
+	if err := c.OperatorApply(context.Background()); !errors.Is(err, engine.ErrDeclined) {
+		t.Fatalf("declining the confirm must refuse the downgrade as declined, got %v", err)
 	}
 	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
 	if len(calls) != 1 {
@@ -334,7 +336,12 @@ func TestConfirmNoDowngradeStillAsksWhenTheFallbackFindsANewerOperator(t *testin
 			if len(asked) != 1 || asked[0] != "Downgrade the operator?" {
 				t.Errorf("asked %q, want exactly the downgrade question", asked)
 			}
-			for _, want := range []string{"existing : 1.4.2", "new      : 1.4.0"} {
+			if tc.wantErr && !errors.Is(err, engine.ErrDeclined) {
+				t.Errorf("a declined downgrade returned %v, want engine.ErrDeclined", err)
+			}
+			for _, want := range []string{
+				"[warn] the installed operator is newer than kubernetes.operator.image",
+				"     > existing : 1.4.2", "     > new      : 1.4.0"} {
 				if !strings.Contains(buf.String(), want) {
 					t.Errorf("the downgrade warning should show %q:\n%s", want, buf.String())
 				}

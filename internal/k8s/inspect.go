@@ -9,9 +9,8 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
-
-	"solace/internal/output"
 )
 
 // This file is the read side of the cluster: `kubectl get -o json`, decoded into
@@ -29,8 +28,10 @@ import (
 //     anyone who needs more than this report chooses to show.
 //
 // Health words are deliberately conservative: LevelOK means "in its expected
-// steady state", LevelWarn means "exists, not there yet" (Pending, no address
-// assigned, replicas short), LevelFail means "needs intervention".
+// steady state", LevelWarn means "exists, not there yet" (Pending, a pod still being
+// created, no address assigned, replicas short), LevelFail means "needs intervention" (a pod
+// Failed or Unknown or in a crash loop, none ready, a condition false, a claim Lost). A value
+// the report only reads out has no tag (LevelNone), as parity rule 18 asks.
 
 // now returns the clock, a seam so age rendering is testable. nil means time.Now.
 func (c *Cluster) now() time.Time {
@@ -168,6 +169,13 @@ type brokerStatus struct {
 	StatefulSets []string `json:"statefulSets"`
 }
 
+// containerState is the part of a container's state the report reads: why it waits.
+type containerState struct {
+	Waiting struct {
+		Reason string `json:"reason"`
+	} `json:"waiting"`
+}
+
 type podList struct {
 	Items []struct {
 		Metadata objectMeta `json:"metadata"`
@@ -178,11 +186,15 @@ type podList struct {
 			NodeName string `json:"nodeName"`
 		} `json:"spec"`
 		Status struct {
-			Phase             string `json:"phase"`
-			PodIP             string `json:"podIP"`
+			Phase                 string `json:"phase"`
+			PodIP                 string `json:"podIP"`
+			InitContainerStatuses []struct {
+				State containerState `json:"state"`
+			} `json:"initContainerStatuses"`
 			ContainerStatuses []struct {
-				Ready        bool `json:"ready"`
-				RestartCount int  `json:"restartCount"`
+				Ready        bool           `json:"ready"`
+				RestartCount int            `json:"restartCount"`
+				State        containerState `json:"state"`
 			} `json:"containerStatuses"`
 		} `json:"status"`
 	} `json:"items"`
@@ -304,14 +316,32 @@ type pvcList struct {
 
 // --- health rules --------------------------------------------------------------
 
+// stuckReasons are the waiting reasons of a container that will not start without a person:
+// a crash loop, an image that cannot be pulled, a container the kubelet cannot create. A
+// reason not in this set (ContainerCreating, PodInitializing) is a pod still being created.
+var stuckReasons = map[string]bool{
+	"CrashLoopBackOff":           true,
+	"ImagePullBackOff":           true,
+	"ErrImagePull":               true,
+	"ErrImageNeverPull":          true,
+	"InvalidImageName":           true,
+	"CreateContainerConfigError": true,
+	"CreateContainerError":       true,
+	"RunContainerError":          true,
+}
+
 // podHealth classifies one pod. Ready containers against total is the signal that
-// matters; the phase is what distinguishes "not yet" from "needs looking at".
-func podHealth(phase string, ready, total, restarts int) output.Level {
+// matters; the phase is what distinguishes "not yet" from "needs looking at", and the
+// waiting reason of a container (see waitingReason) tells a pod that is still being created
+// from one that is stuck: a crash loop or an image that cannot be pulled needs intervention.
+func podHealth(phase string, ready, total, restarts int, waiting string) output.Level {
 	switch {
 	case phase == "Failed" || phase == "Unknown":
 		return output.LevelFail
 	case phase == "Succeeded":
 		return output.LevelInfo // a completed pod is not a broker problem
+	case stuckReasons[waiting]:
+		return output.LevelFail
 	case total > 0 && ready == total && phase == "Running":
 		if restarts > 0 {
 			// Serving, but it has crashed before. Not a failure now; worth seeing.
@@ -321,6 +351,39 @@ func podHealth(phase string, ready, total, restarts int) output.Level {
 	default:
 		return output.LevelWarn
 	}
+}
+
+// reportLevel is the level a row of a report prints at. The classifiers above give a value
+// that carries no health meaning LevelInfo, which is what a list of checks prints; in a report
+// a value only read has no tag (parity rule 18), so LevelInfo prints as LevelNone.
+func reportLevel(l output.Level) output.Level {
+	if l == output.LevelInfo {
+		return output.LevelNone
+	}
+	return l
+}
+
+// waitingReason is why pod i waits: the first stuck reason (stuckReasons) among its init
+// containers and its containers, so one container still being created cannot hide another that
+// will not start, or else the first waiting reason, or "" when no container waits.
+func (p podList) waitingReason(i int) string {
+	var reasons []string
+	for _, cs := range p.Items[i].Status.InitContainerStatuses {
+		reasons = append(reasons, cs.State.Waiting.Reason)
+	}
+	for _, cs := range p.Items[i].Status.ContainerStatuses {
+		reasons = append(reasons, cs.State.Waiting.Reason)
+	}
+	first := ""
+	for _, r := range reasons {
+		if stuckReasons[r] {
+			return r
+		}
+		if first == "" {
+			first = r
+		}
+	}
+	return first
 }
 
 // readyCount renders "ready/total" and counts restarts across containers.

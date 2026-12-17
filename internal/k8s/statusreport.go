@@ -8,8 +8,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
-
-	"solace/internal/output"
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // This file renders the status report from the decoded objects in inspect.go,
@@ -46,7 +45,7 @@ const statusKeyWidth = 16
 // listing the namespace needed `list` -- so the identity a deploy needs is enough to report
 // on it. The CR read ends the report when it fails: without it there is no broker to report
 // on, and it is also the read that finds an unreachable server. A section whose own read the
-// cluster REFUSES says so in a [SKIP] row and the report goes on -- see unreadSection.
+// cluster REFUSES says so in a [skip] row and the report goes on -- see unreadSection.
 func (c *Cluster) BrokerReport(ctx context.Context, detail bool) error {
 	r := c.report()
 
@@ -67,7 +66,7 @@ func (c *Cluster) BrokerReport(ctx context.Context, detail bool) error {
 
 	c.brokerSummary(r, brokers)
 	r.Line("")
-	if err := c.podSection(ctx, r, detail, ownedPods(brokers)); err != nil {
+	if err := c.podSection(ctx, r, detail, ownedPods(brokers), len(brokers.Items) > 0); err != nil {
 		return err
 	}
 	r.Line("")
@@ -128,7 +127,7 @@ func (c *Cluster) statusClaimNames() []string {
 }
 
 // unreadSection decides what a section's failed read means. A read the cluster REFUSED -- an
-// identity granted the broker but not this kind -- draws the section with one [SKIP] row
+// identity granted the broker but not this kind -- draws the section with one [skip] row
 // naming the grant that reads it, and the report goes on: visibly missing, never quietly
 // absent, since a health report that silently dropped its pods would read as no problems
 // found. Anything else -- a fault, or a permission question nobody answered -- ends the report
@@ -155,22 +154,22 @@ func (c *Cluster) brokerSummary(r *output.Sink, list brokerList) {
 		return
 	}
 	for _, it := range list.Items {
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "name", it.Metadata.Name)
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "namespace", it.Metadata.Namespace)
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "image", orNone(it.Status.Broker.BrokerImage))
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "age", age(it.Metadata.CreationTimestamp, c.now()))
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "name", it.Metadata.Name)
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "namespace", it.Metadata.Namespace)
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "image", orNone(it.Status.Broker.BrokerImage))
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "age", age(it.Metadata.CreationTimestamp, c.now()))
 
 		ha := it.Status.Broker.HADeployment == "true"
 		mode := "standalone"
 		if ha {
 			mode = "HA redundancy group"
 		}
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "redundancy", mode)
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "redundancy", mode)
 
 		// The operator's own conditions, in the order that answers an operator's
 		// questions: reachable, whole, complaining.
 		for _, row := range brokerConditionRows(it.Status.Conditions, ha) {
-			r.KVRowAt(row.Level, statusKeyWidth, row.Key, row.Value)
+			r.KVRowAt(reportLevel(row.Level), statusKeyWidth, row.Key, row.Value)
 		}
 	}
 }
@@ -178,7 +177,7 @@ func (c *Cluster) brokerSummary(r *output.Sink, list brokerList) {
 // podSection lists the broker's pods. The CR's own podsList decides membership
 // when it is published: the operator knows which pods are its own, so a co-tenant
 // workload whose name happens to carry the infix cannot be mistaken for a broker.
-func (c *Cluster) podSection(ctx context.Context, r *output.Sink, detail bool, own map[string]bool) error {
+func (c *Cluster) podSection(ctx context.Context, r *output.Sink, detail bool, own map[string]bool, deployed bool) error {
 	var list podList
 	if err := c.getJSON(ctx, &list, c.namedRead("pods", c.statusPodNames())); err != nil {
 		return c.unreadSection(ctx, r, "Pods", "pods", "pods", "pods", err)
@@ -205,7 +204,7 @@ func (c *Cluster) podSection(ctx context.Context, r *output.Sink, detail bool, o
 			cells = append(cells, orNone(it.Status.PodIP), orNone(it.Spec.NodeName))
 		}
 		entries = append(entries, entry{it.Metadata.Name, output.Row{
-			Level: podHealth(it.Status.Phase, ready, total, restarts),
+			Level: reportLevel(podHealth(it.Status.Phase, ready, total, restarts, list.waitingReason(i))),
 			Cells: cells,
 		}})
 	}
@@ -223,7 +222,13 @@ func (c *Cluster) podSection(ctx context.Context, r *output.Sink, detail bool, o
 	}
 	r.Section("Pods")
 	if len(entries) == 0 {
-		r.KVRowAt(output.LevelWarn, statusKeyWidth, "pods", "none found for this broker")
+		// A broker that is deployed has pods; none at all needs intervention. Without a
+		// broker resource the summary already says so, and no pods is the expected state.
+		lvl := output.LevelWarn
+		if deployed {
+			lvl = output.LevelFail
+		}
+		r.KVRowAt(lvl, statusKeyWidth, "pods", "none found for this broker")
 		return nil
 	}
 	rows := make([]output.Row, 0, len(entries))
@@ -277,7 +282,7 @@ func (c *Cluster) serviceSection(ctx context.Context, r *output.Sink) error {
 			continue
 		}
 		lvl, addr := serviceAddress(it.Spec.Type, it.Spec.ClusterIP, it.Status.LoadBalancer.Ingress)
-		rows = append(rows, output.Row{Level: lvl, Cells: []string{
+		rows = append(rows, output.Row{Level: reportLevel(lvl), Cells: []string{
 			it.Metadata.Name, it.Spec.Type, addr, age(it.Metadata.CreationTimestamp, c.now()),
 		}})
 	}
@@ -305,7 +310,7 @@ func (c *Cluster) statefulSetSection(ctx context.Context, r *output.Sink) error 
 			continue
 		}
 		lvl, text := replicaLevel(it.Status.ReadyReplicas, it.Spec.Replicas)
-		entries = append(entries, entry{it.Metadata.Name, output.Row{Level: lvl, Cells: []string{
+		entries = append(entries, entry{it.Metadata.Name, output.Row{Level: reportLevel(lvl), Cells: []string{
 			it.Metadata.Name, text, age(it.Metadata.CreationTimestamp, c.now()),
 		}}})
 	}
@@ -356,7 +361,7 @@ func (c *Cluster) storageSection(ctx context.Context, r *output.Sink) error {
 
 	r.Section("Storage")
 	if len(entries) == 0 {
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "claims", "none found for this broker")
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "claims", "none found for this broker")
 		return nil
 	}
 	rows := make([]output.Row, 0, len(entries))
@@ -395,10 +400,10 @@ func (c *Cluster) OperatorReport(ctx context.Context) error {
 	}
 	for _, it := range list.Items {
 		lvl, text := replicaLevel(it.Status.ReadyReplicas, it.Spec.Replicas)
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "namespace", opNS)
-		r.KVRowAt(lvl, statusKeyWidth, "controller", text+" ready")
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "image", operatorRunningImage(it.Spec.Template.Spec.Containers))
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "age", age(it.Metadata.CreationTimestamp, c.now()))
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "namespace", opNS)
+		r.KVRowAt(reportLevel(lvl), statusKeyWidth, "controller", text+" ready")
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "image", operatorRunningImage(it.Spec.Template.Spec.Containers))
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "age", age(it.Metadata.CreationTimestamp, c.now()))
 	}
 	return nil
 }
@@ -488,7 +493,7 @@ func (c *Cluster) ClusterReport(ctx context.Context, detail bool) error {
 	}
 	r.Section("Brokers in this cluster")
 	if len(list.Items) == 0 {
-		r.KVRowAt(output.LevelInfo, statusKeyWidth, "brokers", "none found in any namespace")
+		r.KVRowAt(output.LevelNone, statusKeyWidth, "brokers", "none found in any namespace")
 		return nil
 	}
 
@@ -530,7 +535,7 @@ func (c *Cluster) ClusterReport(ctx context.Context, detail bool) error {
 		if detail {
 			cells = append(cells[:4], orNone(it.Status.Broker.BrokerImage), detailText)
 		}
-		rows = append(rows, output.Row{Level: lvl, Cells: cells})
+		rows = append(rows, output.Row{Level: reportLevel(lvl), Cells: cells})
 	}
 	header := []string{"NAMESPACE", "NAME", "MODE", "AGE", "STATE"}
 	if detail {

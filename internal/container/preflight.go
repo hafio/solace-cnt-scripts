@@ -2,6 +2,8 @@ package container
 
 import (
 	"context"
+
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // Preflight is the read-only probe every mutating operation runs first. `<runtime>
@@ -34,7 +36,7 @@ func (m *Manager) Preflight(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		m.report().KVRow(reportKeyWidth, "engine", "skipped (preview)")
+		m.report().KVRowAt(output.LevelSkip, reportKeyWidth, "engine", "skipped (preview)")
 		return nil
 	}
 	// The engine's own message already went to stderr; the client's error adds the one line

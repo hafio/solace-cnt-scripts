@@ -9,9 +9,9 @@ import (
 
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	"github.com/hafio/go-deploy-utility/output"
 
 	"solace/internal/config"
-	"solace/internal/output"
 )
 
 // This file is `validate` on Kubernetes: the grouped, tagged report an operator reads
@@ -23,11 +23,11 @@ import (
 // invited reading the whole report as "validated", when most of it was never
 // checked at all. So:
 //
-//	[INFO]  echoed from the env file. Not checked.
-//	[ OK ]  checked against the cluster, and good.
-//	[FAIL]  checked, and it will stop a deploy.
-//	[WARN]  checked, and worth knowing before you deploy.
-//	[SKIP]  not checked, and the report says so rather than implying a pass.
+//	[info]  echoed from the env file. Not checked.
+//	[ ok ]  checked against the cluster, and good.
+//	[fail]  checked, and it will stop a deploy.
+//	[warn]  checked, and worth knowing before you deploy.
+//	[skip]  not checked, and the report says so rather than implying a pass.
 //
 // The second decision here: every check runs before any of them reports a
 // failure, so one run tells you everything that is wrong. The old flow returned
@@ -142,21 +142,6 @@ func (rep *checkReport) sections(scope validateScope) []struct {
 	return out
 }
 
-// failed counts the rows that will stop a deploy, within the scope being rendered. A
-// failure in a section this view does not show must not fail this view: `operator
-// validate` is not the place a bad StorageClass is reported.
-func (rep *checkReport) failed(scope validateScope) int {
-	n := 0
-	for _, section := range rep.sections(scope) {
-		for _, row := range section.rows {
-			if row.Level == output.LevelFail {
-				n++
-			}
-		}
-	}
-	return n
-}
-
 // render writes the scope's sections, each with the shared key width so the halves line
 // up with each other when both are shown.
 func (rep *checkReport) render(r *output.Sink, scope validateScope) {
@@ -222,10 +207,9 @@ func (c *Cluster) validate(ctx context.Context, scope validateScope) error {
 
 	c.verifyRows(ctx, rep, scope)
 	rep.render(c.report(), scope)
-
-	if n := rep.failed(scope); n > 0 {
-		return fmt.Errorf("%d check(s) failed; the rows tagged [FAIL] above say what to fix", n)
-	}
+	// A failed check is a [fail] row with its remedy on it, counted by the report sink; the
+	// command's Summary turns the count into the closing line and the error. This list ran to
+	// its end, so it returns nil.
 	return nil
 }
 
@@ -238,7 +222,7 @@ func (c *Cluster) validate(ctx context.Context, scope validateScope) error {
 // when the env file left it unset, that the CR carries none and the operator's own
 // default applies. That is real,
 // already-checked information -- not merely echoed -- so unlike configRows below
-// these are [ OK ], and deliberately can never be [FAIL]: `check deploy` is
+// these are [ ok ], and deliberately can never be [fail]: `check deploy` is
 // read-only and must not fail just for having ports to show.
 func (c *Cluster) validationRows(rep *checkReport) {
 	rep.config = append(rep.config,
@@ -327,7 +311,7 @@ func clusterCmdText(cfg *config.Config) string {
 	return line
 }
 
-// configRows is everything readable from the env file alone. Every row is [INFO]:
+// configRows is everything readable from the env file alone. Every row is [info]:
 // it is what you asked for, not proof of anything.
 func (c *Cluster) configRows(rep *checkReport) {
 	cfg := c.Cfg
@@ -497,7 +481,7 @@ const installKey = "operator install"
 // invisible, and advising `operator deploy` as if it were certain would walk the reader
 // into installing a second one. So that answer is `unknown`, and names both ways out.
 //
-// Every verdict is [ OK ] or [WARN], never [FAIL]: an operator that does not cover this
+// Every verdict is [ ok ] or [warn], never [fail]: an operator that does not cover this
 // namespace yet is fixed by the next command, and `validate` is also what you run before
 // installing anything.
 func (c *Cluster) operatorInstallRow(opNS string, dep *deploymentItem, onlyNS string, depErr error) checkRow {
@@ -697,9 +681,9 @@ func (c *Cluster) storageRows(ctx context.Context, rep *checkReport) {
 // storageReadRow is the row for a StorageClass read that failed. StorageClasses are
 // cluster-scoped, so an identity confined to its namespace may not read them at all -- and
 // that is no reason to fail a report about a deploy that never reads them either: the
-// operator binds the claims, under its own grants. So a read the cluster REFUSED is [SKIP],
+// operator binds the claims, under its own grants. So a read the cluster REFUSED is [skip],
 // not checked, as when the cluster is unreachable, naming the grant that would check it and
-// what a cluster admin can confirm instead. Everything else stays [FAIL]: a verdict (more than
+// what a cluster admin can confirm instead. Everything else stays [fail]: a verdict (more than
 // one default class), a class that is not there, or a permission question nobody answered.
 func (c *Cluster) storageReadRow(ctx context.Context, err error, p rbac.Probe, what string) checkRow {
 	if !errors.Is(err, errMultipleDefaultClasses) {
@@ -715,7 +699,7 @@ func (c *Cluster) storageReadRow(ctx context.Context, err error, p rbac.Probe, w
 // adminSecretRow says which of config.Config.AdminSecretName's three states this env file
 // is in, because the report is the only place that shows before a deploy: a Secret this
 // tool builds and removes, one it only references, or none -- the operator generating
-// one. The last is a [WARN], not because it is wrong but because it is the one state in
+// one. The last is a [warn], not because it is wrong but because it is the one state in
 // which `broker remove` (which keeps the data) takes the only copy of the password with
 // it: the broker reads its password once, on a fresh data volume, so a later deploy onto
 // that data needs the old password and the operator would generate a new one.
@@ -759,7 +743,7 @@ func monitorPassState(cfg *config.Config) string {
 // pskRow says which pre-shared key an HA group will authenticate with. Set, the value
 // becomes the preshared_auth_key entry of the credentials Secret and the CR points at it;
 // empty, the CR omits preSharedAuthKeySecret entirely and the operator generates and
-// distributes a key of its own. Both are supported, so this is [INFO] rather than a
+// distributes a key of its own. Both are supported, so this is [info] rather than a
 // verdict -- but it is the only place the choice is stated before a deploy makes it.
 func pskRow(cfg *config.Config) checkRow {
 	if !cfg.PSKConfigured() {
@@ -771,7 +755,7 @@ func pskRow(cfg *config.Config) checkRow {
 // additionalUsersRow reports admin.additionalUsers and where their credentials land.
 //
 // They are applied on Kubernetes through a Secret of their own that the CR names in
-// spec.extraEnvVarsSecret, so this is an [INFO] echo rather than a warning. What the row
+// spec.extraEnvVarsSecret, so this is an [info] echo rather than a warning. What the row
 // has to say is that the passwords reach the broker as environment variables here, unlike
 // every other secret this tool handles: the CRD cannot mount an arbitrary Secret as files,
 // so envFrom is the only channel, and someone reviewing where their credentials end up

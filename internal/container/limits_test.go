@@ -12,6 +12,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/rootless"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
 )
 
@@ -288,7 +289,9 @@ func TestCheckLimitsRootlessEmptyUserManagerAnswerSkips(t *testing.T) {
 // nothing, so it reports the same shortfall and repairs none of it -- even as root.
 func TestValidateNeverWritesTheSysctlDropIn(t *testing.T) {
 	m, rr, _ := limitsMgr(t, config.Podman, false, "65536\n") // euid 0
-	if err := m.Check(context.Background()); err == nil {
+	m.Tally = &output.Tally{}
+	_ = m.Check(context.Background())
+	if !m.Tally.Failed() {
 		t.Fatal("Check must still report the shortfall")
 	}
 	if hasCall(rr, "sysctl", []string{"-w", "fs.nr_open=1048576"}) {

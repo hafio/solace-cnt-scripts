@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"solace/internal/config"
 	"solace/internal/container"
+	"solace/internal/engine"
 	"solace/internal/k8s"
 	"solace/internal/render"
 )
@@ -53,6 +55,24 @@ const sampleEnv = "../../env/sample.yaml"
 // so it resolves verbatim rather than through the base-dir/env lookup.
 func withEnv(args ...string) []string {
 	return append(append([]string{}, args...), "--env", sampleEnv)
+}
+
+// echoTerminal is echoRunner for a session (`broker cli`, `broker shell`), which refuses to
+// start without a terminal: it also tells the prompter there is one.
+func echoTerminal(a *App) {
+	echoRunner(a)
+	a.Interactive = func() bool { return true }
+}
+
+// sessionConfigure is the App setup for args: a terminal for the two session commands, the
+// plain echo runner for every other.
+func sessionConfigure(args []string) func(*App) {
+	for _, a := range args {
+		if a == "cli" || a == "shell" {
+			return echoTerminal
+		}
+	}
+	return echoRunner
 }
 
 // echoRunner installs runner.Echo as the App's runner. It replaces the retired
@@ -571,7 +591,7 @@ func TestEnvFileLookup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("status err = %v", err)
 		}
-		if !strings.Contains(out, "==> env file: "+want) {
+		if !strings.Contains(out, ":: env file: "+want) {
 			t.Errorf("stderr = %q, want the env file line for %q", out, want)
 		}
 	})
@@ -582,7 +602,7 @@ func TestEnvFileLookup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("status err = %v", err)
 		}
-		if !strings.Contains(out, "==> env file: "+want) {
+		if !strings.Contains(out, ":: env file: "+want) {
 			t.Errorf("stderr = %q, want the env file line for %q", out, want)
 		}
 	})
@@ -600,7 +620,7 @@ func TestEnvFileLookup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("status err = %v", err)
 		}
-		if !strings.Contains(out, "==> env file: "+want) {
+		if !strings.Contains(out, ":: env file: "+want) {
 			t.Errorf("stderr = %q, want the env file line for %q", out, want)
 		}
 	})
@@ -632,12 +652,12 @@ func TestEmit(t *testing.T) {
 
 func TestWarnAndStep(t *testing.T) {
 	out := captureStderr(t, func() { warn("bad %s", "thing") })
-	if !strings.Contains(out, "[WARN] bad thing") {
-		t.Errorf("warn wrote %q, want it to contain '[WARN] bad thing'", out)
+	if !strings.Contains(out, "[warn] bad thing") {
+		t.Errorf("warn wrote %q, want it to contain '[warn] bad thing'", out)
 	}
 	out = captureStderr(t, func() { step("doing %d", 5) })
-	if !strings.Contains(out, "==> doing 5") {
-		t.Errorf("step wrote %q, want it to contain '==> doing 5'", out)
+	if !strings.Contains(out, "    :: doing 5") {
+		t.Errorf("step wrote %q, want it to contain '    :: doing 5'", out)
 	}
 }
 
@@ -696,6 +716,8 @@ func TestEveryRunnableCommandIsWired(t *testing.T) {
 		// (group(), commands.go) -- it reaches no external command, so it must NOT
 		// carry the pre-run.
 		excluded := c.Annotations[groupAnnotation] == "true" ||
+			path == "solace-util" ||
+			path == "solace-util help" ||
 			path == "solace-util convert" ||
 			path == "solace-util examples" ||
 			path == "solace-util version" ||
@@ -719,23 +741,33 @@ func TestEveryRunnableCommandIsWired(t *testing.T) {
 }
 
 // TestGroupCommandsPrintHelpAndDoNothing pins the no-implicit-actions rule
-// (commands.go): a verb that owns objects has no RunE, so running it bare prints
-// its own help and touches nothing. Proof that it touches nothing is that it
-// succeeds with no --env at all -- a runnable leaf would fail resolving the
-// missing default env.yaml, but a bare group never reaches PreRunE.
+// (commands.go): a verb that owns objects acts on nothing, so running it bare prints
+// its own help ON STDERR and is a usage error (exit 2), with stdout left empty for a
+// script. Proof that it touches nothing is that it fails with that error and not with
+// the missing default env.yaml, which a runnable leaf would -- a bare group never
+// reaches PreRunE.
 func TestGroupCommandsPrintHelpAndDoNothing(t *testing.T) {
-	for _, name := range []string{"broker", "operator"} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := runRoot(t, []string{name}); err != nil {
-				t.Errorf("%s (bare) err = %v, want nil (prints help, does not act)", name, err)
-			}
-		})
-	}
-	// The families under broker behave the same way.
-	for _, path := range [][]string{{"broker", "copy"}, {"broker", "configure"}, {"broker", "perform"}} {
+	for _, path := range [][]string{
+		{"broker"}, {"operator"}, {"broker", "copy"}, {"broker", "configure"}, {"broker", "perform"},
+	} {
 		t.Run(strings.Join(path, " "), func(t *testing.T) {
-			if _, err := runRoot(t, path); err != nil {
-				t.Errorf("%v (bare) err = %v, want nil (prints help, does not act)", path, err)
+			var help bytes.Buffer
+			var err error
+			stdout := captureStdout(t, func() {
+				root := newRootCmd(&App{})
+				root.SetArgs(path)
+				root.SetOut(io.Discard)
+				root.SetErr(&help)
+				err = root.Execute()
+			})
+			if !exitcode.IsUsage(err) || !strings.Contains(err.Error(), "needs a command") {
+				t.Errorf("%v (bare) err = %v, want a usage error saying it needs a command", path, err)
+			}
+			if stdout != "" {
+				t.Errorf("%v (bare) wrote %q to stdout, want nothing", path, stdout)
+			}
+			if !strings.Contains(help.String(), "Usage:") {
+				t.Errorf("%v (bare) help on stderr = %q, want the command's help", path, help.String())
 			}
 		})
 	}
@@ -941,7 +973,7 @@ func TestCtrWiredDryRun(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runCtr(t, sampleEnv, tc.args...)
+			out, err := runRootWith(t, withEnv(tc.args...), sessionConfigure(tc.args))
 			if err != nil {
 				t.Fatalf("%s err = %v, want nil", tc.name, err)
 			}
@@ -1164,7 +1196,7 @@ func TestK8sWiredDryRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{}, tc.args...)
 			args = append(args, "--platform", "kubernetes")
-			out, err := runRootWith(t, withEnv(args...), echoRunner)
+			out, err := runRootWith(t, withEnv(args...), sessionConfigure(tc.args))
 			if err != nil {
 				t.Fatalf("%s err = %v, want nil", tc.name, err)
 			}
@@ -1230,7 +1262,7 @@ func TestDeployBrokerDoesNotApplyOperator(t *testing.T) {
 }
 
 // TestCheckDeployWarnsWhenOperatorAbsent covers the operator-install verdict inside
-// the check report: `check deploy` is read-only, so a missing operator is a [WARN]
+// the check report: `check deploy` is read-only, so a missing operator is a [warn]
 // row rather than a failure of the check itself -- a cluster where the operator
 // is not installed YET is a reasonable thing to be checking, and installing it is
 // the next command. The row stands in for the operator install `deploy all` no
@@ -1273,7 +1305,7 @@ func TestCheckDeployWarnsWhenOperatorAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("check deploy err = %v, want nil: a missing operator warns, it does not fail the check", err)
 	}
-	if !strings.Contains(out, "[WARN] operator install") || !strings.Contains(out, "required -- no operator is installed") {
+	if !strings.Contains(out, "[warn] operator install") || !strings.Contains(out, "required -- no operator is installed") {
 		t.Errorf("check deploy report = %q, want a WARN verdict saying an operator install is required", out)
 	}
 	if !strings.Contains(out, "`solace-util operator deploy` installs it") {
@@ -1327,7 +1359,7 @@ func TestStartStopRestartBroker(t *testing.T) {
 // retired --input flag.
 func TestCLICommand(t *testing.T) {
 	t.Run("bare cli opens a session", func(t *testing.T) {
-		out, err := runRootWith(t, append(withEnv("broker", "cli"), "--platform", "kubernetes"), echoRunner)
+		out, err := runRootWith(t, append(withEnv("broker", "cli"), "--platform", "kubernetes"), echoTerminal)
 		if err != nil {
 			t.Fatalf("cli err = %v, want nil", err)
 		}
@@ -1370,7 +1402,7 @@ func TestCLICommand(t *testing.T) {
 		}
 	})
 	t.Run("bare --pod opens the session against the named pod", func(t *testing.T) {
-		out, err := runRootWith(t, append(withEnv("broker", "cli", "--pod", "backup"), "--platform", "kubernetes"), echoRunner)
+		out, err := runRootWith(t, append(withEnv("broker", "cli", "--pod", "backup"), "--platform", "kubernetes"), echoTerminal)
 		if err != nil {
 			t.Fatalf("cli --pod backup err = %v, want nil", err)
 		}
@@ -2861,7 +2893,7 @@ func TestAssertLeaderStandaloneSkipsBeforeAnyPrompt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("err = %v, want the standalone skip", err)
 			}
-			if !strings.Contains(stderr, "[SKIP] assert-leader is HA-only") {
+			if !strings.Contains(stderr, "[skip] assert-leader is HA-only") {
 				t.Errorf("stderr = %q, want the skip line", stderr)
 			}
 			if len(rr.calls) != 0 || reads != 0 {
@@ -3952,8 +3984,8 @@ func TestCtrRedeployGate(t *testing.T) {
 			a.PromptIn = strings.NewReader("n\n")
 			var err error
 			captureStdout(t, func() { err = m.Deploy(bg(), config.Primary) })
-			if err != nil {
-				t.Fatalf("Deploy: %v (a \"no\" is a decision, not a failure)", err)
+			if !errors.Is(err, engine.ErrDeclined) {
+				t.Fatalf("Deploy err = %v, want the declined error", err)
 			}
 			if applied(rr, p) || ran(rr, "create") || ran(rr, "daemon-reload") {
 				t.Errorf("a \"no\" must change nothing:\n%s", rr.dump())
@@ -4225,7 +4257,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		cfg.K8s.CLI = name
 		a := &App{Cfg: cfg, Platform: config.K8s}
 		got := captureStderr(t, a.announceCommands)
-		if want := "==> using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
+		if want := "    :: using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
 			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
 		}
 		if want := "running " + name + " in place of kubectl"; strings.Count(got, want) != 1 {
@@ -4243,7 +4275,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		cfg.Docker.CLI = name
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
-		if want := "==> using " + name + ": " + path + "\n"; strings.Count(got, "using ") != 1 || !strings.HasPrefix(got, want) {
+		if want := "    :: using " + name + ": " + path + "\n"; strings.Count(got, "using ") != 1 || !strings.HasPrefix(got, want) {
 			t.Errorf("announcement =\n%q\nwant one line starting\n%q", got, want)
 		}
 		if want := "running " + name + " in place of docker"; !strings.Contains(got, want) {
@@ -4263,8 +4295,8 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		cfg.Docker.Compose = "standalone"
 		a := &App{Cfg: cfg, Platform: config.Docker}
 		got := captureStderr(t, a.announceCommands)
-		want := "==> using " + name + ": " + path + "\n" +
-			"==> using " + compose + ": " + composePath + "\n"
+		want := "    :: using " + name + ": " + path + "\n" +
+			"    :: using " + compose + ": " + composePath + "\n"
 		if !strings.HasPrefix(got, want) {
 			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
 		}
@@ -4279,7 +4311,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 		cfg.Podman.CLI = name
 		a := &App{Cfg: cfg, Platform: config.Podman}
 		got := captureStderr(t, a.announceCommands)
-		if want := "==> using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
+		if want := "    :: using " + name + ": " + path + "\n"; !strings.HasPrefix(got, want) {
 			t.Errorf("announcement =\n%q\nwant it to start with\n%q", got, want)
 		}
 		if want := "running " + name + " in place of podman"; !strings.Contains(got, want) {
@@ -4322,7 +4354,7 @@ func TestAnnounceCommandsNamesResolvedBinaries(t *testing.T) {
 // kubectl/docker/podman installed at all, since it never executes anything, and
 // resolving one there would contradict the promise.
 func TestBinaryAnnouncementWiring(t *testing.T) {
-	const marker = "==> using "
+	const marker = "    :: using "
 
 	t.Run("a real run announces before it works", func(t *testing.T) {
 		_, path := fakeBinaryOnPath(t, "kubectl")
@@ -4363,14 +4395,14 @@ func TestVerboseFlagTracesEveryCommand(t *testing.T) {
 	traced := captureStderr(t, func() {
 		_, _ = runRoot(t, []string{"validate", "-v", "--env", env, "--platform", "kubernetes"})
 	})
-	if !strings.Contains(traced, "==> exec: ") || !strings.Contains(traced, "version -o json") {
-		t.Errorf("-v stderr = %q, want a `==> exec: <path> version -o json` line", traced)
+	if !strings.Contains(traced, "    :: exec: ") || !strings.Contains(traced, "version -o json") {
+		t.Errorf("-v stderr = %q, want a `    :: exec: <path> version -o json` line", traced)
 	}
 	// The default run stays quiet per call: the preamble already named the binary.
 	quiet := captureStderr(t, func() {
 		_, _ = runRoot(t, []string{"validate", "--env", env, "--platform", "kubernetes"})
 	})
-	if strings.Contains(quiet, "==> exec: ") {
+	if strings.Contains(quiet, "    :: exec: ") {
 		t.Errorf("a run without -v traced its commands: %q", quiet)
 	}
 	// And it is a no-op with the test-only echo seam installed too, where Echo

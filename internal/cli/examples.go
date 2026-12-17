@@ -49,7 +49,7 @@ func newExamplesCmd(app *App) *cobra.Command {
 	// the one silencer. Overwriting an env file someone has already edited is the worst
 	// accident this command can have, so it deserves the prompt more than generate does.
 	addOutFlags(cmd, app)
-	return cmd
+	return wireClosing(app, closedIfOut(cmd))
 }
 
 // The bare-listing helper is gone with the positional argument it served. There is no

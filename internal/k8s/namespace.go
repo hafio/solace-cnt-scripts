@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
 )
 
@@ -64,7 +65,7 @@ func (c *Cluster) NamespaceOccupants(ctx context.Context) (occupants []string, a
 	listing, _, err := nsgate.Read(ctx, kc, ns)
 	if err != nil {
 		if c.isEcho() && errors.Is(err, runner.ErrUnanswered) {
-			c.report().KVRow(reportKeyWidth, "namespace", "check skipped (no answer from the runner)")
+			c.report().KVRowAt(output.LevelSkip, reportKeyWidth, "namespace", "check skipped (no answer from the runner)")
 			return nil, false, nil
 		}
 		return nil, false, c.couldNotList(ns, err)

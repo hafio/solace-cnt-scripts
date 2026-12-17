@@ -1292,8 +1292,8 @@ Check the whole env file and what it needs
 Reports both the broker and operator halves of the env file together;
 `broker validate` and `operator validate` are the same rows, scoped.
 
-Read-only; a [WARN] (such as an operator not installed yet) does not
-fail it, only a [FAIL] does.
+Read-only; a [warn] (such as an operator not installed yet) does not
+fail it, only a [fail] does.
 
 ```
 solace-util validate

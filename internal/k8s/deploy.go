@@ -11,6 +11,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	"github.com/hafio/go-deploy-utility/output"
 
 	"solace/internal/render"
 )
@@ -84,7 +85,7 @@ func (c *Cluster) ConfirmBrokerApplied(ctx context.Context) error {
 			"  Check it with `solace-util broker validate`", name, c.ns(), err)
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		c.report().KVRow(reportKeyWidth, "broker", "read-back skipped (no answer from the runner)")
+		c.report().KVRowAt(output.LevelSkip, reportKeyWidth, "broker", "read-back skipped (no answer from the runner)")
 		return nil
 	}
 	var list brokerList

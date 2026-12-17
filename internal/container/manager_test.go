@@ -18,7 +18,9 @@ import (
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/runner"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
+	"solace/internal/engine"
 	"solace/internal/render"
 )
 
@@ -409,8 +411,10 @@ func TestCheckEnvReportsTheEngineRows(t *testing.T) {
 
 func TestManagerCheckDNSFailsLoudInHA(t *testing.T) {
 	m, _, buf := newCapMgr(ctrCfg(config.Docker, "true"), config.Docker)
+	m.Tally = &output.Tally{}
 	m.Resolve = func(host string) bool { return host != "bkp-host" }
-	if err := m.Check(context.Background()); err == nil {
+	_ = m.Check(context.Background())
+	if !m.Tally.Failed() {
 		t.Fatal("Check must fail when a redundancy hostname does not resolve")
 	}
 	if !strings.Contains(buf.String(), "does NOT resolve: bkp-host") {
@@ -623,7 +627,7 @@ func TestManagerCopy(t *testing.T) {
 		if !hasCall(rr, "docker", []string{"cp", "solace:/var/lib/solace/jail/logs/debug.log", "debug.log"}) {
 			t.Errorf("CopyFrom should cp out of the container:\n%+v", rr.calls)
 		}
-		if !strings.Contains(buf.String(), "[ OK ]") {
+		if !strings.Contains(buf.String(), "[ ok ]") {
 			t.Errorf("CopyFrom should report each file:\n%s", buf.String())
 		}
 	})
@@ -647,11 +651,15 @@ func TestManagerCopy(t *testing.T) {
 	})
 	t.Run("a failed file makes the command fail", func(t *testing.T) {
 		m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
+		m.Tally = &output.Tally{}
 		rr.fail = failOn("cp")
-		if err := m.CopyFrom(context.Background(), []string{"a.log", "b.log"}); err == nil {
-			t.Error("CopyFrom should fail when a file could not be copied")
+		if err := m.CopyFrom(context.Background(), []string{"a.log", "b.log"}); err != nil {
+			t.Errorf("CopyFrom err = %v, want nil: the rows are the verdict", err)
 		}
-		if !strings.Contains(buf.String(), "[FAIL]") {
+		if !m.Tally.Failed() {
+			t.Error("CopyFrom should count the files that could not be copied")
+		}
+		if !strings.Contains(buf.String(), "[fail]") {
 			t.Errorf("CopyFrom should report the failing file:\n%s", buf.String())
 		}
 	})
@@ -816,30 +824,24 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 
 	t.Run("podman declines when the answer is no", func(t *testing.T) {
 		cfg, unit, old := podman(t)
-		m, rr, buf := podmanMgr(t, cfg)
+		m, rr, _ := podmanMgr(t, cfg)
 		var asked string
 		m.Confirm = answer(&asked, false)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v (a \"no\" is a decision, not a failure)", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		nothingDone(t, rr, unit, old)
-		if !strings.Contains(buf.String(), "cancelled; nothing was changed") {
-			t.Errorf("Deploy should say nothing was changed:\n%s", buf.String())
-		}
 		if !strings.Contains(asked, "sol-pod.service") || !strings.Contains(asked, "quadlet unit") {
 			t.Errorf("the question should name the service and what changed, got %q", asked)
 		}
 	})
 	t.Run("podman with no Confirm seam declines", func(t *testing.T) {
 		cfg, unit, old := podman(t)
-		m, rr, buf := podmanMgr(t, cfg)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v", err)
+		m, rr, _ := podmanMgr(t, cfg)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		nothingDone(t, rr, unit, old)
-		if !strings.Contains(buf.String(), "cancelled") {
-			t.Errorf("a Manager with no seam declines, and says so:\n%s", buf.String())
-		}
 	})
 	t.Run("podman fails, writing nothing, when the question cannot be asked", func(t *testing.T) {
 		cfg, unit, old := podman(t)
@@ -916,24 +918,21 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 	}
 
 	t.Run("docker declines when the answer is no", func(t *testing.T) {
-		_, m, rr, buf := dockerMgr(t, "an-older-deploy")
+		_, m, rr, _ := dockerMgr(t, "an-older-deploy")
 		var asked string
 		m.Confirm = answer(&asked, false)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v (a \"no\" is a decision, not a failure)", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		noUp(t, rr)
-		if !strings.Contains(buf.String(), "cancelled; nothing was changed") {
-			t.Errorf("Deploy should say nothing was changed:\n%s", buf.String())
-		}
 		if !strings.Contains(asked, "solace") {
 			t.Errorf("the question should name the container, got %q", asked)
 		}
 	})
 	t.Run("docker with no Confirm seam declines", func(t *testing.T) {
 		_, m, rr, _ := dockerMgr(t, "an-older-deploy")
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		noUp(t, rr)
 	})
@@ -974,8 +973,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		_, m, rr, _ := dockerMgr(t, "")
 		var asked string
 		m.Confirm = answer(&asked, false)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		if asked == "" {
 			t.Error("a running container with no label must be asked about")
@@ -992,8 +991,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		}
 		var asked string
 		m.Confirm = answer(&asked, false)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		if asked == "" {
 			t.Error("an unreadable label counts as changed, so the deploy must ask")
@@ -1013,8 +1012,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		}
 		var asked string
 		m.Confirm = answer(&asked, false)
-		if err := m.Deploy(context.Background(), config.Primary); err != nil {
-			t.Fatalf("Deploy: %v", err)
+		if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+			t.Fatalf("Deploy err = %v, want the declined error", err)
 		}
 		if asked == "" {
 			t.Error("no container in the inspect answer counts as changed, so the deploy must ask")
@@ -1117,8 +1116,8 @@ func TestManagerRedeployPodmanDeclinedRotationWritesNothing(t *testing.T) {
 	m.Geteuid = func() int { return -1 }
 	podmanHost(rr, "active", map[string]string{"sol-pod-admin-password": "old-pass"})
 	m.Confirm = answer(new(string), false)
-	if err := m.Deploy(context.Background(), config.Primary); err != nil {
-		t.Fatalf("Deploy: %v", err)
+	if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, engine.ErrDeclined) {
+		t.Fatalf("Deploy err = %v, want the declined error", err)
 	}
 	if wroteSecret(rr, "sol-pod-admin-password") {
 		t.Errorf("a declined rotation must not write the secret:\n%+v", rr.calls)
@@ -2041,7 +2040,7 @@ func TestStatusAllReportsNothingFound(t *testing.T) {
 	if err := m.StatusAll(context.Background(), false); err != nil {
 		t.Fatalf("StatusAll: %v", err)
 	}
-	if !strings.Contains(out.String(), "no Solace broker containers") {
+	if !strings.Contains(out.String(), "none found on this host") {
 		t.Errorf("StatusAll with nothing to show should say so:\n%s", out.String())
 	}
 }

@@ -425,6 +425,10 @@ func TestRestartCountUnknownWhenSystemctlFails(t *testing.T) {
 func kvValue(report, key string) string {
 	for _, line := range strings.Split(report, "\n") {
 		k, v, ok := strings.Cut(line, " : ")
+		// A judged row leads with its tag ("[ ok ] state"); the key is what follows it.
+		if len(k) >= 7 && strings.HasPrefix(k, "[") && k[6] == ' ' {
+			k = k[7:]
+		}
 		if ok && strings.TrimSpace(k) == key {
 			return strings.TrimSpace(v)
 		}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/exitcode/exitcodetest"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 )
@@ -26,10 +28,8 @@ func k8sEnv(args ...string) []string {
 // that the switch works; these prove the markers are actually in the paths an
 // operator reaches.
 //
-// The documented gap is asserted too, deliberately: a mistyped TOP-LEVEL command
-// exits 1 because cobra produces that error before any interception point, and
-// pinning it means the day someone finds a clean fix, this is the case that tells
-// them the fix worked (exitcode.Code, and the known gap in exit.go).
+// The rows of the shared contract are held again, row by row, by
+// TestTheExitCodesFollowTheContract; the rows here are the ones this tool adds.
 func TestExitCodeContract(t *testing.T) {
 	k8sOnly := writeStandaloneEnv(t) // declares kubernetes: and nothing else
 
@@ -66,9 +66,14 @@ func TestExitCodeContract(t *testing.T) {
 		{"shell script named by a path", k8sEnv("broker", "perform", "shell-script", "scripts/run.sh"), exitcode.Usage},
 		{"script whose scripts folder does not exist",
 			[]string{"broker", "perform", "cli-script", "setup.cli", "--env", k8sOnly}, exitcode.Usage},
-		{"a noun run bare prints help", k8sEnv("broker"), exitcode.OK},
+		{"a noun run bare prints help and is a usage error", k8sEnv("broker"), exitcode.Usage},
 		{"--help", []string{"broker", "status", "--help"}, exitcode.OK},
-		{"mistyped top-level command (documented gap)", []string{"depoy", "broker"}, exitcode.Failure},
+		{"mistyped top-level command", []string{"depoy", "broker"}, exitcode.Usage},
+		{"no command", nil, exitcode.Usage},
+		{"help for an unknown topic", []string{"help", "bogus"}, exitcode.Usage},
+		{"help for a known topic", []string{"help", "broker", "deploy"}, exitcode.OK},
+		{"auto-complete with no shell", []string{"auto-complete"}, exitcode.Usage},
+		{"a session with no terminal", k8sEnv("broker", "cli"), exitcode.Failure},
 	}
 
 	for _, tc := range cases {
@@ -140,24 +145,73 @@ func TestEveryArgValidatorIsAUsageError(t *testing.T) {
 	}
 }
 
-// TestRootKeepsCobrasUnknownCommandError pins the reason for the documented gap.
-// Cobra produces its unknown-command error inside Find only while root.Args is nil;
-// give root a validator and the error is never produced, and a non-runnable root
-// with no error prints help and exits 0 -- so a mistyped command would report
-// success. This fails at that change rather than letting it ship.
-func TestRootKeepsCobrasUnknownCommandError(t *testing.T) {
-	root := newRootCmd(&App{})
-	if root.Args != nil {
-		t.Fatal("root has an Args validator: cobra will no longer produce its unknown-command error, " +
-			"and a mistyped top-level command will print help and exit 0 (see the known gap in exit.go)")
-	}
+// TestTheRootRefusesAWordThatIsNoCommand pins how the root ends a run: it is runnable, so
+// cobra no longer answers a mistyped command with its own error (an exit 1 before any hook
+// of ours runs), and its Args and RunE do, as usage errors -- with a suggestion for a near
+// miss, and the help on stderr for no command at all.
+func TestTheRootRefusesAWordThatIsNoCommand(t *testing.T) {
 	_, err := runRootWith(t, []string{"depoy", "broker"}, echoRunner)
-	if err == nil {
-		t.Fatal("a mistyped top-level command reported success")
+	if !exitcode.IsUsage(err) || !strings.Contains(err.Error(), `unknown command "depoy"`) {
+		t.Fatalf("a mistyped top-level command err = %v, want a usage error naming the word", err)
 	}
-	if !strings.Contains(err.Error(), "unknown command") {
-		t.Fatalf("expected cobra's unknown-command error, got %v", err)
+	_, err = runRootWith(t, []string{"brokr"}, echoRunner)
+	if err == nil || !strings.Contains(err.Error(), "did you mean broker") {
+		t.Errorf("a near miss err = %v, want it to suggest broker", err)
 	}
+
+	var help bytes.Buffer
+	var runErr error
+	stdout := captureStdout(t, func() {
+		root := newRootCmd(&App{})
+		root.SetArgs([]string{}) // not nil: cobra then reads the test binary's own arguments
+		root.SetOut(io.Discard)
+		root.SetErr(&help)
+		runErr = root.Execute()
+	})
+	if !exitcode.IsUsage(runErr) || !strings.Contains(runErr.Error(), "needs a command") {
+		t.Errorf("no command err = %v, want a usage error saying it needs one", runErr)
+	}
+	if stdout != "" || !strings.Contains(help.String(), "Usage:") {
+		t.Errorf("no command: stdout %q, stderr %q; want help on stderr and nothing on stdout", stdout, help.String())
+	}
+}
+
+// TestHelpForAnUnknownTopicIsAUsageError: B's own help command looks the topic up, so the
+// refusal does not depend on cobra's wording, and a known topic still prints its help.
+func TestHelpForAnUnknownTopicIsAUsageError(t *testing.T) {
+	for _, args := range [][]string{{"help", "bogus"}, {"help", "broker", "bogus"}} {
+		_, err := runRootWith(t, args, echoRunner)
+		if !exitcode.IsUsage(err) || !strings.Contains(err.Error(), "is not a help topic") {
+			t.Errorf("%v err = %v, want a usage error saying it is not a help topic", args, err)
+		}
+	}
+	var help bytes.Buffer
+	root := newRootCmd(&App{})
+	root.SetArgs([]string{"help", "broker", "deploy"})
+	root.SetOut(&help)
+	root.SetErr(io.Discard)
+	if err := root.Execute(); err != nil || !strings.Contains(help.String(), "Applies every prerequisite") {
+		t.Errorf("help broker deploy err = %v, help %q, want the command's help", err, help.String())
+	}
+}
+
+// TestTheExitCodesFollowTheContract runs the shared contract (exitcodetest) over this
+// tool's tree, every row, with the echo runner behind it so nothing real runs.
+func TestTheExitCodesFollowTheContract(t *testing.T) {
+	run := func(args []string) int {
+		_, err := runRootWith(t, args, echoRunner)
+		return exitcode.Code(err)
+	}
+	exitcodetest.Assert(t, run, exitcodetest.Cases{
+		exitcodetest.NoCommand:          {{"broker"}, {"operator"}},
+		exitcodetest.UnknownCommand:     {{"depoy", "broker"}, {"broker", "bogus"}},
+		exitcodetest.UnknownFlag:        {{"broker", "status", "--nope"}},
+		exitcodetest.UnknownValue:       {k8sEnv("broker", "status", "--pod", "nope"), {"broker", "status", "--platform", "nope"}},
+		exitcodetest.WrongArgCount:      {{"validate", "extra"}, {"version", "extra"}},
+		exitcodetest.HelpUnknownCommand: {{"help", "bogus"}},
+		exitcodetest.Help:               {{"--help"}, {"broker", "status", "--help"}},
+		exitcodetest.EnvFileMissing:     {{"broker", "status", "--env", "no/such/file.yaml"}},
+	})
 }
 
 // interactiveFailRunner is runner.Echo with Attach reporting a session status. Every
@@ -201,6 +255,7 @@ func TestChildExitStatusIsScopedToInteractiveSessions(t *testing.T) {
 	env := writeStandaloneEnv(t)
 
 	_, err := runRootWith(t, []string{"broker", "shell", "--env", env}, func(a *App) {
+		a.Interactive = func() bool { return true }
 		a.NewRunner = func(*App) runner.Runner {
 			return interactiveFailRunner{Echo: runner.Echo{W: io.Discard}, code: 7}
 		}

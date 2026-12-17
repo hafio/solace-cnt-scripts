@@ -134,7 +134,7 @@ func TestBrokerReportRunningPicture(t *testing.T) {
 	for _, want := range []string{
 		"=== Broker", "=== Pods", "=== Services", "=== StatefulSets",
 		"dev-broker", "HA redundancy group",
-		"[ OK ] service", "[ OK ] ha group", "[ OK ] warnings",
+		"[ ok ] service", "[ ok ] ha group", "[ ok ] warnings",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)
@@ -142,7 +142,7 @@ func TestBrokerReportRunningPicture(t *testing.T) {
 	}
 	// The pending LoadBalancer is the one warning a healthy deployment still
 	// carries, and it is the difference between deployed and reachable.
-	if !strings.Contains(out, "[WARN] dev-broker-pubsubplus ") {
+	if !strings.Contains(out, "[warn] dev-broker-pubsubplus ") {
 		t.Errorf("the unassigned LoadBalancer address should warn:\n%s", out)
 	}
 	// Redundancy order: primary before backup before monitor.
@@ -196,9 +196,43 @@ func TestBrokerReportWithNoBrokerDeployed(t *testing.T) {
 		t.Fatalf("BrokerReport: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"no PubSubPlusEventBroker", "[WARN]"} {
+	for _, want := range []string{"no PubSubPlusEventBroker", "[warn]", "[warn] pods"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("an absent broker should be reported as a warning, missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "[fail]") {
+		t.Errorf("with no broker deployed, no pods is the expected state, not a failure:\n%s", out)
+	}
+}
+
+// TestBrokerReportPodsInTroubleFailAndPodsStartingWarn is choice 1a: a pod in a crash loop or
+// with an image it cannot pull needs intervention ([fail]), a pod still being created is only
+// not there yet ([warn]), and a value only read (the broker's name) carries no tag.
+func TestBrokerReportPodsInTroubleFailAndPodsStartingWarn(t *testing.T) {
+	pod := func(name, phase, reason string) string {
+		return `{"metadata":{"name":"` + name + `","namespace":"solace","creationTimestamp":"2026-08-21T09:24:04Z"},` +
+			`"status":{"phase":"` + phase + `","containerStatuses":[{"ready":false,"restartCount":7,` +
+			`"state":{"waiting":{"reason":"` + reason + `"}}}]}}`
+	}
+	pods := `{"items":[` + pod("dev-broker-pubsubplus-p-0", "Running", "CrashLoopBackOff") + `,` +
+		pod("dev-broker-pubsubplus-b-0", "Pending", "ImagePullBackOff") + `,` +
+		pod("dev-broker-pubsubplus-m-0", "Pending", "ContainerCreating") + `]}`
+	c, buf := reportCluster(t, &fixtureRunner{raw: map[string]string{"pods": pods}})
+	if err := c.BrokerReport(context.Background(), false); err != nil {
+		t.Fatalf("BrokerReport: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"[fail] dev-broker-pubsubplus-p-0", "[fail] dev-broker-pubsubplus-b-0", "[warn] dev-broker-pubsubplus-m-0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report missing %q:\n%s", want, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "[info]") {
+			t.Errorf("a report must not tag a value it only read: %q", line)
 		}
 	}
 }
@@ -221,7 +255,7 @@ func TestBrokerReportSurfacesAReadFailure(t *testing.T) {
 
 // TestBrokerReportShowsARefusedSection: an identity granted the broker but not its pods is
 // not a fault, and a report that stopped there would hide the services and StatefulSets it
-// could read. So a read the cluster refused draws the section with one [SKIP] row naming the
+// could read. So a read the cluster refused draws the section with one [skip] row naming the
 // grant, every later section still renders, and the report succeeds -- the section visibly
 // missing rather than quietly absent.
 func TestBrokerReportShowsARefusedSection(t *testing.T) {
@@ -230,7 +264,7 @@ func TestBrokerReportShowsARefusedSection(t *testing.T) {
 		t.Fatalf("a refused section must not fail the report: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"=== Pods", "[SKIP] pods", "may not get pods in solace", "=== Services", "=== StatefulSets"} {
+	for _, want := range []string{"=== Pods", "[skip] pods", "may not get pods in solace", "=== Services", "=== StatefulSets"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}
@@ -260,7 +294,7 @@ func TestOperatorReportNamesTheRunningVersion(t *testing.T) {
 		t.Fatalf("OperatorReport: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"=== Operator", "solace-operator", "[ OK ] controller", "1/1 ready", "1.4.2"} {
+	for _, want := range []string{"=== Operator", "solace-operator", "[ ok ] controller", "1/1 ready", "1.4.2"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("operator report missing %q:\n%s", want, out)
 		}
@@ -278,7 +312,7 @@ func TestOperatorReportWhenTheOperatorCannotBeRead(t *testing.T) {
 		t.Fatalf("an unreadable operator is a report line, not an error: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"[SKIP] installed", "not read", "needs get on deployments in solace-operator"} {
+	for _, want := range []string{"[skip] installed", "not read", "needs get on deployments in solace-operator"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}
@@ -297,7 +331,7 @@ func TestClusterReportListsEveryBroker(t *testing.T) {
 		t.Fatalf("ClusterReport: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"=== Brokers in this cluster", "NAMESPACE", "solace", "dev-broker", "HA", "[ OK ]", "ready"} {
+	for _, want := range []string{"=== Brokers in this cluster", "NAMESPACE", "solace", "dev-broker", "HA", "[ ok ]", "ready"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("cluster report missing %q:\n%s", want, out)
 		}
@@ -314,11 +348,11 @@ func TestClusterReportUnreportedBrokerIsInfo(t *testing.T) {
 		t.Fatalf("ClusterReport: %v", err)
 	}
 	out := buf.String()
-	if strings.Contains(out, "[ OK ]") {
+	if strings.Contains(out, "[ ok ]") {
 		t.Errorf("an unreported broker must not render OK:\n%s", out)
 	}
-	if !strings.Contains(out, "[INFO]") || !strings.Contains(out, "not yet reported by the operator") {
-		t.Errorf("an unreported broker should read INFO/not yet reported:\n%s", out)
+	if strings.Contains(out, "[info]") || !strings.Contains(out, "not yet reported by the operator") {
+		t.Errorf("an unreported broker should read, untagged, as not yet reported:\n%s", out)
 	}
 }
 
@@ -332,7 +366,7 @@ func TestClusterReportStillSurfacesAFailingCondition(t *testing.T) {
 		t.Fatalf("ClusterReport: %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "[FAIL]") || !strings.Contains(out, "service: No active broker pod found") {
+	if !strings.Contains(out, "[fail]") || !strings.Contains(out, "service: No active broker pod found") {
 		t.Errorf("a broker with a failing condition should surface it:\n%s", out)
 	}
 }
@@ -447,7 +481,7 @@ func TestStatusReportsArePreviewableUnderEcho(t *testing.T) {
 		if !strings.Contains(buf.String(), "+ kubectl get") {
 			t.Errorf("%s report should echo its reads:\n%s", name, buf.String())
 		}
-		if strings.Contains(buf.String(), "[ OK ]") {
+		if strings.Contains(buf.String(), "[ ok ]") {
 			t.Errorf("%s report must not claim health with no cluster to read:\n%s", name, buf.String())
 		}
 	}
@@ -459,13 +493,13 @@ func TestStatusReportsArePreviewableUnderEcho(t *testing.T) {
 // decision costs: every branch that fires when the cluster shows something this
 // code did not expect. None of them may produce a false alarm or a false pass.
 func TestReportsDegradeRatherThanFalselyAlarm(t *testing.T) {
-	t.Run("no pods for a deployed broker warns", func(t *testing.T) {
+	t.Run("no pods for a deployed broker fails", func(t *testing.T) {
 		c, buf := reportCluster(t, &fixtureRunner{missing: map[string]bool{"pods": true}})
 		if err := c.BrokerReport(context.Background(), false); err != nil {
 			t.Fatalf("BrokerReport: %v", err)
 		}
-		if !strings.Contains(buf.String(), "[WARN] pods") {
-			t.Errorf("a broker with no pods should warn:\n%s", buf.String())
+		if !strings.Contains(buf.String(), "[fail] pods") {
+			t.Errorf("a broker with no pods should fail:\n%s", buf.String())
 		}
 	})
 	t.Run("no services warns", func(t *testing.T) {
@@ -473,7 +507,7 @@ func TestReportsDegradeRatherThanFalselyAlarm(t *testing.T) {
 		if err := c.BrokerReport(context.Background(), false); err != nil {
 			t.Fatalf("BrokerReport: %v", err)
 		}
-		if !strings.Contains(buf.String(), "[WARN] services") {
+		if !strings.Contains(buf.String(), "[warn] services") {
 			t.Errorf("no services should warn:\n%s", buf.String())
 		}
 	})
@@ -482,25 +516,25 @@ func TestReportsDegradeRatherThanFalselyAlarm(t *testing.T) {
 		if err := c.BrokerReport(context.Background(), false); err != nil {
 			t.Fatalf("BrokerReport: %v", err)
 		}
-		if !strings.Contains(buf.String(), "[WARN] statefulsets") {
+		if !strings.Contains(buf.String(), "[warn] statefulsets") {
 			t.Errorf("no statefulsets should warn:\n%s", buf.String())
 		}
 	})
-	t.Run("no claims is INFO, not a warning", func(t *testing.T) {
+	t.Run("no claims is a read fact with no tag", func(t *testing.T) {
 		c, buf := reportCluster(t, &fixtureRunner{missing: map[string]bool{"pvc": true}})
 		if err := c.BrokerReport(context.Background(), true); err != nil {
 			t.Fatalf("BrokerReport --detail: %v", err)
 		}
 		// A broker can legitimately run without persistent claims, so this is a
 		// fact rather than a problem.
-		if !strings.Contains(buf.String(), "[INFO] claims") {
-			t.Errorf("no claims should be INFO:\n%s", buf.String())
+		if !strings.Contains(buf.String(), "       claims") || strings.Contains(buf.String(), "] claims") {
+			t.Errorf("no claims should print with no tag:\n%s", buf.String())
 		}
 	})
 	for _, tc := range []struct{ kind, resource, wantErr, wantRow string }{
-		{"svc", "services", "reading services", "[SKIP] services"},
-		{"statefulsets", "statefulsets", "reading statefulsets", "[SKIP] statefulsets"},
-		{"pvc", "persistentvolumeclaims", "reading persistent volume claims", "[SKIP] claims"},
+		{"svc", "services", "reading services", "[skip] services"},
+		{"statefulsets", "statefulsets", "reading statefulsets", "[skip] statefulsets"},
+		{"pvc", "persistentvolumeclaims", "reading persistent volume claims", "[skip] claims"},
 	} {
 		t.Run("a failed "+tc.kind+" read surfaces", func(t *testing.T) {
 			c, _ := reportCluster(t, &fixtureRunner{failOn: tc.kind})
@@ -738,7 +772,7 @@ func TestOperatorReportWhenTheDeploymentListIsEmpty(t *testing.T) {
 		t.Fatalf("an operator that is not there is a report line, not an error: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"[WARN] installed", "not found in namespace solace-operator", "operator deploy installs it"} {
+	for _, want := range []string{"[warn] installed", "not found in namespace solace-operator", "operator deploy installs it"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}

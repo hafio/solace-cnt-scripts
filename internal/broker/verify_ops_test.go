@@ -228,7 +228,7 @@ func TestGatherNodeCleanupFailureOnlyWarns(t *testing.T) {
 	if err := o.Diagnostics(context.Background(), dest, "20260731", DiagnosticsOptions{Days: 3}, config.Primary); err != nil {
 		t.Fatalf("a failed removal of the gather scripts must not fail a gather that succeeded: %v", err)
 	}
-	if !strings.Contains(strings.Join(logs, "\n"), "[WARN] cleanup of the gather scripts") {
+	if !strings.Contains(strings.Join(logs, "\n"), "[warn] cleanup of the gather scripts") {
 		t.Errorf("want a warning that the gather scripts could not be removed, got %v", logs)
 	}
 }

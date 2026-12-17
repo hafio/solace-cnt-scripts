@@ -5,6 +5,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // errFake is a stand-in cluster error shared by the check/prep tests.
@@ -38,25 +40,29 @@ func TestReachable(t *testing.T) {
 }
 
 // TestCheckStopsProbingWhenUnreachable pins what an unreachable API server costs.
-// The report still fails, but the reason appears as a [FAIL] ROW rather than in
-// the returned error, and -- the part worth pinning -- no further probe runs: with
+// The report counts a failure, and the reason appears as a [fail] ROW rather than in
+// a returned error, and -- the part worth pinning -- no further probe runs: with
 // no API server every one of them would fail for the same reason, and three
 // identical failures are less useful than one plus three honest skips.
 func TestCheckStopsProbingWhenUnreachable(t *testing.T) {
 	rr := &recRunner{outErr: errFake}
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, loadK8s(t), nil, buf)
-	err := c.Check(context.Background())
-	if err == nil {
-		t.Fatal("Check must fail when the cluster cannot be reached")
+	c.Tally = &output.Tally{}
+	// The list ran to its end, so it returns nil; the [fail] row is counted for the summary.
+	if err := c.Check(context.Background()); err != nil {
+		t.Fatalf("Check returned %v; a list that ran to its end returns no error", err)
+	}
+	if !c.Tally.Failed() {
+		t.Fatal("Check must count a [fail] row when the cluster cannot be reached")
 	}
 	out := buf.String()
-	if !strings.Contains(out, "[FAIL] api server") || !strings.Contains(out, "cannot reach") {
+	if !strings.Contains(out, "[fail] api server") || !strings.Contains(out, "cannot reach") {
 		t.Errorf("the reachability failure belongs in the report:\n%s", out)
 	}
 	// The checks that need the cluster say they were skipped, rather than being
 	// omitted (which would read as a pass) or repeating the same failure.
-	for _, want := range []string{"[SKIP] permission", "[SKIP] operator install", "[SKIP] storage class"} {
+	for _, want := range []string{"[skip] permission", "[skip] operator install", "[skip] storage class"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}

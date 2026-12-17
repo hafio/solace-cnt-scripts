@@ -5,13 +5,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/hafio/go-deploy-utility/watch"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/engine"
-	"solace/internal/output"
 )
 
 // watch.go is `--watch` on the status commands: the same report, re-run every --interval
@@ -80,7 +81,16 @@ func watchLoop(ctx context.Context, a *App, label string, every time.Duration, r
 		Sleep:  a.Sleep,
 	}, func(_ time.Time, frame io.Writer) error {
 		defer a.collectInto(&lockedWriter{w: frame})()
-		return run()
+		// One tally per frame, so each refresh counts its own rows and ends with its own
+		// summary. The summary's error is dropped: a [fail] row is a state to watch, and the
+		// watch ends with exit 0 when Ctrl-C ends it. An error of the refresh itself is the
+		// loop's to show.
+		a.tally = &output.Tally{}
+		if err := run(); err != nil {
+			return err
+		}
+		_ = output.New(a.stdout()).Summary(strings.TrimPrefix(label, "broker "), a.tally)
+		return nil
 	})
 }
 

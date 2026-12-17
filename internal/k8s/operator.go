@@ -15,6 +15,7 @@ import (
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
+	"solace/internal/engine"
 )
 
 // operatorBundle is the full operator install manifest (CRDs, RBAC, controller
@@ -245,7 +246,7 @@ func (c *Cluster) OperatorApply(ctx context.Context) error {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("declined: the operator's watch list was left as it is, and nothing was applied")
+			return engine.ErrDeclined
 		}
 	}
 	c.logf("deploying operator to namespace %s", opNS)

@@ -160,7 +160,7 @@ func TestWatchDrawsTheRefreshAsOneFrame(t *testing.T) {
 		out = captureStdout(t, func() {
 			err = watchLoop(context.Background(), a, "operator status", time.Second, func() error {
 				fmt.Fprintln(a.stdout(), "report line")
-				a.lineSink()("[WARN] a refused read")
+				a.lineSink()("[warn] a refused read")
 				return engine.Run(context.Background(), a.Runner, runner.Cmd{Argv: []string{"kubectl", "describe", "deployment"}})
 			})
 		})
@@ -169,7 +169,10 @@ func TestWatchDrawsTheRefreshAsOneFrame(t *testing.T) {
 		t.Fatalf("err = %v, want nil", err)
 	}
 	head := watch.ClearScreen + "Every 1s: solace-util operator status   "
-	body := "Ctrl-C to stop\n\nreport line\n[WARN] a refused read\nchild stdout\nchild stderr\n"
+	// The refresh ends with its own summary, counted from the rows it printed (none here).
+	body := "Ctrl-C to stop\n\nreport line\n[warn] a refused read\nchild stdout\nchild stderr\n" +
+		"--- summary " + strings.Repeat("-", 48) + "\n" +
+		"[ ok ] operator status: 0 ok, 0 warn, 0 skip, 0 fail\n"
 	if !strings.HasPrefix(out, head) || !strings.HasSuffix(out, body) || strings.Count(out, watch.ClearScreen) != 1 {
 		t.Errorf("stdout =\n%q\nwant one frame: the clear and header, then everything the refresh wrote, in order", out)
 	}

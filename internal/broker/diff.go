@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"solace/internal/output"
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // This file is the ONLY error detection the config-import feature has.
@@ -381,7 +381,7 @@ func RenderDiffResult(r *output.Sink, d DiffResult) {
 }
 
 // diffRow renders one BlockDiff as a TaggedTable row. Both Absent and a partial
-// mismatch tag [FAIL]: either way the target does not carry what the artifact
+// mismatch tag [fail]: either way the target does not carry what the artifact
 // asked for, and there is no third outcome a verification row could report.
 func diffRow(bd BlockDiff) output.Row {
 	return output.Row{Level: output.LevelFail, Cells: []string{
@@ -389,15 +389,14 @@ func diffRow(bd BlockDiff) output.Row {
 	}}
 }
 
-// reportBlockLines prints one problem block's exact missing lines, indented
-// under a label naming the block and why it is here -- the detail a table row
+// reportBlockLines prints one problem block's exact missing lines, on further lines
+// of a row naming the block and why it is here -- the detail a table row
 // has no room for.
 func reportBlockLines(r *output.Sink, bd BlockDiff, why string) {
-	r.Line("%s: %s", blockLabel(bd), why)
-	for _, line := range bd.Missing {
-		r.Line("    %s", line)
-	}
-	r.Line("")
+	// The table already carries the block's [fail], and the sink counts it there, so this is an
+	// [info] row: the block is not counted twice. The lines come from the artifact, so they are
+	// data on further lines, never a format.
+	r.Info("%s", strings.Join(append([]string{blockLabel(bd) + ": " + why}, bd.Missing...), "\n"))
 }
 
 // blockLabel names a block for the report body: `<kind> "<name>"` with the VPN

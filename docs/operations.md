@@ -115,7 +115,7 @@ rootless user's session. `generate` alone does not check, because it renders fro
 
 A command asks for the permissions its own work uses, and no more. Broader reads -- a
 cluster-wide listing, a cluster-scoped kind, a guard that is not part of the work -- are made
-when the identity may make them and otherwise turn into a warning or a `[SKIP]` row saying
+when the identity may make them and otherwise turn into a warning or a `[skip]` row saying
 what was not checked and which grant would check it; they never stop the command. What a
 command cannot do without stays a hard failure, before anything is written. So an identity
 bound only inside the broker namespace can deploy, report on and remove its broker:
@@ -123,14 +123,14 @@ bound only inside the broker namespace can deploy, report on and remove its brok
 | Command | Needs, in the broker namespace | Used when allowed; otherwise a warning |
 | --- | --- | --- |
 | `broker deploy` | `create` on the broker resource and on Secrets -- asked before the first write; `patch` (a re-deploy) is not; `create namespaces` only when the namespace does not exist yet | `get` on the broker resource (the read-back after the apply; refused, it warns that the apply could not be confirmed); `get` on the namespace itself; `get` on PVCs (the [admin-password data check](configuration.md#the-admin-secret); refused, it warns); `get` on pods (the restart offer after a renewed certificate) |
-| `validate`, `broker validate` | `create` on the broker resource (a `[FAIL]` row) | Deployments listed cluster-wide (else the operator namespace is read by name); StorageClasses, which are cluster-scoped (else `[SKIP]`) |
-| `broker status` | `get` on the broker resource | `get` on pods, Services, StatefulSets and, with `--detail`, PVCs -- each section this identity may not read is a `[SKIP]` row |
+| `validate`, `broker validate` | `create` on the broker resource (a `[fail]` row) | Deployments listed cluster-wide (else the operator namespace is read by name); StorageClasses, which are cluster-scoped (else `[skip]`) |
+| `broker status` | `get` on the broker resource | `get` on pods, Services, StatefulSets and, with `--detail`, PVCs -- each section this identity may not read is a `[skip]` row |
 | `broker status --all` | `list` on the broker resource in every namespace | -- |
 | `broker remove` | `delete` on the broker resource, on the Secrets this env file owns and, with `--delete-data`, on PVCs -- all asked before the first delete | listing what is left in the namespace; `delete` on `namespaces/<ns>` (asked in the namespace itself), probed after the broker is gone and before the question, and only when `--no-prompt --delete-namespace` or a terminal can answer -- a refusal, a decline, a wrong name, no terminal or a failed delete keeps the namespace with a warning, and the removal itself succeeds |
 | `broker cli`, `shell`, `copy`, `configure`, `perform` | `create` on `pods/exec`, `get` on pods; `get` on Secrets where the admin password is read back; `configure server-certs` also `get` and `patch` on the TLS Secret | -- |
 | `broker logs` | `get` on pods and `pods/log` | -- |
 | `broker start`, `stop`, `restart` | scaling the StatefulSets (`statefulsets/scale`, start and stop), `delete` on pods (restart) | `get` and `watch` on StatefulSets to follow the rollout; a refused wait warns that the change was applied and the step succeeds (a timeout still fails) |
-| `operator status` | -- | `get` on Deployments in the operator namespace (else a `[SKIP]` row) |
+| `operator status` | -- | `get` on Deployments in the operator namespace (else a `[skip]` row) |
 | `operator deploy`, `remove` | Cluster-wide: CRDs (`remove` only with `--delete-crd`, which also reads the broker resource in every namespace before the first delete -- a read, not probed; a refusal stops the removal there with nothing deleted), ClusterRoles and ClusterRoleBindings; in the operator namespace: ServiceAccounts, Roles, RoleBindings, Deployments, and the image-pull Secret when credentials are set | Deployments listed cluster-wide (else the operator namespace is read by name) |
 
 The built-in `admin` and `edit` roles do **not** cover the broker resource: they grant only
@@ -247,12 +247,12 @@ without deploying or running `broker generate`. Every row in this section is inf
 and can never fail the check.
 
 The rest of the report only runs once the cluster answers: an unreachable cluster marks
-everything after it `[SKIP]` rather than reporting checks it never made. From there it
+everything after it `[skip]` rather than reporting checks it never made. From there it
 checks permission to create the broker resource, gives the **operator install** verdict, and
 checks the target StorageClass's volume-binding mode and whether it allows volume expansion.
 StorageClasses are cluster-scoped, so an identity confined to its namespace may not read them:
-that row is then `[SKIP]`, not checked, naming the grant that would check it and the two
-settings a cluster admin can confirm instead -- never a `[FAIL]` of a deploy that does not
+that row is then `[skip]`, not checked, naming the grant that would check it and the two
+settings a cluster admin can confirm instead -- never a `[fail]` of a deploy that does not
 read them either. `operator validate` makes neither broker-side check.
 
 The verdict reads the operator that is running -- its `WATCH_NAMESPACE` against this env
@@ -267,7 +267,7 @@ to do:
   there first, and when the operator runs in a namespace other than the one
   `kubernetes.operator.namespace` resolves to it says to set that key, since a deploy would
   otherwise install a second operator.
-- **not required** is a `[WARN]` rather than `[ OK ]` when the operator is stopped
+- **not required** is a `[warn]` rather than `[ ok ]` when the operator is stopped
   (`operator start`) or lives in that other namespace.
 - **unknown** when the operator Deployment could not be read at all; when two operators are
   installed outside the namespace `kubernetes.operator.namespace` resolves to (set it to the
@@ -277,7 +277,7 @@ to do:
   be invisible; it says to set `kubernetes.operator.namespace` if one runs elsewhere, and
   otherwise to run `operator deploy`.
 
-It is never a `[FAIL]`: `validate` is also what you run before installing anything. All
+It is never a `[fail]`: `validate` is also what you run before installing anything. All
 three views show it once -- `validate` and `operator validate` in the Operator section,
 `broker validate` at the foot of Deployment. On docker and podman there is
 no operator, so that section of the report is omitted rather than failed.
@@ -317,7 +317,7 @@ the cluster gets kubectl's `Forbidden: ... cannot list resource "deployments" in
 "apps" at the cluster scope`, and the deploy carries on rather than stopping there: it reads
 the operator by name in the namespace `kubernetes.operator.namespace` resolves to
 (`kubectl get deployment pubsubplus-eventbroker-operator -n <ns> --ignore-not-found`, which
-needs only `get` there) and prints one `[WARN]` saying what it found and that an operator in
+needs only `get` there) and prints one `[warn]` saying what it found and that an operator in
 any other namespace is not seen. An operator found there is treated exactly as the cluster-wide
 read would treat it. One running elsewhere is invisible: its version is not compared, its
 watch list is not merged, and the deploy installs a second operator, re-pointing the bundle's
@@ -582,7 +582,7 @@ directory-derived name.
 **`broker status` reports health and restarts.** (On Kubernetes the same command instead
 reports the operator's CR conditions, then pods, Services and StatefulSets -- read by name,
 only this env file's broker and the objects the operator builds for it, so `get` on each kind
-is enough; a section this identity may not read is a `[SKIP]` row and the report goes on.
+is enough; a section this identity may not read is a `[skip]` row and the report goes on.
 `--all` lists every broker resource in the cluster, so it needs `list` on them in every
 namespace; when reading every namespace is refused it warns and lists the env file's
 namespace.) The listing above it is `ps --all --no-trunc` with an
@@ -712,7 +712,7 @@ example above.
 **A standalone broker names itself after its host.** `redundancy.<role>.name` is the
 routername and the container's hostname, and with one node it is always this machine --
 so leaving `redundancy.primary.name` out of a standalone docker/podman env file is
-supported, and the host's own OS hostname is used, reported as `==> routername not
+supported, and the host's own OS hostname is used, reported as `:: routername not
 configured; using this host's name: <host>`. It is settled once, at load, so the check
 report, the DNS check, the rendered artifact and `validate` all name the same broker. HA
 is the opposite and stays mandatory in all three: each name keys that node's entry in a
@@ -936,7 +936,7 @@ exported once per run). A value you already set is never
 overwritten, and the report says which half came from where:
 
 ```
-[ OK ] user session: XDG_RUNTIME_DIR=/run/user/1000 (derived) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus (derived)
+[ ok ] user session: XDG_RUNTIME_DIR=/run/user/1000 (derived) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus (derived)
 ```
 
 The runtime directory is proven to exist **before** either variable is exported, because a
@@ -1454,7 +1454,7 @@ nothing is deleted.
 a namespace but never a cluster -- which cluster a `kubectl` call reaches is decided entirely
 by the kubeconfig's current context, so a `dev.yaml` run against a context that has drifted to
 `prod` looks identical right up until the delete lands. That fact is surfaced twice. First,
-the startup preamble prints `==> kube-context: <name>` beside the `==> using kubectl: <path>`
+the startup preamble prints `:: kube-context: <name>` beside the `:: using kubectl: <path>`
 line, read from `kubectl config current-context` -- a kubeconfig read, not a cluster round
 trip, so it costs nothing and still prints against an unreachable cluster. Second, the prompt
 repeats both facts: `broker remove` and `broker restart` read "... in namespace `<ns>`
@@ -2011,10 +2011,10 @@ defaults to `1048576`, exactly the ask, so a stock host passes. When it is short
 it if it is running as root -- live, and persisted -- and otherwise hands over both commands:
 
 ```
-[FAIL] nr_open: 65536 (need 1048576)
-error: fs.nr_open is 65536, needs 1048576.
-  Run: sudo sysctl -w fs.nr_open=1048576
-  Run: echo 'fs.nr_open = 1048576' | sudo tee /etc/sysctl.d/99-solace.conf
+[fail] nr_open: 65536 (need 1048576)
+     > fs.nr_open is 65536, needs 1048576.
+     > Run: sudo sysctl -w fs.nr_open=1048576
+     > Run: echo 'fs.nr_open = 1048576' | sudo tee /etc/sysctl.d/99-solace.conf
 ```
 
 **`user@<uid>.service`, on rootless podman only.** Its hard limits are the ceiling, because an
@@ -2022,23 +2022,23 @@ unprivileged engine cannot raise one. This is never repaired for you: the drop-i
 and a rootless deploy running as root is refused anyway.
 
 ```
-[FAIL] user manager: LimitMEMLOCK is 8388608, needs infinity
-error: user@1000.service: LimitMEMLOCK is 8388608, needs infinity.
-  Create /etc/systemd/system/user@1000.service.d/99-solace.conf as root:
-    [Service]
-    Delegate=cpu cpuset io memory pids
-    LimitNOFILE=2448:1048576
-    LimitMEMLOCK=infinity
-    LimitCORE=infinity
-  Create /etc/security/limits.d/99-solace.conf as root:
-    solace hard nofile 1048576
-    solace soft nofile 2448
-    solace hard memlock unlimited
-    solace soft memlock unlimited
-    solace hard core unlimited
-    solace soft core unlimited
-  Run: sudo systemctl daemon-reload
-  Then run: sudo loginctl terminate-user 1000
+[fail] user manager: LimitMEMLOCK is 8388608, needs infinity
+     > user@1000.service: LimitMEMLOCK is 8388608, needs infinity.
+     > Create /etc/systemd/system/user@1000.service.d/99-solace.conf as root:
+     >   [Service]
+     >   Delegate=cpu cpuset io memory pids
+     >   LimitNOFILE=2448:1048576
+     >   LimitMEMLOCK=infinity
+     >   LimitCORE=infinity
+     > Create /etc/security/limits.d/99-solace.conf as root:
+     >   solace hard nofile 1048576
+     >   solace soft nofile 2448
+     >   solace hard memlock unlimited
+     >   solace soft memlock unlimited
+     >   solace hard core unlimited
+     >   solace soft core unlimited
+     > Run: sudo systemctl daemon-reload
+     > Then run: sudo loginctl terminate-user 1000
 ```
 
 A stock host ships `LimitMEMLOCK` at 8 MB, so that is the row a fresh rootless install
@@ -2048,12 +2048,12 @@ usually fails. `LimitCORE` is already `infinity`.
 524288, below what the broker asks for, so this row usually fails on a fresh install too:
 
 ```
-[FAIL] session nofile: 524288 (need 1048576)
-error: session nofile is 524288, needs 1048576.
-  Create /etc/security/limits.d/99-solace.conf as root:
-    solace hard nofile 1048576
-    solace soft nofile 2448
-  Then run: sudo loginctl terminate-user 1000
+[fail] session nofile: 524288 (need 1048576)
+     > session nofile is 524288, needs 1048576.
+     > Create /etc/security/limits.d/99-solace.conf as root:
+     >   solace hard nofile 1048576
+     >   solace soft nofile 2448
+     > Then run: sudo loginctl terminate-user 1000
 ```
 
 The session's hard **core** limit is held to `ulimits.core` the same way the user manager's
@@ -2066,13 +2066,13 @@ the `Max core file size` line, which counts bytes whatever shell `sh` is; a host
 `*` one:
 
 ```
-[FAIL] session core: 0 (need infinity)
-error: session core is 0, needs infinity: podman exec, and so every command run inside the container, would fail with `setrlimit RLIMIT_CORE: Operation not permitted`. Raise this user's hard core limit to infinity, or lower the container's core ulimit to 0 or less.
-  Create /etc/security/limits.d/99-solace.conf as root:
-    solace hard core unlimited
-    solace soft core unlimited
-  Or, to keep core dumps limited, set podman.ulimits.core to 0 or less and run broker deploy again
-  Then run: sudo loginctl terminate-user 1000
+[fail] session core: 0 (need infinity)
+     > session core is 0, needs infinity: podman exec, and so every command run inside the container, would fail with `setrlimit RLIMIT_CORE: Operation not permitted`. Raise this user's hard core limit to infinity, or lower the container's core ulimit to 0 or less.
+     > Create /etc/security/limits.d/99-solace.conf as root:
+     >   solace hard core unlimited
+     >   solace soft core unlimited
+     > Or, to keep core dumps limited, set podman.ulimits.core to 0 or less and run broker deploy again
+     > Then run: sudo loginctl terminate-user 1000
 ```
 
 Docker and rootful podman skip it: their container comes from a privileged daemon, so the
@@ -2121,7 +2121,7 @@ The env file names a namespace, never a cluster: which cluster every `kubectl` c
 is decided entirely by the kubeconfig's current context, so a `dev.yaml` run against a
 context that has drifted to a prod cluster looks identical to a real dev run right up until a
 destructive command lands. Before answering `yes` to any removal or restart prompt, check its
-`(context <name>)` clause -- or the `==> kube-context: <name>` line printed at startup -- against
+`(context <name>)` clause -- or the `:: kube-context: <name>` line printed at startup -- against
 `kubectl config current-context` (list all of them with `kubectl config get-contexts`), and
 switch with `kubectl config use-context <name>` first if it does not match what you expect.
 `--kubeconfig`/`KUBECONFIG` pointed at the wrong file produces the same symptom: the tool has
@@ -2183,7 +2183,7 @@ check the unit name and that the reload ran. The certificate hot-swap runs the s
 installed, with one `kubectl get deployment --all-namespaces`. An identity without a
 cluster-scope `list` on deployments gets kubectl's `Error from server (Forbidden):
 deployments.apps is forbidden: User "..." cannot list resource "deployments" in API group
-"apps" at the cluster scope`, and the command carries on: one `[WARN]` follows it, and the
+"apps" at the cluster scope`, and the command carries on: one `[warn]` follows it, and the
 operator is read by name in the namespace `kubernetes.operator.namespace` resolves to. That
 line is expected for such an identity, not a failure. What it costs, and the
 `escalate`/`bind` check a first install then makes, are in

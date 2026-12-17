@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 
@@ -12,7 +14,26 @@ import (
 
 	"solace/internal/broker"
 	"solace/internal/config"
+	"solace/internal/engine"
 )
+
+// followContext is the context a log read runs under. With --follow it is cancelled by
+// Ctrl-C, which is how a follow is meant to end; without it nothing cancels it.
+func followContext(a *App) (context.Context, context.CancelFunc) {
+	if !a.follow {
+		return bg(), func() {}
+	}
+	return signal.NotifyContext(bg(), os.Interrupt)
+}
+
+// endedByInterrupt turns the error of a follow that Ctrl-C ended into success (exit 0): the
+// read stopped because the operator stopped it. Any other error stays.
+func endedByInterrupt(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
 
 // emit writes rendered bytes to stdout. Used by `gen` and `--gen` paths so the
 // artifact is the command's only stdout (progress/warnings go to stderr).
@@ -188,8 +209,7 @@ func emitOrWrite(a *App, body []byte, what string) error {
 			return err
 		}
 		if !ok {
-			// A declined prompt needs no explaining beyond the verb and the path.
-			return fmt.Errorf("refusing to overwrite %q", a.out)
+			return engine.ErrDeclined
 		}
 	}
 	// Written to a fresh 0600 file beside the target and RENAMED over it, rather than

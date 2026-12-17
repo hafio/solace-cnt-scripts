@@ -398,7 +398,7 @@ func TestExportImportPodFlagPlatformScope(t *testing.T) {
 
 // TestExportConfigWithoutOutWritesOnlyArtifactToStdout is the piped-artifact
 // safety property: with no --out, the artifact IS stdout, so a Section header
-// (the "=== ... ===" shape internal/output uses for every report) mixed in would
+// (the "=== ... ===" shape the shared output package uses for every report) mixed in would
 // corrupt anything piping it into `import-config` or a file. Narration goes to
 // stderr unconditionally, so nothing is lost either way -- runExport's own
 // comment states exactly this trade.
@@ -421,7 +421,7 @@ func TestExportConfigWithoutOutWritesOnlyArtifactToStdout(t *testing.T) {
 	if strings.Contains(out, "===") {
 		t.Errorf("export-config without --out put a report header on stdout, which would corrupt a piped artifact:\n%s", out)
 	}
-	if !strings.Contains(stderrText, "==>") {
+	if !strings.Contains(stderrText, " :: ") {
 		t.Errorf("export-config narration did not reach stderr: %q", stderrText)
 	}
 }

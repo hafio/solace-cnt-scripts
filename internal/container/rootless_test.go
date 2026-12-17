@@ -12,6 +12,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/rootless"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
 )
 
@@ -1032,8 +1033,11 @@ func TestCheckReportsDNSAndPodmanHostTogether(t *testing.T) {
 	// Three blocks broken at once: DNS, the podman readiness rows, and the host
 	// ceiling. The one-pass promise now spans all three.
 	rr.outFor = lingerOff("65536\n")
-	err := m.Check(context.Background())
-	if err == nil {
+	m.Tally = &output.Tally{}
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatalf("Check err = %v, want nil: the rows are the verdict", err)
+	}
+	if !m.Tally.Failed() {
 		t.Fatal("every half is broken, so Check must fail")
 	}
 	out := buf.String()
@@ -1046,9 +1050,9 @@ func TestCheckReportsDNSAndPodmanHostTogether(t *testing.T) {
 	if !strings.Contains(out, "nr_open: 65536") {
 		t.Errorf("the host-ceiling row must report in the same pass:\n%s", out)
 	}
-	for _, want := range []string{"do not resolve", "enable-linger", "fs.nr_open"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the joined error should carry %q, got: %v", want, err)
+	for _, want := range []string{"add it to DNS", "enable-linger", "fs.nr_open"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the rows should carry the remedy %q:\n%s", want, out)
 		}
 	}
 }

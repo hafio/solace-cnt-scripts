@@ -18,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"solace/internal/config"
+	"solace/internal/engine"
 	"solace/internal/examples"
 )
 
@@ -1587,10 +1588,8 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 				if err == nil {
 					t.Fatal("a declined widening must stop the deploy")
 				}
-				for _, want := range []string{"declined", "nothing was applied"} {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("error = %v, want it to contain %q", err, want)
-					}
+				if !errors.Is(err, engine.ErrDeclined) {
+					t.Errorf("error = %v, want engine.ErrDeclined", err)
 				}
 				if len(applied) != 0 {
 					t.Errorf("a declined widening still applied %d document(s): %+v", len(applied), applied)

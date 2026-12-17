@@ -6,11 +6,11 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
 	"solace/internal/engine"
-	"solace/internal/output"
 )
 
 // defaultOperatorNS is where the operator lands when kubernetes.operator.namespace
@@ -40,12 +40,15 @@ type Cluster struct {
 	R   runner.Runner
 	Cfg *config.Config
 	// Log is the RAW line sink for progress: it receives one already-formatted
-	// line and emits it verbatim. The `==> ` and `[TAG ] ` prefixes are added by
-	// the internal/output Sink built over it (progress below), so a call site
+	// line and emits it verbatim. The `::` step mark and the `[tag]` marks are added by
+	// the output Sink built over it (progress below), so a call site
 	// cannot hand-type a prefix that drifts from the rest of the tool. nil
 	// discards.
 	Log func(string, ...any)
 	Out io.Writer
+	// Tally counts the tagged rows the progress and report sinks print; the command that
+	// set it calls Summary. nil counts nothing.
+	Tally *output.Tally
 	// Now is the clock, a seam so the AGE column the status commands render is
 	// testable against a fixed instant. nil means time.Now.
 	Now func() time.Time
@@ -94,14 +97,14 @@ func (c *Cluster) confirmScope(question string) (bool, error) {
 
 // progress is the stderr Sink for this package's narration: phases through Step,
 // leveled status through OK/Warn/Fail/Info. A nil Log discards.
-func (c *Cluster) progress() *output.Sink { return output.NewFunc(c.Log) }
+func (c *Cluster) progress() *output.Sink { return output.NewFunc(c.Log).Counting(c.Tally) }
 
 // report is the stdout Sink for report bodies -- sections, key/value blocks,
 // tables and the per-item outcome lines that belong to a report rather than to
 // the progress narration.
-func (c *Cluster) report() *output.Sink { return output.New(c.out()) }
+func (c *Cluster) report() *output.Sink { return output.New(c.out()).Counting(c.Tally) }
 
-// logf announces one phase of work (`==> ...`) via the injected line sink.
+// logf announces one phase of work (a `::` step) via the injected line sink.
 func (c *Cluster) logf(format string, a ...any) { c.progress().Step(format, a...) }
 
 // ns is the broker namespace.

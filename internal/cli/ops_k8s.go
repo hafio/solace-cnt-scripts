@@ -31,12 +31,15 @@ func k8sCluster(a *App) *k8s.Cluster {
 	// seam, which asks a terminal and nothing else, so no flag can approve it.
 	c.Confirm = func(question string) (bool, error) { return confirmDowngrade(a, question) }
 	c.ConfirmScope = func(question string) (bool, error) { return confirmScope(a, question) }
+	c.Tally = a.tally
 	return c
 }
 
 // k8sOps builds a broker.Ops over the kubectl-exec transport for config/verify steps.
 func k8sOps(a *App) *broker.Ops {
-	return broker.New(k8s.NewTransport(a.Runner, a.Cfg), a.Cfg, lineSink())
+	o := broker.New(k8s.NewTransport(a.Runner, a.Cfg), a.Cfg, lineSink())
+	o.Tally = a.tally
+	return o
 }
 
 // bg is the context for CLI-invoked operations. A plain background context matches the
@@ -55,8 +58,8 @@ func nowStamp() string { return time.Now().Format("20060102-150405") }
 // whole-file view provably equal to the two halves rather than a third thing that has to
 // be kept in step with them.
 //
-// Every cluster-backed row is read from the cluster; the config echo is tagged [INFO] so
-// it cannot be mistaken for something that was checked. A missing operator is a [WARN],
+// Every cluster-backed row is read from the cluster; the config echo is tagged [info] so
+// it cannot be mistaken for something that was checked. A missing operator is a [warn],
 // not a failure: validating a cluster before installing anything is a normal thing to do.
 func opK8sValidate(a *App) error         { return k8sCluster(a).Validate(bg()) }
 func opK8sValidateBroker(a *App) error   { return k8sCluster(a).ValidateBroker(bg()) }
@@ -197,7 +200,7 @@ func opK8sConfigServerCerts(a *App) error {
 		}
 		if ok, err := confirmAction(a, "Remove the TLS server certificate from", "remove the TLS server certificate from",
 			k8sWhat(a, "broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return k8sOps(a).RemoveServerCerts(bg(), roles...)
 	}
@@ -244,7 +247,7 @@ func opK8sConfigDomainCerts(a *App) error {
 	if remove {
 		if ok, err := confirmAction(a, "Remove", "remove",
 			k8sWhat(a, "the configured domain CA certificates from broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return k8sOps(a).RemoveDomainCerts(bg(), role, domainCANames(certs))
 	}
@@ -267,7 +270,7 @@ func opK8sConfigProductKeys(a *App) error {
 	if remove {
 		if ok, err := confirmAction(a, "Revoke every configured product key from", "revoke the product keys from",
 			k8sWhat(a, "broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return k8sOps(a).RemoveProductKeys(bg(), a.Cfg.Broker.ProductKeys, roles...)
 	}
@@ -292,7 +295,7 @@ func opK8sConfigDefaultVPN(a *App) error {
 	}
 	if ok, err := confirmAction(a, "Shut down", "shut down",
 		k8sWhat(a, "the default message-VPN on broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return k8sOps(a).DisableDefaultVPN(bg(), role)
 }
@@ -314,7 +317,7 @@ func opK8sConfigDefaultUsers(a *App) error {
 	}
 	if ok, err := confirmAction(a, "Shut down", "shut down",
 		k8sWhat(a, "the default client-username in every message-VPN on broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return k8sOps(a).DisableDefaultUsers(bg(), role)
 }
@@ -506,7 +509,9 @@ func opK8sLogs(a *App, role config.Role) error {
 	// --previous is kubernetes-only, so it is set here rather than in logOptions,
 	// which builds only the options every platform shares.
 	o.Previous = a.previous
-	return k8sCluster(a).Logs(bg(), role, o)
+	ctx, stop := followContext(a)
+	defer stop()
+	return endedByInterrupt(ctx, k8sCluster(a).Logs(ctx, role, o))
 }
 
 // opK8sCLI / opK8sShell hand the terminal to a session in the pod, so the session's
@@ -553,7 +558,7 @@ func opK8sRestart(a *App, roleArg string) error {
 	if roleArg == "" {
 		if ok, err := confirmAction(a, "Restart", "restart",
 			k8sWhat(a, "every broker pod, one at a time (monitor, backup, primary),")); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return c.RestartRolling(bg())
 	}
@@ -562,7 +567,7 @@ func opK8sRestart(a *App, roleArg string) error {
 		return exitcode.AsUsage(err)
 	}
 	if ok, err := confirmAction(a, "Restart", "restart", k8sWhat(a, "the "+roleWord(role)+" broker pod")); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return c.RestartPod(bg(), role)
 }
@@ -593,7 +598,7 @@ func opK8sOperatorDeploy(a *App) error {
 func opK8sOperatorRemove(a *App) error {
 	if ok, err := confirmDelete(a, "the EventBroker operator in namespace "+
 		k8s.OperatorNamespace(a.Cfg)+k8sContext(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	c := k8sCluster(a)
 	// The CRDs are the retained layer, gated exactly as `broker remove --delete-data`
@@ -643,7 +648,7 @@ func opK8sOperatorStart(a *App) error { return k8sCluster(a).OperatorScale(bg(),
 func opK8sOperatorStop(a *App) error {
 	if ok, err := confirmAction(a, "Stop", "stop", "the operator, freezing reconciliation for every broker "+
 		"it watches"+k8sContext(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return k8sCluster(a).OperatorScale(bg(), 0)
 }
@@ -654,7 +659,9 @@ func opK8sOperatorLogs(a *App) error {
 	if err != nil {
 		return err
 	}
-	return k8sCluster(a).OperatorLogs(bg(), o)
+	ctx, stop := followContext(a)
+	defer stop()
+	return endedByInterrupt(ctx, k8sCluster(a).OperatorLogs(ctx, o))
 }
 
 // opK8sGenBroker / opK8sGenOperator print what deploy would apply and change nothing.
@@ -716,7 +723,7 @@ func opK8sRemoveBroker(a *App) error {
 		warnWhereTheAdminPasswordIs(a)
 	}
 	if ok, err := confirmDelete(a, k8sWhat(a, "broker "+a.Cfg.K8s.Name)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	c := k8sCluster(a)
 	ctx := bg()
@@ -809,6 +816,7 @@ func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
 		return
 	}
 	if !answered {
+		warn("namespace %q kept: what is in it could not be read", ns)
 		return
 	}
 	if len(occupants) > 0 {
@@ -826,6 +834,7 @@ func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
 			return
 		}
 		if !ok {
+			warn("namespace %q kept: the removal was not confirmed", ns)
 			return
 		}
 	}
@@ -835,8 +844,8 @@ func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
 }
 
 // askDeleteNamespace is the two questions of the namespace gate: a yes, then the name of
-// the namespace typed in full. A "no" keeps the namespace quietly; a name that does not
-// match keeps it and says so. The way out of the first, which a no-terminal run never
+// the namespace typed in full. Every way out that keeps the namespace says so with one [warn]
+// line (removeNamespaceIfEmpty), a "no" and a name that does not match alike. The way out of the first, which a no-terminal run never
 // reaches because Decide keeps the namespace first, is the two flags.
 func askDeleteNamespace(a *App, ns string) (bool, error) {
 	p := a.prompter()

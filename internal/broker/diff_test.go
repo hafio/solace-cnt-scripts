@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"solace/internal/output"
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // diff.go is the ONLY error detection the config-import feature has: `cli
@@ -476,7 +476,7 @@ func TestDiffBlockLabelFormatsIdentityForTheReport(t *testing.T) {
 }
 
 // TestRenderDiffResultCleanReportHasNoFailureRows protects the quiet path: a
-// clean verification must not print a table, a [FAIL] tag, or any per-block
+// clean verification must not print a table, a [fail] tag, or any per-block
 // detail -- a report that always prints the same scaffolding regardless of
 // outcome would bury the one signal (does anything need attention) an
 // operator is reading the report for.
@@ -491,7 +491,7 @@ func TestRenderDiffResultCleanReportHasNoFailureRows(t *testing.T) {
 	if !strings.Contains(out, "3 block(s)") {
 		t.Errorf("missing the matched count: %q", out)
 	}
-	for _, absent := range []string{"[FAIL]", "absent from the target", "missing these line(s)"} {
+	for _, absent := range []string{"[fail]", "absent from the target", "missing these line(s)"} {
 		if strings.Contains(out, absent) {
 			t.Errorf("clean report must not contain %q: %q", absent, out)
 		}
@@ -522,16 +522,16 @@ func TestRenderDiffResultDirtyReportNamesOffendingSectionAndLines(t *testing.T) 
 	RenderDiffResult(output.New(buf), d)
 	out := buf.String()
 
-	if n := strings.Count(out, "[FAIL]"); n != 2 {
-		t.Errorf("expected one [FAIL] table row per offending block, got %d in: %q", n, out)
+	if n := strings.Count(out, "[fail]"); n != 2 {
+		t.Errorf("expected one [fail] table row per offending block, got %d in: %q", n, out)
 	}
 	for _, want := range []string{
 		"Create Message Vpn: xps-ps-01", // the absent block's table row names its section
-		`message-vpn "xps-ps-01": absent from the target`,
-		`    message-vpn "xps-ps-01"`,
-		"    authentication basic",
-		"authentication: missing these line(s) on the target",
-		`    ldap-profile "corp-ldap" enable`,
+		`[info] message-vpn "xps-ps-01": absent from the target`,
+		`     > message-vpn "xps-ps-01"`,
+		"     > authentication basic",
+		"[info] authentication: missing these line(s) on the target",
+		`     > ldap-profile "corp-ldap" enable`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dirty report missing %q, got: %q", want, out)

@@ -14,12 +14,12 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
 
-	"solace/internal/output"
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // NewExec builds the runner the CLI uses. With verbose, every command is announced to
-// w as it runs, through the same internal/output Sink the CLI's own progress lines use
-// -- output is a leaf package, so both sides share the one `==> ` definition instead of
+// w as it runs, through the same shared output Sink the CLI's own progress lines use
+// -- so both sides share the one `    :: ` definition instead of
 // each spelling it out. Without verbose the runner says nothing: the preamble already
 // reported what resolved.
 func NewExec(w io.Writer, verbose bool) runner.Exec {

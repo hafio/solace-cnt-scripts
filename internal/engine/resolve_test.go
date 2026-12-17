@@ -9,8 +9,8 @@ import (
 )
 
 // tracePrefix is the per-call announcement --verbose installs. It carries the house
-// `==> ` prefix so the line reads as output rather than as stray debug text.
-const tracePrefix = "==> exec: "
+// `    :: ` step mark so the line reads as output rather than as stray debug text.
+const tracePrefix = "    :: exec: "
 
 // verboseExec builds the runner --verbose produces, announcing into a buffer.
 func verboseExec(t *testing.T) (runner.Exec, *bytes.Buffer) {

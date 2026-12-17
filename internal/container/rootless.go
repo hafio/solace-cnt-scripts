@@ -2,11 +2,11 @@ package container
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
@@ -49,13 +49,13 @@ func (m *Manager) checkPodmanHost(ctx context.Context, fix bool) error {
 	}
 	r := m.report()
 	if m.isEcho() {
-		r.KVRow(reportKeyWidth, "podman host", "skipped (preview)")
+		r.KVRowAt(output.LevelSkip, reportKeyWidth, "podman host", "skipped (preview)")
 		return nil
 	}
 	euid := m.Geteuid()
 	if euid < 0 {
 		// Windows: no meaningful euid, and therefore no rootless podman to probe.
-		r.KVRow(reportKeyWidth, "podman host", "skipped (no POSIX euid here)")
+		r.KVRowAt(output.LevelSkip, reportKeyWidth, "podman host", "skipped (no POSIX euid here)")
 		return nil
 	}
 
@@ -65,8 +65,7 @@ func (m *Manager) checkPodmanHost(ctx context.Context, fix bool) error {
 	// outside the CLI -- it fails and probes nothing rather than answering about an
 	// account the deploy will never use.
 	if err := m.checkPodmanEUID(); err != nil {
-		r.Fail("euid: %v", err)
-		return err
+		return m.failRow(r, err, "euid: %v", err)
 	}
 	r.OK("euid: %d, matching podman.rootful=%t", euid, m.Cfg.Podman.Rootful)
 	if m.Cfg.Podman.Rootful {
@@ -89,8 +88,7 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 	var errs []error
 	sessionErr := m.ensureUserSession(ctx)
 	if sessionErr != nil {
-		r.Fail("user session: %v", sessionErr)
-		errs = append(errs, sessionErr)
+		errs = append(errs, m.failRow(r, sessionErr, "user session: %v", sessionErr))
 	} else {
 		r.OK("user session: %s", m.sessionDesc)
 	}
@@ -114,7 +112,7 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 	if err := m.checkDataDir(ctx, user); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return m.keep(errs...)
 }
 
 // ensureUserSession is the one thing this block SETS rather than reports. It runs
@@ -189,8 +187,8 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 	}
 	maps, _, err := pc.IDMap(ctx)
 	if err != nil {
-		r.Fail("id mapping: cannot read this user's subuid/subgid ranges from `podman info`")
-		return fmt.Errorf("reading the subuid/subgid ranges from `podman info` (--format .Host.IDMappings): %w", err)
+		return m.failRow(r, fmt.Errorf("reading the subuid/subgid ranges from `podman info` (--format .Host.IDMappings): %w", err),
+			"id mapping: cannot read this user's subuid/subgid ranges from `podman info`")
 	}
 	for _, k := range []struct {
 		file string
@@ -211,11 +209,11 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 		if err := rootless.CheckIDMap(k.out, k.file, k.id, "podman.runAs", runUser); err != nil {
 			ranges := strings.TrimSpace(k.out)
 			if ranges == "" {
-				r.Fail("id mapping: this user has no %s allocation at all", k.file)
-			} else {
-				r.Fail("id mapping: %s %d is outside this user's %s ranges (%s)", k.file, k.id, k.file, ranges)
+				return m.failRow(r, m.idMappingErr(user, k.id, err),
+					"id mapping: this user has no %s allocation at all", k.file)
 			}
-			return m.idMappingErr(user, k.id, err)
+			return m.failRow(r, m.idMappingErr(user, k.id, err),
+				"id mapping: %s %d is outside this user's %s ranges (%s)", k.file, k.id, k.file, ranges)
 		}
 	}
 	r.OK("id mapping: podman.runAs %s is inside this user's subuid/subgid ranges", runUser)
@@ -320,15 +318,14 @@ func (m *Manager) ensureLinger(ctx context.Context, euid int, user string, fix b
 	r := m.report()
 	sc, err := m.systemdClient(ctx)
 	if err != nil {
-		r.Fail("linger: cannot read this user's linger state from loginctl")
-		return err
+		return m.failRow(r, err, "linger: cannot read this user's linger state from loginctl")
 	}
 	state, _, err := sc.Linger(ctx, euid)
 	if err != nil {
-		r.Fail("linger: cannot read this user's linger state from loginctl")
-		return fmt.Errorf("cannot read this user's linger state (`loginctl show-user %d --property=Linger`): %w\n"+
+		return m.failRow(r, fmt.Errorf("cannot read this user's linger state (`loginctl show-user %d --property=Linger`): %w\n"+
 			"  podman quadlets are systemd units, so a host whose logind does not answer cannot run this deployment",
-			euid, err)
+			euid, err),
+			"linger: cannot read this user's linger state from loginctl")
 	}
 	// `yes` / `no`; anything else means a logind that answered in a shape this does not
 	// read, which is reported rather than assumed good.
@@ -337,24 +334,24 @@ func (m *Manager) ensureLinger(ctx context.Context, euid int, user string, fix b
 		return nil
 	}
 	if !fix {
-		r.Fail("linger: not enabled for uid %d (Linger=%s)", euid, state)
 		// `broker deploy` enables this itself; the command is in the shared refusal
 		// for anyone who wants it done without deploying. Why it matters is in
 		// docs/operations.md.
-		return rootless.CheckLinger(euid, state)
+		return m.failRow(r, rootless.CheckLinger(euid, state),
+			"linger: not enabled for uid %d (Linger=%s)", euid, state)
 	}
 	// No username argument: this enables it for the invoking user, which is the
 	// variant that needs no privilege. Naming a user would be the one that does.
 	m.logf("enabling linger for uid %d, so its user units survive logout and start at boot", euid)
 	if _, err := sc.EnableLinger(ctx); err != nil {
-		r.Fail("linger: could not enable it for uid %d", euid)
 		// polkit normally grants this for your own account, so a refusal means an
 		// inactive session or a tightened set-self-linger -- either way what is left
 		// is the administrator's form, which is the only thing worth printing.
-		return fmt.Errorf("cannot enable linger for uid %d (`loginctl enable-linger`): %w\n"+
+		return m.failRow(r, fmt.Errorf("cannot enable linger for uid %d (`loginctl enable-linger`): %w\n"+
 			"  Ask an administrator to run:\n"+
 			"    sudo loginctl enable-linger %s",
-			euid, err, user)
+			euid, err, user),
+			"linger: could not enable it for uid %d", euid)
 	}
 	r.OK("linger: enabled for uid %d (was %s)", euid, state)
 	return nil
@@ -372,12 +369,12 @@ func (m *Manager) checkUserSystemd(ctx context.Context) error {
 		props, _, err = sc.Show(ctx, "", systemd.ShowOptions{}, "Version")
 	}
 	if err != nil {
-		r.Fail("user systemd: the user instance does not answer")
-		return fmt.Errorf("this user's systemd instance does not answer (`systemctl --user show --property=Version`): %w\n"+
+		return m.failRow(r, fmt.Errorf("this user's systemd instance does not answer (`systemctl --user show --property=Version`): %w\n"+
 			"  podman quadlets are generated and started by it, so `broker deploy` would install a unit that "+
 			"nothing can load. Start the user session (`systemctl --user start podman.socket`) and make it "+
 			"survive logout (`loginctl enable-linger`) -- do NOT use sudo, a rootless deployment runs as this user",
-			err)
+			err),
+			"user systemd: the user instance does not answer")
 	}
 	r.OK("user systemd: answering (%s)", strings.TrimSpace(props["Version"]))
 	return nil
@@ -405,16 +402,16 @@ func (m *Manager) checkDataDir(ctx context.Context, user string) error {
 		r.OK("data dir: %s is already owned by the container (writable in the user namespace)", dir)
 		return nil
 	}
-	r.Fail("data dir: %s is not creatable (%s is not writable by this user)", dir, existing)
 	// The chown handed over here is to THIS user, not to podman.runAs: prep's
 	// own `podman unshare chown` sets the in-namespace ownership afterwards, and a
 	// host-side chown to the container's uid would name an id this user cannot use.
-	return fmt.Errorf("%s.dataDir %q cannot be created: %q is not writable by this user.\n"+
+	return m.failRow(r, fmt.Errorf("%s.dataDir %q cannot be created: %q is not writable by this user.\n"+
 		"  Either set %s.dataDir to a directory you own:\n"+
 		"    dataDir: ~/solace/data\n"+
 		"  or ask an administrator to run:\n"+
 		"    sudo mkdir -p %s && sudo chown %s %s",
-		m.P, dir, existing, m.P, dir, user, dir)
+		m.P, dir, existing, m.P, dir, user, dir),
+		"data dir: %s is not creatable (%s is not writable by this user)", dir, existing)
 }
 
 // namespaceWritable reports whether dir is writable from inside rootless podman's

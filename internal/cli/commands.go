@@ -69,7 +69,7 @@ func group(use, short, long string) *cobra.Command {
 	}
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
-			return cmd.Help()
+			return usageWithHelp(cmd, "%s needs a command; the commands are listed above", cmd.CommandPath())
 		}
 		return exitcode.Usagef("%q is not something %s can act on; run `%s` to see what it can",
 			args[0], cmd.CommandPath(), cmd.CommandPath())
@@ -115,8 +115,8 @@ const brokerValidateLong = "Read-only, and safe to run against a system you don'
 	"first."
 
 func newBrokerValidateCmd(app *App) *cobra.Command {
-	return fullEnv(withLong(dispatchLeaf(app, "validate", "Check the env file and what this broker needs",
-		platformOps(opK8sValidateBroker, opCtrCheck)), brokerValidateLong))
+	return summarized(fullEnv(withLong(dispatchLeaf(app, "validate", "Check the env file and what this broker needs",
+		platformOps(opK8sValidateBroker, opCtrCheck)), brokerValidateLong)))
 }
 
 const brokerDeployLong = "Applies every prerequisite -- namespace, secrets, TLS -- then the broker, and is\n" +
@@ -171,7 +171,7 @@ const brokerGenerateLong = "Renders exactly what `broker deploy` would apply, wi
 	"-o/--out to `>` redirection, which PowerShell corrupts."
 
 func newBrokerGenerateCmd(app *App) *cobra.Command {
-	c := wireExec(app, fullEnv(renderOnly(&cobra.Command{
+	c := closedIfOut(wireExec(app, fullEnv(renderOnly(&cobra.Command{
 		Use:               "generate",
 		Short:             "Render what deploy would apply, without applying it",
 		Long:              brokerGenerateLong,
@@ -180,7 +180,7 @@ func newBrokerGenerateCmd(app *App) *cobra.Command {
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return dispatch(platformOps(opK8sGenBroker, opCtrGenArtifact), app)
 		},
-	})))
+	}))))
 	addPodFlag(c, app, config.Docker, config.Podman)
 	addOutFlags(c, app)
 	return c
@@ -238,7 +238,7 @@ const brokerStatusLong = "Reports pod/container state, plus the operator's CR co
 	"the report every --interval (5s) until Ctrl-C."
 
 func newBrokerStatusCmd(app *App) *cobra.Command {
-	c := wireExec(app, &cobra.Command{
+	c := summarized(wireExec(app, &cobra.Command{
 		Use:               "status",
 		Short:             "Report the broker's deployment status",
 		Long:              brokerStatusLong,
@@ -249,7 +249,7 @@ func newBrokerStatusCmd(app *App) *cobra.Command {
 				return dispatch(platformOps(withPodRole(opK8sStatusBroker), opCtrStatusBroker), a)
 			})(app)
 		},
-	})
+	}))
 	addWatchFlags(c, app)
 	c.Flags().BoolVar(&app.all, "all", false,
 		"report every Solace broker found, not just the one this env file describes "+
@@ -265,7 +265,7 @@ const brokerLogsLong = "Reads the picked pod's log (Kubernetes) or this host's c
 	"(docker/podman)."
 
 func newBrokerLogsCmd(app *App) *cobra.Command {
-	c := wireExec(app, &cobra.Command{
+	c := unclosed(wireExec(app, &cobra.Command{
 		Use:               "logs",
 		Short:             "Read the broker's logs",
 		Long:              brokerLogsLong,
@@ -274,7 +274,7 @@ func newBrokerLogsCmd(app *App) *cobra.Command {
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return dispatch(platformOps(withPodRole(opK8sLogs), opCtrLogs), app)
 		},
-	})
+	}))
 	addLogFlags(c, app)
 	c.Flags().BoolVarP(&app.previous, "previous", "p", false,
 		"read the PREVIOUS container's logs instead of the current one")
@@ -307,16 +307,21 @@ func newBrokerShellCmd(app *App) *cobra.Command {
 // which binary they exec, so the wiring -- pod resolution, the --pod flag, the
 // no-positional rule -- has one definition; two copies is how the last pair drifted.
 func newBrokerExecCmd(app *App, use, short, long string, k8sFn roleOpFunc, ctrFn opFunc) *cobra.Command {
-	c := wireExec(app, &cobra.Command{
+	c := unclosed(wireExec(app, &cobra.Command{
 		Use:               use,
 		Short:             short,
 		Long:              long,
 		Args:              noRolePositional,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			// A session needs someone to type at it: stdin and stdout are the terminal.
+			if !app.prompter().Terminal() {
+				return fmt.Errorf("broker %s needs a terminal; to run one command, use `broker perform %s-script <file>`",
+					use, use)
+			}
 			return dispatch(platformOps(withPodRole(k8sFn), ctrFn), app)
 		},
-	})
+	}))
 	addPodFlag(c, app, config.K8s)
 	return c
 }
@@ -327,7 +332,7 @@ const brokerCopyLong = "Attempts every file in both directions and reports each 
 func newBrokerCopyCmd(app *App) *cobra.Command {
 	c := group("copy", "Copy files to or from the broker", brokerCopyLong)
 
-	from := wireExec(app, &cobra.Command{
+	from := summarized(wireExec(app, &cobra.Command{
 		Use:   "from files...",
 		Short: "Copy files from the broker to the host",
 		Long: "Each file lands in the current directory under its base name. The base name is\n" +
@@ -339,10 +344,10 @@ func newBrokerCopyCmd(app *App) *cobra.Command {
 				func(a *App) error { return opK8sCopyFrom(a, args) },
 				func(a *App) error { return opCtrCopyFrom(a, args) }), app)
 		},
-	})
+	}))
 	addPodFlag(from, app, config.K8s)
 
-	into := wireExec(app, &cobra.Command{
+	into := summarized(wireExec(app, &cobra.Command{
 		Use:   "into files...",
 		Short: "Copy files from the host into the broker",
 		Long: "--dir is the destination inside the broker, defaulting to the exec's working\n" +
@@ -354,7 +359,7 @@ func newBrokerCopyCmd(app *App) *cobra.Command {
 				func(a *App) error { return opK8sCopyInto(a, args) },
 				func(a *App) error { return opCtrCopyInto(a, args) }), app)
 		},
-	})
+	}))
 	into.Flags().StringVar(&app.destDir, "dir", "", "destination directory inside the broker")
 	registerFlagCompletion(into, "dir", completeDirs)
 	addPodFlag(into, app, config.K8s)
@@ -598,8 +603,8 @@ const performExportConfigLong = "Captures the broker's configuration as a replay
 	"instead -- naming both is refused."
 
 func newPerformExportConfigCmd(app *App) *cobra.Command {
-	c := withLong(dispatchLeaf(app, "export-config", "Capture the broker's configuration as one artifact",
-		platformOps(withPodRole(opK8sExportConfig), opCtrExportConfig)), performExportConfigLong)
+	c := closedIfOut(withLong(dispatchLeaf(app, "export-config", "Capture the broker's configuration as one artifact",
+		platformOps(withPodRole(opK8sExportConfig), opCtrExportConfig)), performExportConfigLong))
 	addExportFlags(c, app)
 	addOutFlags(c, app)
 	addPodFlag(c, app, config.K8s)
@@ -613,7 +618,7 @@ const performImportConfigLong = "Applies a `broker perform export-config` artifa
 	"down and rebuilt, destroying every message spooled in it."
 
 func newPerformImportConfigCmd(app *App) *cobra.Command {
-	c := wireExec(app, &cobra.Command{
+	c := selfClosed(wireExec(app, &cobra.Command{
 		Use:   "import-config <file>",
 		Short: "Apply a captured configuration back to the broker",
 		Long:  performImportConfigLong,
@@ -623,7 +628,7 @@ func newPerformImportConfigCmd(app *App) *cobra.Command {
 				func(a *App) error { return opK8sImportConfig(a, args[0]) },
 				func(a *App) error { return opCtrImportConfig(a, args[0]) }), app)
 		},
-	})
+	}))
 	addRemoveFlags(c, app, nil)
 	addPodFlag(c, app, config.K8s)
 	return c
@@ -706,8 +711,8 @@ const operatorValidateLong = "Says whether an operator install is required for t
 	"and may already watch namespaces this env file never named."
 
 func newOperatorValidateCmd(app *App) *cobra.Command {
-	return onlyOn(fullEnv(withLong(leaf(app, "validate", "Check the operator's install state and watch scope",
-		opK8sValidateOperator), operatorValidateLong)), config.K8s)
+	return onlyOn(summarized(fullEnv(withLong(leaf(app, "validate", "Check the operator's install state and watch scope",
+		opK8sValidateOperator), operatorValidateLong))), config.K8s)
 }
 
 const operatorDeployLong = "Installs the operator, or unions this env file's namespaces into an\n" +
@@ -745,8 +750,8 @@ const operatorGenerateLong = "Renders everything `operator deploy` would apply, 
 	"with whatever the running operator already watches."
 
 func newOperatorGenerateCmd(app *App) *cobra.Command {
-	c := onlyOn(fullEnv(renderOnly(withLong(leaf(app, "generate", "Render the operator install bundle",
-		opK8sGenOperator), operatorGenerateLong))), config.K8s)
+	c := onlyOn(closedIfOut(fullEnv(renderOnly(withLong(leaf(app, "generate", "Render the operator install bundle",
+		opK8sGenOperator), operatorGenerateLong)))), config.K8s)
 	addOutFlags(c, app)
 	return c
 }
@@ -788,8 +793,8 @@ const operatorStatusLong = "Reads the controller Deployment and its pods to repo
 	"--watch redraws the report every --interval (5s) until Ctrl-C."
 
 func newOperatorStatusCmd(app *App) *cobra.Command {
-	c := onlyOn(withLong(leaf(app, "status", "Report the operator's controller status",
-		withWatch("operator status", opK8sStatusOperator)), operatorStatusLong), config.K8s)
+	c := onlyOn(summarized(withLong(leaf(app, "status", "Report the operator's controller status",
+		withWatch("operator status", opK8sStatusOperator)), operatorStatusLong)), config.K8s)
 	addWatchFlags(c, app)
 	c.Flags().BoolVar(&app.detail, "detail", false,
 		"include the full description of the operator deployment")
@@ -800,8 +805,8 @@ const operatorLogsLong = "Runs `kubectl logs` against the controller Deployment,
 	"reconciliation for every broker it watches, not just this env file's."
 
 func newOperatorLogsCmd(app *App) *cobra.Command {
-	c := onlyOn(withLong(leaf(app, "logs", "Read the operator's controller logs",
-		opK8sOperatorLogs), operatorLogsLong), config.K8s)
+	c := onlyOn(unclosed(withLong(leaf(app, "logs", "Read the operator's controller logs",
+		opK8sOperatorLogs), operatorLogsLong)), config.K8s)
 	addLogFlags(c, app)
 	return c
 }
@@ -810,12 +815,12 @@ func newOperatorLogsCmd(app *App) *cobra.Command {
 
 const validateLong = "Reports both the broker and operator halves of the env file together;\n" +
 	"`broker validate` and `operator validate` are the same rows, scoped.\n\n" +
-	"Read-only; a [WARN] (such as an operator not installed yet) does not\n" +
-	"fail it, only a [FAIL] does."
+	"Read-only; a [warn] (such as an operator not installed yet) does not\n" +
+	"fail it, only a [fail] does."
 
 func newValidateCmd(app *App) *cobra.Command {
-	return fullEnv(withLong(dispatchLeaf(app, "validate", "Check the whole env file and what it needs",
-		platformOps(opK8sValidate, opCtrCheck)), validateLong))
+	return summarized(fullEnv(withLong(dispatchLeaf(app, "validate", "Check the whole env file and what it needs",
+		platformOps(opK8sValidate, opCtrCheck)), validateLong)))
 }
 
 // --- shared flag wiring -----------------------------------------------------

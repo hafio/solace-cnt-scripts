@@ -19,10 +19,10 @@ import (
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/broker"
 	"solace/internal/config"
 	"solace/internal/engine"
-	"solace/internal/output"
 	"solace/internal/render"
 )
 
@@ -47,8 +47,8 @@ type Manager struct {
 	Cfg *config.Config
 	P   config.Platform
 	// Log is the RAW line sink for progress: one already-formatted line, emitted
-	// verbatim to stderr by the caller. The `==> ` and `[TAG ] ` prefixes come
-	// from the internal/output Sink built over it (progress below), never from a
+	// verbatim to stderr by the caller. The `    :: ` and `[tag]` prefixes come
+	// from the shared output Sink built over it (progress below), never from a
 	// call site. nil discards.
 	Log func(format string, args ...any)
 	Out io.Writer // user-facing output; nil -> os.Stdout
@@ -92,6 +92,12 @@ type Manager struct {
 	// the CLI must do: re-deploying should never bounce a running broker unattended.
 	// The CLI wires it to the shared confirmation gate, where --no-prompt approves.
 	Confirm func(question string) (bool, error)
+	// Tally counts the tagged rows both sinks print, so the command that set it can end a list
+	// or a report with output.Summary. nil counts nothing.
+	Tally *output.Tally
+	// validating is true while Check runs: a failed check then carries its remedy on its own
+	// [fail] row (failRow) in place of in the error it returns, which is then marked reported.
+	validating bool
 	// SysctlDropIn is where a raised fs.nr_open is persisted (limits.go). A field
 	// rather than a constant so a test can point it at a temp directory instead of
 	// writing to /etc. NewManager sets the default.
@@ -122,14 +128,52 @@ func NewManager(r runner.Runner, cfg *config.Config, p config.Platform, log func
 }
 
 // progress is the stderr Sink for this package's narration: phases through Step,
-// leveled status through OK/Warn/Fail/Info. A nil Log discards.
-func (m *Manager) progress() *output.Sink { return output.NewFunc(m.Log) }
+// leveled status through OK/Warn/Fail/Info. A nil Log discards. It counts into Tally.
+func (m *Manager) progress() *output.Sink { return output.NewFunc(m.Log).Counting(m.Tally) }
 
 // report is the stdout Sink for report bodies -- sections, key/value blocks and
 // the per-item outcome lines that belong to a report rather than the narration.
-func (m *Manager) report() *output.Sink { return output.New(m.out()) }
+func (m *Manager) report() *output.Sink { return output.New(m.out()).Counting(m.Tally) }
 
-// logf announces one phase of work (`==> ...`) via the injected line sink.
+// reportedError is an error whose [fail] row, remedy included, is already on the screen, so
+// the command's closing summary says it and nothing prints it again.
+type reportedError struct{ err error }
+
+func (e reportedError) Error() string { return e.err.Error() }
+func (e reportedError) Unwrap() error { return e.err }
+
+// failRow prints the [fail] row of a check that did not pass and returns err. While Check
+// runs, the lines of err go on the row as further lines, so the remedy sits with the
+// problem, and the returned error is marked reported (keep drops it). Otherwise the row is
+// the short text and err carries the remedy, as it did before. A row that already says what
+// err says gets no second copy.
+func (m *Manager) failRow(r *output.Sink, err error, format string, args ...any) error {
+	text := fmt.Sprintf(format, args...)
+	if !m.validating || err == nil {
+		r.Fail("%s", text)
+		return err
+	}
+	if remedy := strings.TrimSpace(err.Error()); remedy != "" && !strings.Contains(text, remedy) {
+		text += "\n" + remedy
+	}
+	r.Fail("%s", text)
+	return reportedError{err}
+}
+
+// keep joins the errors of a group of checks. The errors whose [fail] row already carries
+// them (failRow) are left out, so a failed check is counted once and its text is printed once.
+func (m *Manager) keep(errs ...error) error {
+	var left []error
+	for _, err := range errs {
+		var rep reportedError
+		if err != nil && !errors.As(err, &rep) {
+			left = append(left, err)
+		}
+	}
+	return errors.Join(left...)
+}
+
+// logf announces one phase of work (`    :: ...`) via the injected line sink.
 func (m *Manager) logf(format string, args ...any) { m.progress().Step(format, args...) }
 
 // out returns the user-facing sink, defaulting to os.Stdout.
@@ -237,6 +281,8 @@ func (m *Manager) composeSecretEnv(preview bool) ([]string, error) {
 // Check prints the resolved container configuration, probes the runtime, and
 // resolves the broker hostname(s). It never mutates host or container state.
 func (m *Manager) Check(ctx context.Context) error {
+	m.validating = true
+	defer func() { m.validating = false }()
 	m.CheckEnv()
 	// Reachability is the one hard stop: with no engine every probe after it would
 	// fail for that same reason, and three identical failures are less useful than
@@ -255,7 +301,7 @@ func (m *Manager) Check(ctx context.Context) error {
 	}
 	// fix=false: `validate` promises a run that disturbs nothing, so the linger row
 	// reports rather than enabling (rootless.go).
-	return errors.Join(m.checkLimits(ctx, false), m.checkDNS(ctx), m.checkPodmanHost(ctx, false),
+	return m.keep(m.checkLimits(ctx, false), m.checkDNS(ctx), m.checkPodmanHost(ctx, false),
 		m.checkExtraHostsFloor(ctx, true))
 }
 
@@ -295,7 +341,8 @@ func (m *Manager) checkExtraHostsFloor(ctx context.Context, validating bool) err
 	case !errors.As(err, &below):
 		return unreadable(err)
 	case validating:
-		return fmt.Errorf("extraHosts: %w; or remove extraHosts", err)
+		err = fmt.Errorf("extraHosts: %w; or remove extraHosts", err)
+		return m.failRow(m.report(), err, "%v", err)
 	}
 	m.progress().Warn("extraHosts: %v; or remove extraHosts. The deploy goes on", err)
 	return nil
@@ -372,7 +419,7 @@ func (m *Manager) CheckEnv() {
 	// k8s.CheckEnv does it: the engine/nofile/dns lines are printed by their own
 	// methods after this block and have to land in the same column.
 	for _, row := range rows {
-		r.KVRow(reportKeyWidth, row.Key, row.Value)
+		r.KVRowAt(output.LevelInfo, reportKeyWidth, row.Key, row.Value)
 	}
 }
 
@@ -416,7 +463,7 @@ func (m *Manager) Reachable(ctx context.Context) error {
 func (m *Manager) checkDNS(ctx context.Context) error {
 	_ = ctx
 	if m.isEcho() {
-		m.report().KVRow(reportKeyWidth, "dns", "skipped (preview)")
+		m.report().KVRowAt(output.LevelSkip, reportKeyWidth, "dns", "skipped (preview)")
 		return nil
 	}
 	r := m.report()
@@ -439,11 +486,16 @@ func (m *Manager) checkDNS(ctx context.Context) error {
 			r.OK("%s hostname resolves: %s", n.role, n.name)
 			continue
 		}
-		r.Fail("%s hostname does NOT resolve: %s", n.role, n.name)
+		_ = m.failRow(r, errors.New("add it to DNS or /etc/hosts on this host"),
+			"%s hostname does NOT resolve: %s", n.role, n.name)
 		failed++
 	}
 	if failed > 0 {
-		return fmt.Errorf("%d redundancy-group hostname(s) do not resolve; add them to DNS or /etc/hosts on this host", failed)
+		err := fmt.Errorf("%d redundancy-group hostname(s) do not resolve; add them to DNS or /etc/hosts on this host", failed)
+		if m.validating {
+			return reportedError{err}
+		}
+		return err
 	}
 	return nil
 }
@@ -804,10 +856,9 @@ func (m *Manager) approve(question string) (bool, error) {
 	return m.Confirm(question)
 }
 
-// cancelled says a declined deploy changed nothing, and that the next one asks again.
-func (m *Manager) cancelled() {
-	m.progress().Info("cancelled; nothing was changed. The next deploy asks again.")
-}
+// cancelled is the answer of a deploy whose redeploy question was declined: the declined
+// error, which the command prints as "cancelled; nothing was changed" and exits 0 on.
+func (m *Manager) cancelled() error { return engine.ErrDeclined }
 
 // deployPodman compares, asks, then writes: the running container against the unit rendered
 // now (podman.Changed: its digest label and the IDs of the secrets it holds), the unit
@@ -867,8 +918,7 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 			return err
 		}
 		if !ok {
-			m.cancelled()
-			return nil
+			return m.cancelled()
 		}
 	}
 
@@ -993,8 +1043,7 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 			return err
 		}
 		if !ok {
-			m.cancelled()
-			return nil
+			return m.cancelled()
 		}
 	}
 	recreate := running && !changed && m.RestartApproved
@@ -1409,9 +1458,10 @@ func (m *Manager) StatusAll(ctx context.Context, detail bool) error {
 		r.Section(name)
 		// inspect.go decodes the JSON rather than handing the engine a --format
 		// template, because the field names differ between docker and podman in
-		// ways a template gets silently wrong (see the header comment there).
-		if err := m.inspectAndReport(ctx, name); err != nil {
-			r.Line("  (could not inspect %s: %v)", name, err)
+		// ways a template gets silently wrong (see the header comment there). The listing
+		// above already judged each container, so the block under it only reads.
+		if err := m.inspectAndReportAs(ctx, name, false); err != nil {
+			r.Warn("could not inspect %s: %v", name, err)
 		}
 	}
 	return nil
@@ -1430,25 +1480,30 @@ func (m *Manager) StatusAll(ctx context.Context, detail bool) error {
 // consumer downstream.
 func solaceRows(s *output.Sink, listed []containercli.Row) []string {
 	var names []string
-	var rows [][]string
+	var rows []output.Row
+	var unsafe []string
 	for _, row := range listed {
-		rows = append(rows, printableRow(row))
+		rows = append(rows, output.Row{Level: listLevel(row.Status), Cells: printableRow(row)})
 		if !containercli.ValidName(row.Name) {
-			// s.Line, not s.Warn: this is a report body, and Warn is the stderr voice
-			// (internal/output). The note rides with the row it is about.
-			s.Line("  (not inspected: %q is not a name this tool will pass back to the engine)", row.Name)
+			unsafe = append(unsafe, row.Name)
 			continue
 		}
 		names = append(names, row.Name)
 	}
-	// Table computes each column from what is actually in it, so a long image ref
-	// widens the column instead of running into the next one.
-	s.Table([]string{"NAME", "IMAGE", "STATUS"}, rows)
+	// TaggedTable computes each column from what is actually in it, so a long image ref
+	// widens the column instead of running into the next one, and tags each container by
+	// its state (listLevel).
+	s.TaggedTable([]string{"NAME", "IMAGE", "STATUS"}, rows)
+	// A name from the engine's output is a value from outside, so it goes through a marked
+	// row as an argument, after the table it is about.
+	for _, name := range unsafe {
+		s.Warn("not inspected: %q is not a name this tool will pass back to the engine", name)
+	}
 	// len(rows), not len(names): names holds only the containers whose names passed the
 	// check above, so a host running one Solace container under a name this tool will
 	// not hand back to the engine printed "none found" directly beneath a table listing it.
 	if len(rows) == 0 {
-		s.Line("  (no Solace broker containers on this host)")
+		s.KVRowAt(output.LevelNone, 0, "brokers", "none found on this host")
 	}
 	return names
 }
@@ -1497,11 +1552,16 @@ func (m *Manager) Status(ctx context.Context) error {
 		}
 	}
 	r := m.report()
-	r.Table([]string{"NAME", "IMAGE", "STATUS"}, rows)
+	// Only read: the state block under it carries the verdict, so a container is counted once.
+	cells := make([]output.Row, len(rows))
+	for i, row := range rows {
+		cells[i] = output.Row{Level: output.LevelNone, Cells: row}
+	}
+	r.TaggedTable([]string{"NAME", "IMAGE", "STATUS"}, cells)
 	// Not under the Echo runner, which answers nothing: the note would say a deployed
 	// broker is missing when no listing was ever made.
 	if len(rows) == 0 && !m.isEcho() {
-		r.Line("  (no container named %s on this host)", m.name())
+		r.Fail("no container named %s on this host", m.name())
 	}
 	return m.statusDetail(ctx)
 }
@@ -1568,7 +1628,7 @@ func (m *Manager) CopyFrom(ctx context.Context, files []string) error {
 		return fmt.Errorf("no files specified to copy from the broker")
 	}
 	t := m.transport()
-	return m.copyEach(files, "from", func(f string) error {
+	return m.copyEach(files, func(f string) error {
 		// config.BaseName, not path.Base -- see the same call in k8s.Cluster.CopyFrom.
 		local := config.BaseName(f)
 		m.logf("copying %s from container %s", f, m.name())
@@ -1592,7 +1652,7 @@ func (m *Manager) transport() broker.Transport {
 // outcome gets its own report line, and the command fails if ANY file did. Stopping at
 // the first failure would hide the files that did copy, which is the opposite of what
 // an operator retrieving diagnostics needs to know.
-func (m *Manager) copyEach(files []string, direction string, one func(f string) error) error {
+func (m *Manager) copyEach(files []string, one func(f string) error) error {
 	var failed int
 	for _, f := range files {
 		if err := one(f); err != nil {
@@ -1600,9 +1660,8 @@ func (m *Manager) copyEach(files []string, direction string, one func(f string) 
 			failed++
 		}
 	}
-	if failed > 0 {
-		return fmt.Errorf("%d of %d file(s) failed to copy %s the broker", failed, len(files), direction)
-	}
+	// The failed rows are the count and the command's summary says so; a list that ran to its
+	// end returns nil.
 	return nil
 }
 
@@ -1615,7 +1674,7 @@ func (m *Manager) CopyInto(ctx context.Context, files []string, destDir string) 
 		destDir = "."
 	}
 	t := m.transport()
-	return m.copyEach(files, "into", func(f string) error {
+	return m.copyEach(files, func(f string) error {
 		m.logf("copying %s into container %s:%s", f, m.name(), destDir)
 		if err := t.UploadFile(ctx, config.Primary, f, destDir); err != nil {
 			return err

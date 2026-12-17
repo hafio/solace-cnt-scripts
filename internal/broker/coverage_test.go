@@ -205,7 +205,7 @@ func TestRemoveCLIWarnsOnFailure(t *testing.T) {
 		Log:          func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) },
 	}
 	o.removeCLI(context.Background(), config.Primary, "a", "b")
-	if len(logs) != 1 || !strings.Contains(logs[0], "[WARN] cleanup") {
+	if len(logs) != 1 || !strings.Contains(logs[0], "[warn] cleanup") {
 		t.Errorf("removeCLI should log a cleanup warning on failure, got %v", logs)
 	}
 	// The rm argv must still have been issued with both script paths.
@@ -237,7 +237,7 @@ func TestLastLinesEqualCount(t *testing.T) {
 //
 // The error now wraps ErrCLIRejected, as RunCLI's own rejection does: both detect the
 // same failure with the same scan, and a caller asking errors.Is must not get a different
-// answer depending on which entry point it came through. The separate "[WARN] errors
+// answer depending on which entry point it came through. The separate "[warn] errors
 // detected" line went with it -- the error says more, and saying it twice said less.
 func TestExecCLIFailsOnErrorOutput(t *testing.T) {
 	local := filepath.Join(t.TempDir(), "script.cli")
@@ -347,7 +347,7 @@ func TestDiagnosticsTwoRolesNoBundle(t *testing.T) {
 	// only sign -- and it used to pass in silence. Each node now warns by name.
 	joined := strings.Join(logs, "\n")
 	for _, role := range []config.Role{config.Primary, config.Backup} {
-		if !strings.Contains(joined, "[WARN] gather-diagnostics on the "+role.Word()+" node saved no bundle") {
+		if !strings.Contains(joined, "[warn] gather-diagnostics on the "+role.Word()+" node saved no bundle") {
 			t.Errorf("want a warning that the %s node saved no bundle, got %v", role.Word(), logs)
 		}
 	}
@@ -775,7 +775,7 @@ func TestRemoveDomainCertsRunCLIError(t *testing.T) {
 // TestLoginTransportError distinguishes a transport/network failure (curl
 // couldn't even run) from an HTTP-level auth failure, already covered by
 // TestLoginFailure/TestLoginNoResponse: Login must return the error rather
-// than reporting a "[FAIL] Login" outcome as if it got an HTTP response.
+// than reporting a "[fail] Login" outcome as if it got an HTTP response.
 func TestLoginTransportError(t *testing.T) {
 	ft := &fakeTransport{responder: func(_ config.Role, _ []string, _ []byte) ([]byte, error) {
 		return nil, errors.New("curl boom")
@@ -785,8 +785,8 @@ func TestLoginTransportError(t *testing.T) {
 	if ok || err == nil || !strings.Contains(err.Error(), "SEMP request failed") {
 		t.Errorf("Login transport error: ok=%v err=%v, want false/wrapped %q", ok, err, "SEMP request failed")
 	}
-	if strings.Contains(buf.String(), "[FAIL] Login") {
-		t.Errorf("Login must return before writing a '[FAIL] Login' outcome, got %q", buf.String())
+	if strings.Contains(buf.String(), "[fail] Login") {
+		t.Errorf("Login must return before writing a '[fail] Login' outcome, got %q", buf.String())
 	}
 }
 
@@ -1147,7 +1147,7 @@ func TestGatherNodeBundleCleanupWarnsOnly(t *testing.T) {
 		t.Fatalf("Diagnostics should still succeed when only the bundle cleanup fails: %v", err)
 	}
 	joined := strings.Join(logs, "\n")
-	if !strings.Contains(joined, "[WARN]") || !strings.Contains(joined, "diagnostics bundle") {
+	if !strings.Contains(joined, "[warn]") || !strings.Contains(joined, "diagnostics bundle") {
 		t.Errorf("Diagnostics should warn about the failed cleanup, got %v", logs)
 	}
 }

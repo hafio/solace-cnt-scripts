@@ -212,7 +212,7 @@ func TestExecShellScriptCleanupFailureOnlyWarns(t *testing.T) {
 	dest := shellScriptPath("job.sh")
 	warned := false
 	for _, l := range logs {
-		if strings.Contains(l, "[WARN] cleanup of uploaded file(s)") && strings.Contains(l, dest) {
+		if strings.Contains(l, "[warn] cleanup of uploaded file(s)") && strings.Contains(l, dest) {
 			warned = true
 		}
 	}

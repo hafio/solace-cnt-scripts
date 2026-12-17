@@ -8,10 +8,10 @@ import (
 
 	"github.com/hafio/go-deploy-utility/exitcode"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/broker"
 	"solace/internal/config"
 	"solace/internal/k8s"
-	"solace/internal/output"
 )
 
 // replication.go is the CLI half of data replication: the two leaves, the gates they
@@ -60,7 +60,7 @@ func opConfigureReplication(a *App, o *broker.Ops, role config.Role) error {
 	// listed VPN itself cycles through a shutdown while its role is applied; and a VPN
 	// the file does not list has its replication shut down for good.
 	if ok, err := confirmReplicationConfig(a, self, mate); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 
 	res, err := o.ConfigureReplication(bg(), role, self, mate, a.Cfg.Replication.VPNs)
@@ -187,7 +187,7 @@ func opPerformReplication(a *App, o *broker.Ops, role config.Role, mateFor mateC
 		return reportReplicationStatus(chans)
 	}
 	if ok, err := confirmReplicationSwitch(a, plan); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 
 	if err := broker.ExecuteSwitchPlan(bg(), chans, plan, vpns, lineSink()); err != nil {

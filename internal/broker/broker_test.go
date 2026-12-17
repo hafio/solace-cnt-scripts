@@ -911,8 +911,8 @@ func TestLogin(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Login ok=%v err=%v", ok, err)
 	}
-	if !strings.Contains(buf.String(), "[ OK ] Login") {
-		t.Errorf("Login output = %q, want the house [ OK ] outcome line", buf.String())
+	if !strings.Contains(buf.String(), "[ ok ] Login") {
+		t.Errorf("Login output = %q, want the house [ ok ] outcome line", buf.String())
 	}
 	// The password must ride stdin, never the argv.
 	if ft.outputs[0].stdin != "user = \"admin:s3cret\"\n" {

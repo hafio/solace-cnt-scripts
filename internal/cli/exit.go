@@ -10,18 +10,16 @@ import (
 // which also holds the usage and child-exit markers. This file keeps only what is
 // specific to this command tree.
 //
-// KNOWN GAP, deliberate: a mistyped TOP-LEVEL command exits 1, not 2. Cobra
-// produces that error inside Find, before ExecuteC reaches any interception point,
-// and the obvious fix is worse than the gap -- giving root an Args validator stops
-// the error being produced at all, and a non-runnable command with no error prints
-// help and exits 0, so `solace-util depoy broker` would look like success. Every
-// mistyped SUB-command is 2: those are refused by group's RunE or by
-// noRolePositional, both of which this package owns. See TestExitCodeContract.
+// A mistyped TOP-LEVEL command is a usage error like every other: the root is runnable and
+// carries an Args validator (rootArgs), so cobra's own unknown-command error, which it
+// produces in Find before any hook of ours runs and which exits 1, is never reached. No
+// command at all is the same, and so is a bare noun (group): the help goes to stderr and the
+// run is a usage error, so no word and no omission looks like success. See
+// TestTheRootRefusesAWordThatIsNoCommand and TestExitCodeContract.
 
 // usageArgs wraps a positional-argument validator so its refusal carries the usage
-// marker. A nil validator stays nil: cobra treats that as "use legacyArgs", which
-// is what produces root's unknown-command error, and replacing it would silently
-// turn a mistyped command into a successful help print (see the known gap above).
+// marker. A nil validator stays nil: cobra then applies its own default, which for the
+// commands that own subcommands is no check at all (group's RunE refuses the stray word).
 func usageArgs(v cobra.PositionalArgs) cobra.PositionalArgs {
 	if v == nil {
 		return nil

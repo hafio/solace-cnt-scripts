@@ -288,7 +288,7 @@ never through a shell, with the platform's own arguments, and the tool prints on
 when it is not the standard one:
 
 ```
-==> using /opt/bin/kubectl: /opt/bin/kubectl
+    :: using /opt/bin/kubectl: /opt/bin/kubectl
 [info] running /opt/bin/kubectl in place of kubectl
 ```
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
 )
 
@@ -64,7 +65,7 @@ func (c *Cluster) preflightOne(ctx context.Context, p rbac.Probe) error {
 		if _, err := rbac.Run(ctx, kc, p); err != nil && !errors.Is(err, runner.ErrUnanswered) {
 			return err
 		}
-		c.report().KVRow(reportKeyWidth, "permission", "skipped (preview)")
+		c.report().KVRowAt(output.LevelSkip, reportKeyWidth, "permission", "skipped (preview)")
 		return nil
 	}
 	// rbac.Run reads the verdict from stdout and words every outcome: nil for yes, a

@@ -11,8 +11,8 @@ import (
 
 	"github.com/hafio/go-deploy-utility/containercli"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
-	"solace/internal/output"
 	"solace/internal/render"
 )
 

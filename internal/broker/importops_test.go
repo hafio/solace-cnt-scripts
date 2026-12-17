@@ -12,8 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/output"
+
 	"solace/internal/config"
-	"solace/internal/output"
 )
 
 // importops_test.go covers internal/broker/importops.go: ExportConfig,
@@ -1346,9 +1347,9 @@ func TestImportOpsImportPlanReportsATargetItCannotRead(t *testing.T) {
 // TestImportPlanReportShowsOmissionsAndEachSectionsVerdict pins what the operator reads
 // before the exact-"yes". The "omitted at export" row is the only place anyone learns which
 // sections export dropped, since import never sees them; and every section row carries the
-// verdict its disposition earns -- a skipped one is [SKIP] (its lines are excused from
-// verification), one that interrupts something is [WARN] (it is worth reading first), and a
-// plain apply is [ OK ] -- so the table can be scanned rather than read.
+// verdict its disposition earns -- a skipped one is [skip] (its lines are excused from
+// verification), one that interrupts something is [warn] (it is worth reading first), and a
+// plain apply is [ ok ] -- so the table can be scanned rather than read.
 func TestImportPlanReportShowsOmissionsAndEachSectionsVerdict(t *testing.T) {
 	var buf bytes.Buffer
 	p := &ImportPlan{
@@ -1370,10 +1371,10 @@ func TestImportPlanReportShowsOmissionsAndEachSectionsVerdict(t *testing.T) {
 		t.Errorf("the report must name every section export omitted, got:\n%s", got)
 	}
 	for _, want := range []string{
-		"[ OK ] Create console",
-		"[WARN] Create logging",
-		"[SKIP] Configure Config Sync",
-		"[SKIP] Configure DNS",
+		"[ ok ] Create console",
+		"[warn] Create logging",
+		"[skip] Configure Config Sync",
+		"[skip] Configure DNS",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the report is missing the row %q:\n%s", want, got)
@@ -1385,7 +1386,7 @@ func TestImportPlanReportShowsOmissionsAndEachSectionsVerdict(t *testing.T) {
 // report, which is printed before the error is returned and so is the operator's only
 // account of where the apply stopped. It names the chunk the broker rejected a line in, and
 // quotes the transcript tail the driver echoed -- the only part of any transcript that ever
-// leaves the broker -- indented as a block. A chunk that failed with no detail still gets the
+// leaves the broker -- on further lines of the failure row. A chunk that failed with no detail still gets the
 // failure line, but not a heading promising words that never came.
 func TestImportResultReportQuotesTheFailedChunkAndItsTail(t *testing.T) {
 	var buf bytes.Buffer
@@ -1398,8 +1399,8 @@ func TestImportResultReportQuotesTheFailedChunkAndItsTail(t *testing.T) {
 	got := buf.String()
 
 	for _, want := range []string{
-		`[FAIL] the broker rejected a line in chunk "message-vpn acme"`,
-		"  the broker's last words on that chunk:\n    Error: invalid command\n    xps-ps-01> \n",
+		`[fail] the broker rejected a line in chunk "message-vpn acme"`,
+		"     > the broker's last words on that chunk:\n     > Error: invalid command\n     > xps-ps-01>\n",
 		"NOT rebuilt",
 	} {
 		if !strings.Contains(got, want) {

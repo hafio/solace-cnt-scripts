@@ -114,7 +114,37 @@ Both tools follow every rule in this section today.
 
 12. **Exit codes are 0, 1 and 2.** Success, runtime failure, usage error. A shell or CLI
     session inside the instance returns the child's own code. `solmq-conn-util`:
-    `cmd/solmq-conn-util/shell.go`. `solace-util`: `internal/cli/exit.go`.
+    `cmd/solmq-conn-util/main.go`. `solace-util`: `internal/cli/exit.go`.
+
+    | Situation | Exit |
+    | --- | --- |
+    | The command did what it was asked | 0 |
+    | Help was asked for (`help`, `--help`) | 0 |
+    | A question was answered no, and nothing changed | 0, with a line that says so |
+    | The namespace offer kept the namespace, for any reason | 0, with a `[warn]` line |
+    | A step taken only for convenience was refused (a rollout wait, a read-back) | 0, with a `[warn]` line |
+    | A list of checks with warnings or skipped rows only | 0 |
+    | A watch or a log follow ended by Ctrl-C | 0 |
+    | No command was given | 2 |
+    | An unknown command, flag or value; a wrong number of arguments; `help` for an unknown command | 2 |
+    | A flag that has no effect on this command or platform | 2 |
+    | The env file is missing, unreadable or invalid, or a file or variable it names is | 2 |
+    | Any other input file is unreadable or wrong | 2 |
+    | The platform cannot be chosen: several sections, no `--platform`, no terminal | 2 |
+    | Several instances match and none was named | 2 |
+    | A probe was refused; the cluster or the engine did not answer | 1 |
+    | A host check failed | 1 |
+    | A command the tool ran failed or timed out | 1 |
+    | A question needs an answer, and there is no terminal and no `--no-prompt` | 1 |
+    | A list of checks with a failed row | 1 |
+    | A report with a `[fail]` row (`status`) | 1 |
+    | A session (`cli`, `shell`) ended with status N | N |
+    | A session's program was killed by a signal, or never started | 1 |
+    | Ctrl-C or a termination signal anywhere else | the process ends by the signal; the tool sets no code |
+
+    Both tools' tests run the module's `exitcodetest` on the rows a tool reaches with nothing
+    real behind it: no command, an unknown command, flag or value, a wrong number of
+    arguments, `help` for an unknown command, help, and a missing env file.
 
 13. **Watch loops redraw in place and Ctrl-C exits 0.** Both tools run the shared `watch`
     loop. On a terminal each refresh clears the screen and prints the header
@@ -156,6 +186,35 @@ Both tools follow every rule in this section today.
     `cmd/solmq-conn-util/main.go`, `cmd/solmq-conn-util/lifecycle.go`. `solace-util`:
     `internal/k8s/ops.go`, `internal/k8s/operator.go`.
 
+17. **`version` prints the support notice.** Its first line is the tool's name, its version,
+    the Go version and the platform, and the short notice follows. `README.md` and every page
+    under `docs/` carry the notice directly under the title. Both tools take the text from the
+    shared `notice`.
+
+18. **Everything printed has one look.** Both tools print through the shared `output`. A
+    result line starts with a tag of one width: `[ ok ]`, `[warn]`, `[fail]`, `[info]` or
+    `[skip]`. A line that says what the tool is working on or about to do (the env file, the
+    platform, each step) starts with `::`, set to end under the tag's `]`. A further line of a
+    message starts with `>` in that column. What a command prints, and what the programs it
+    runs print, appears as it happens; nothing is held to the end. A command that changes
+    something ends with one closing line, `[ ok ] <command> <platform>` or
+    `[fail] <command> <platform>: <cause>`. A question answered no prints
+    `[info] cancelled; nothing was changed` and no closing line. A list of checks and a report
+    (`status`) end with a line of dashes headed `summary` and one closing line that carries
+    every tally in the order of the tags, `[ ok ] <command>: 3 ok, 1 warn, 1 skip, 0 fail`,
+    tagged `[fail]` when a row failed. The rows are counted by `output`, not by the tool. A
+    value that was only read carries no tag in a report and `[info]` in a list of checks, and
+    is not counted. The rows of a group in a report start two columns further in, under the
+    group's heading; their tags stay in the first column. Control characters and invisible
+    characters are shown escaped.
+
+19. **`status` fails when a person has to act.** `[fail]` marks a container or pod that is
+    stopped, missing, failed, unhealthy or in a crash loop, none ready of those wanted, an
+    application that reports itself down, and a status that could not be read from a running
+    instance. `[warn]` marks what is not there yet or is worth a look: starting, short of
+    replicas, restarts while serving, an image other than the env file's. An instance that was
+    stopped on purpose is stopped, so it is `[fail]` too.
+
 ## Divergences
 
 | Topic | solmq-conn-util | solace-util | Status |
@@ -173,7 +232,6 @@ Both tools follow every rule in this section today.
 | Redeploy over a running service | left to the platform; a change to a running service asks before anything is written, and `--no-prompt` approves | the same; `--restart` also approves, and recreates an unchanged service | aligned |
 | subuid range too small | asked of `podman info` and refused, with a `usermod` fix naming both ranges, in deploy and validate | the same | aligned |
 | Namespace gate details | discounts its own objects and what they own, terminating objects and the default token secret; probes `delete namespaces` before asking; never fails the remove | the same, with the custom resource as the root | aligned |
-| Output | buffered; one `ok:` or `error:` line at the end | streamed as it happens | open |
 
 ## Decisions
 
@@ -243,6 +301,5 @@ What each tool keeps on top of the shared runner:
 | Verbose trail | none | `--verbose` announces each resolved command |
 | `runner.Echo` | not used | the runner its tests install |
 | Environment for the child | any command | compose only; every other holder refuses it |
-| A cancelled log follow | a clean end, exit 0 | no follow is cancelled; Ctrl-C ends the process |
 
-Output policy is the Output row under Divergences.
+Output policy is rule 18.

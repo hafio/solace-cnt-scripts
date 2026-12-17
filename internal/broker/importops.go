@@ -7,8 +7,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/output"
+
 	"solace/internal/config"
-	"solace/internal/output"
 )
 
 // The ops behind `broker perform export-config` and `import-config`.
@@ -1133,17 +1134,15 @@ func (r *ImportResult) Report(s *output.Sink) {
 		{Key: "sections skipped", Value: fmt.Sprintf("%d", len(r.Skipped))},
 	})
 	if r.Failed != "" {
-		s.Fail("the broker rejected a line in chunk %q; `stop-on-error` stopped that chunk "+
+		msg := fmt.Sprintf("the broker rejected a line in chunk %q; `stop-on-error` stopped that chunk "+
 			"there and no later chunk ran.", r.Failed)
 		if r.FailedDetail != "" {
-			// The tail the driver echoed back, indented as a block. It is the only
-			// part of any transcript that leaves the broker, and it exists because a
-			// chunk that failed with no detail is not actionable.
-			s.Line("  the broker's last words on that chunk:")
-			for _, line := range strings.Split(r.FailedDetail, "\n") {
-				s.Line("    %s", line)
-			}
+			// The tail the driver echoed back, on further lines. It is the only part of any
+			// transcript that leaves the broker, and it exists because a chunk that failed with
+			// no detail is not actionable.
+			msg += "\nthe broker's last words on that chunk:\n" + r.FailedDetail
 		}
+		s.Fail("%s", msg)
 	}
 	if len(r.TornDown) > 0 && !r.Rebuilt {
 		s.Fail("%s was torn down and NOT rebuilt: it is empty, its spooled messages are "+

@@ -7,12 +7,12 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/broker"
 	"solace/internal/config"
 	"solace/internal/engine"
-	"solace/internal/output"
 )
 
 // matechannel.go reaches a REPLICATION site in another cluster.

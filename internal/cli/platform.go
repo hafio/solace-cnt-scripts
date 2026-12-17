@@ -2,10 +2,9 @@ package cli
 
 import (
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -149,7 +148,7 @@ func checkFlagPlatforms(cmd *cobra.Command, p config.Platform) error {
 // ancestry, so completion stays inert (completion.go).
 func wireExec(app *App, c *cobra.Command) *cobra.Command {
 	c.PreRunE = func(cmd *cobra.Command, _ []string) error { return prepare(app, cmd) }
-	return c
+	return wireClosing(app, c)
 }
 
 // prepare is everything that must hold before a command touches the world:
@@ -260,23 +259,21 @@ func declaredList(found []config.Platform) string {
 // instead, because a deployment target guessed on a machine's behalf is exactly
 // the decision that should not be silent.
 func promptPlatform(a *App, found []config.Platform) (config.Platform, error) {
-	fmt.Fprintf(os.Stderr, "This env file describes more than one platform:\n")
+	names := make([]string, len(found))
 	for i, p := range found {
-		fmt.Fprintf(os.Stderr, "  %d) %s\n", i+1, p)
+		names[i] = string(p)
 	}
-	// An unanswered question falls through as "", which Atoi rejects below -- the same
-	// loud error a garbage answer gets. A platform guessed on the operator's behalf is
-	// exactly the decision that must not be silent, so there is nothing to special-case.
-	answer, _, err := a.prompter().ReadLine(fmt.Sprintf("Which platform? [1-%d] ", len(found)))
+	// An unanswered question and a reply that is no choice are both errors here: a platform
+	// guessed on the operator's behalf is exactly the decision that must not be silent. Both
+	// end with the way out for a script.
+	i, answered, err := a.prompter().Choose("This env file describes more than one platform:", names)
+	if err == nil && !answered {
+		err = confirm.Unanswered()
+	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w; pass --platform %s instead", err, config.JoinPlatforms(found))
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(answer))
-	if err != nil || n < 1 || n > len(found) {
-		return "", fmt.Errorf("no platform selected (got %q): pass --platform %s to choose without being asked",
-			answer, config.JoinPlatforms(found))
-	}
-	return found[n-1], nil
+	return found[i], nil
 }
 
 // platformOps pairs a kubernetes implementation with the container one, which

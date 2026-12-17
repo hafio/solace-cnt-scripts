@@ -10,8 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/output"
+
 	"solace/internal/config"
-	"solace/internal/output"
 )
 
 // Ops runs the shared config/verify operations against a broker through a
@@ -23,11 +24,14 @@ type Ops struct {
 	T   Transport
 	Cfg *config.Config
 	// Log is the RAW line sink for progress: one already-formatted line, emitted
-	// verbatim to stderr by the caller. The `==> ` and `[TAG ] ` prefixes come
-	// from the internal/output Sink built over it (progress below), never from a
+	// verbatim to stderr by the caller. The `::` step mark and the `[tag]` marks come
+	// from the output Sink built over it (progress below), never from a
 	// call site. nil discards.
 	Log func(format string, args ...any)
 	Out io.Writer // user-facing command output; nil -> os.Stdout
+	// Tally counts the tagged rows the progress and report sinks print; the command that set
+	// it calls Summary. nil counts nothing.
+	Tally *output.Tally
 
 	// Polling knobs for the HA state machines (the redundancy tests). New sets
 	// sensible defaults; tests set PollInterval to 0 to avoid sleeping.
@@ -68,13 +72,13 @@ func New(t Transport, cfg *config.Config, log func(string, ...any)) *Ops {
 
 // progress is the stderr Sink for this package's narration: phases through Step,
 // leveled status through OK/Warn/Fail/Info. A nil Log discards.
-func (o *Ops) progress() *output.Sink { return output.NewFunc(o.Log) }
+func (o *Ops) progress() *output.Sink { return output.NewFunc(o.Log).Counting(o.Tally) }
 
 // report is the stdout Sink for report bodies -- the outcome lines that belong
 // with the broker output this package shows, rather than with the narration.
-func (o *Ops) report() *output.Sink { return output.New(o.out()) }
+func (o *Ops) report() *output.Sink { return output.New(o.out()).Counting(o.Tally) }
 
-// logf announces one phase of work (`==> ...`) via the injected line sink.
+// logf announces one phase of work (a `::` step) via the injected line sink.
 func (o *Ops) logf(format string, args ...any) { o.progress().Step(format, args...) }
 
 // out returns the user-facing output sink, defaulting to os.Stdout.
@@ -294,7 +298,7 @@ func (o *Ops) rmPaths(ctx context.Context, role config.Role, paths ...string) er
 // skipIfStandalone reports whether an HA-gated step should no-op, returning true
 // for standalone deployments (the "Standalone ... detected" branches of 050/061).
 //
-// It reports [SKIP], not [WARN]: running standalone is a supported choice, not a
+// It reports [skip], not [warn]: running standalone is a supported choice, not a
 // problem, and a warning the reader cannot act on is a warning that teaches them
 // to ignore warnings.
 func (o *Ops) skipIfStandalone(step string) bool {

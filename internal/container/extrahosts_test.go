@@ -9,6 +9,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/envblock"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
 )
 
@@ -123,11 +124,14 @@ func TestExtraHostsFloorAsksOnlyWhenItMatters(t *testing.T) {
 // TestCheckHoldsExtraHostsToThePodmanFloor: the floor is part of Check, so `validate` fails
 // on a podman below 5.3 when extraHosts is stated.
 func TestCheckHoldsExtraHostsToThePodmanFloor(t *testing.T) {
-	m, rr, _ := newCapMgr(hostsCfg(), config.Podman)
+	m, rr, buf := newCapMgr(hostsCfg(), config.Podman)
+	m.Tally = &output.Tally{}
 	podmanVersion(rr, "5.2.0")
-	err := m.Check(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "or remove extraHosts") {
-		t.Fatalf("Check should fail on the floor, got %v", err)
+	if err := m.Check(context.Background()); err != nil {
+		t.Fatalf("Check err = %v, want nil: the failed row is the verdict", err)
+	}
+	if !m.Tally.Failed() || !strings.Contains(buf.String(), "or remove extraHosts") {
+		t.Fatalf("Check should fail on the floor, with the remedy on its row:\n%s", buf.String())
 	}
 }
 

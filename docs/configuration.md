@@ -45,7 +45,7 @@ Every command reads one YAML env file, selected with `-e`/`--env`. The value is 
 - A **bare file name** is searched in the base directory, then in `<base-dir>/env` -- so
   `-e dev.yaml` finds `./dev.yaml` if it exists, otherwise `./env/dev.yaml`. The first hit
   wins, which means a copy in the base directory **shadows** the `env/` copy of the same
-  name. Every run echoes the file it resolved to (`==> env file: ...`, on stderr), so the
+  name. Every run echoes the file it resolved to (`:: env file: ...`, on stderr), so the
   winner is never a surprise.
 - `--base-dir` replaces the current directory for both lookups (default: current directory).
 - A value carrying a **directory component** is used exactly as typed and is *not* retried
@@ -193,7 +193,7 @@ command line. Resolution happens in this order:
 2. **Otherwise the env file decides**, from whichever of the top-level `kubernetes:`,
    `docker:`, and `podman:` sections it declares:
    - **exactly one** -> used silently, and named in the preamble
-     (`==> platform: docker (from ./dev.yaml)`)
+     (`:: platform: docker (from ./dev.yaml)`)
    - **none** -> a loud error telling you to add one
    - **more than one** -> an interactive prompt listing them; a non-interactive run
      (piped, CI) fails loudly instead and tells you to pass `--platform`
@@ -708,7 +708,7 @@ command line built from the keys is accepted only when:
 work starts, it prints one info line naming it, such as `running /opt/bin/kubectl in place of
 kubectl` (Kubernetes), `... in place of docker` or `... in place of podman`. The tool then
 goes on: nothing is asked, because the file's author may be you. Beside it each program this
-env file names is resolved and printed as `==> using <name>: <resolved path>`.
+env file names is resolved and printed as `:: using <name>: <resolved path>`.
 
 A wrapper such as `microk8s kubectl` or `lima nerdctl` is two tokens and has no key: name a
 single program instead, one that is on `PATH` under that name (`microk8s.kubectl`) or an

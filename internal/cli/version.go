@@ -1,9 +1,10 @@
 package cli
 
 import (
-	"fmt"
-	"runtime"
+	"os"
 
+	"github.com/hafio/go-deploy-utility/notice"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/spf13/cobra"
 )
 
@@ -37,8 +38,12 @@ func newVersionCmd() *cobra.Command {
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(*cobra.Command, []string) error {
-			return emit([]byte(fmt.Sprintf("solace-util %s %s %s/%s\n",
-				version, runtime.Version(), runtime.GOOS, runtime.GOARCH)))
+			// The tool's own text, so Line; the notice is the shared module's (rule 22).
+			out := output.New(os.Stdout)
+			for _, line := range notice.VersionBlock("solace-util", version) {
+				out.Line("%s", line)
+			}
+			return nil
 		},
 	}
 }

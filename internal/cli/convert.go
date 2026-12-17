@@ -37,7 +37,7 @@ func newConvertCmd(app *App) *cobra.Command {
 		},
 	}
 	addOutFlags(cmd, app)
-	return cmd
+	return wireClosing(app, closedIfOut(cmd))
 }
 
 // runConvert reads --platform through the same parser the rest of the tree uses,
@@ -61,7 +61,9 @@ func runConvert(a *App, src, platform string) error {
 	}
 	res, err := convert.Convert(raw, src, p)
 	if err != nil {
-		return err
+		// The source is the operator's argument and does not convert: a different file, not
+		// a retry, is what fixes it.
+		return exitcode.AsUsage(err)
 	}
 	for _, w := range res.Warnings {
 		warn("%s", w)

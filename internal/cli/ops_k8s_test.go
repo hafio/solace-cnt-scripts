@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
+	"solace/internal/engine"
 	"solace/internal/k8s"
 )
 
@@ -84,7 +86,9 @@ func opsK8sCheckGate(t *testing.T, err error, want string) {
 		}
 		return
 	}
-	if err != nil {
+	// A question answered no is a decision: the declined error, which the command turns into
+	// its info line and exit 0 (TestADeclinedQuestionEndsWithAnInfoLineAndExitZero).
+	if err != nil && !errors.Is(err, engine.ErrDeclined) {
 		t.Fatalf("err = %v, want nil", err)
 	}
 }
@@ -130,7 +134,7 @@ func TestOpsK8sScopedValidateViewsRenderOnlyTheirOwnHalf(t *testing.T) {
 					t.Errorf("%s stdout carries the %q section, which is not this view's:\n%s", tc.name, notWant, out)
 				}
 			}
-			if got := strings.Count(out, "[SKIP] operator install"); got != 1 {
+			if got := strings.Count(out, "[skip] operator install"); got != 1 {
 				t.Errorf("%s shows the operator-install verdict %d time(s), want exactly once:\n%s", tc.name, got, out)
 			}
 		})
@@ -771,7 +775,7 @@ func TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed(t *testing.T) {
 // cannot be read ends the report before any pod, service or StatefulSet is read, and under
 // --detail a pod description that fails ends it before the load balancer is described --
 // the report must never show a later section as though the earlier one had worked. (A
-// section whose read the cluster REFUSES is drawn with a [SKIP] row instead; internal/k8s's
+// section whose read the cluster REFUSES is drawn with a [skip] row instead; internal/k8s's
 // TestBrokerReportShowsARefusedSection pins that.)
 func TestOpsK8sStatusBrokerStopsAtTheFirstFailedRead(t *testing.T) {
 	t.Run("an unreadable broker resource ends the report before any other read", func(t *testing.T) {
@@ -1120,7 +1124,7 @@ func TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete(t *testing.T) {
 // only inside its namespace -- every cluster-wide permission question answered no, every
 // cluster-wide or cluster-scoped read Forbidden, its own namespace readable by name --
 // deploys, validates, reports on and removes its broker, in the default no-admin-password
-// configuration. Each broader read it cannot make becomes a warning or a [SKIP] row and none
+// configuration. Each broader read it cannot make becomes a warning or a [skip] row and none
 // fails the command, and it never applies a Namespace it could not patch. `broker status
 // --all`, which asks for the whole cluster, is refused; so is deleting the namespace a
 // removal empties when the identity holds no `delete` on it: asked in the namespace itself,
@@ -1330,7 +1334,8 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 			list: empty, refuseDelete: true, set: opsK8sAnswer("y\nsolace\n"), probed: true,
 			stderr: "not allowed to delete namespaces"},
 		{name: "an empty namespace the operator declines stays", namespace: "solace", list: empty,
-			set: opsK8sAnswer("n\n"), probed: true, asked: true, stderr: "Delete the now-empty namespace solace? [y/N] "},
+			set: opsK8sAnswer("n\n"), probed: true, asked: true,
+			stderr: `namespace "solace" kept: the removal was not confirmed`},
 		{name: "a yes with another name typed keeps the namespace", namespace: "solace", list: empty,
 			set: opsK8sAnswer("y\nother\n"), probed: true, asked: true,
 			stderr: `namespace "solace" kept: the name typed is not "solace"`},
@@ -1510,5 +1515,18 @@ func TestOpsK8sClusterConfirmScopeNeedsATerminal(t *testing.T) {
 				t.Errorf("the question was asked = %v, want %v:\n%s", asked, tc.asked, errOut)
 			}
 		})
+	}
+}
+
+// TestOpsK8sRemoveNamespaceKeptWarnsWhateverTheReason: the one case the table above cannot
+// reach, a read that was only previewed (nothing answered, no error): the namespace is kept
+// with a warning too, so every way out of the gate that keeps it says so.
+func TestOpsK8sRemoveNamespaceKeptWarnsWhateverTheReason(t *testing.T) {
+	cfg := writeK8sDeployAllEnv(t, "false")
+	a := &App{Cfg: cfg, Platform: config.K8s, Runner: runner.Echo{W: io.Discard}}
+	opsK8sBoth(a)
+	_, errOut, _ := opsK8sRun(t, func() error { removeNamespaceIfEmpty(a, k8sCluster(a)); return nil })
+	if !strings.Contains(errOut, `[warn] namespace "solace" kept: what is in it could not be read`) {
+		t.Errorf("stderr = %q, want the kept warning for a read that was not answered", errOut)
 	}
 }

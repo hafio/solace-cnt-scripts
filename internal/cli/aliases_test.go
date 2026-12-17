@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/spf13/cobra"
 )
 
@@ -149,7 +150,7 @@ func TestNounGroupsRunNothing(t *testing.T) {
 // TestGroupsRejectAnUnknownVerb pins the reason groups are runnable at all. Cobra answers
 // a NON-runnable command by printing help and exiting 0 whatever arguments it got, so a
 // mistyped verb on a destructive noun would report success having done nothing. Bare still
-// prints help and succeeds; a word the noun does not know fails.
+// prints help on stderr and is a usage error; a word the noun does not know fails.
 //
 // The groups are the nouns now, so the mistyped word is the VERB: `broker remvoe` is the
 // slip this catches, and reporting success for it is exactly as bad as it was when the
@@ -160,8 +161,8 @@ func TestGroupsRejectAnUnknownVerb(t *testing.T) {
 	} {
 		name := strings.Join(group, " ")
 		t.Run(name, func(t *testing.T) {
-			if _, err := runRoot(t, group); err != nil {
-				t.Errorf("bare %q err = %v, want help and success", name, err)
+			if _, err := runRoot(t, group); !exitcode.IsUsage(err) {
+				t.Errorf("bare %q err = %v, want a usage error and the help", name, err)
 			}
 			if _, err := runRoot(t, append(append([]string{}, group...), "bogus")); err == nil {
 				t.Errorf("%q bogus err = nil, want a loud refusal naming the unknown word", name)

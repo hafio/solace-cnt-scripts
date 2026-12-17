@@ -13,9 +13,9 @@ import (
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
+	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
 	"solace/internal/engine"
-	"solace/internal/output"
 )
 
 // App is the shared context threaded through every command: the parsed global
@@ -135,6 +135,11 @@ type App struct {
 	// the time, is stdout and stderr. Only watchLoop sets them, one refresh at a time.
 	frameOut io.Writer
 	frameLog func(string, ...any)
+
+	// tally counts the tagged rows every sink of this run prints, so a list or a report can end
+	// with output.Summary. wireClosing starts it for each command and the watch for each frame;
+	// the entry types are handed it, and nil (a handler run outside a command) counts nothing.
+	tally *output.Tally
 
 	// kubeContext is the kubeconfig context announceKubeContext resolved at load,
 	// repeated by every destructive Kubernetes prompt (k8sWhat). Empty when it
@@ -311,7 +316,7 @@ func clusterCLILine(cfg *config.Config) string {
 }
 
 // announceCommands names the programs this env file chose, resolved, before any of them
-// runs -- so the information sits with `==> env file:` in the preamble instead of
+// runs -- so the information sits with `:: env file:` in the preamble instead of
 // repeating itself between report lines on every call -- and, when a cli key names a
 // program other than the platform's own, says so as one info line the clients word
 // (kube.Config.Notice, containercli.Config.Notice).
@@ -359,7 +364,7 @@ func firstOf(v, def string) string {
 }
 
 // progress is the stderr sink every line this package narrates goes through, so
-// the `==> ` and `[TAG ] ` shapes are defined once, in internal/output, rather
+// the `    :: ` and `[tag]` shapes are defined once, in the shared module's output package, rather
 // than at each call site. It is a function rather than a package variable
 // because a Sink holds nothing worth caching and nothing here is global, and the
 // helpers below need one from call sites that have no *App in scope.
@@ -389,7 +394,7 @@ func (a *App) lineSink() func(string, ...any) {
 	return lineSink()
 }
 
-// warn prints a non-fatal warning to stderr in the house [WARN] style.
+// warn prints a non-fatal warning to stderr in the house [warn] style.
 func warn(format string, args ...any) { progress().Warn(format, args...) }
 
 // step prints a progress line to stderr so it never pollutes rendered stdout.

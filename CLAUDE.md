@@ -34,9 +34,9 @@ docs/consuming.md) until a tag is pinned.
 
 The layering is enforced by convention, not by a compiler, so it is stated here:
 
-- **`output` and `examples` import nothing but the stdlib.** That is what lets any
-  package use them, and it is why `output` can define the `==> ` prefix once for both `engine`
-  and `cli`.
+- **`examples` imports nothing but the stdlib.** Output shapes come from the shared module's
+  `output` package, which every package may use, so the `    :: ` step mark and the tags are
+  defined once for `engine`, `container`, `k8s`, `broker` and `cli`.
 - **`config` imports only the shared module's `abbrev`, `charset`, `containerart/workload`, `containercli`, `envblock`, `envref`, `kube`, `podman` and `tilde`.** It must never import `convert` (which is why
   `config.Load`'s invalid-YAML hint carries its own bash-file sniff) and never `render` (which
   is why `validate.go` keeps a small copy of the environment-variable folding `render` owns).
@@ -158,9 +158,9 @@ and leaves the real field at zero. `internal/config/scaling.go` is the worked ex
 
 ## Output and prompts
 
-**One leaf package owns every stdout and stderr shape** (`internal/output`), so a convention
+**One package owns every stdout and stderr shape** (the shared module's `output`), so a convention
 cannot drift per call site. Two voices, split by stream: **stderr narrates, stdout reports.** A
-stderr line is `==> <phase>` or `[TAG ] <msg>` and never both. stdout carries report bodies --
+stderr line is `    :: <step>` or `[tag] <msg>` (`ok`, `warn`, `fail`, `info`, `skip`) and never both. stdout carries report bodies --
 `Section`, `KVBlock`, `KVRow`, `Table`. Plain ASCII, no ANSI colour: these lines are read in
 PowerShell 5.1, captured into dev-script logs, and grepped. The one escape sequence is
 `--watch`'s screen clear (`internal/cli/watch.go`), and it is sent only to a terminal that

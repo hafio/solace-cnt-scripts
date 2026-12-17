@@ -31,6 +31,7 @@ import (
 // platform lets the SEMP mate channel resolve a bridge network's port mapping.
 func ctrOps(a *App) *broker.Ops {
 	o := broker.New(container.NewTransport(a.Runner, a.Cfg, a.Platform), a.Cfg, lineSink())
+	o.Tally = a.tally
 	o.Platform = a.Platform
 	if a.Hostname != nil {
 		// Left at broker.New's os.Hostname in production; only a test injects one,
@@ -54,6 +55,7 @@ func ctrManager(a *App) *container.Manager {
 	m.RestartApproved = a.restart
 	m.ProgramResolver = a.ProgramResolver
 	m.Confirm = func(question string) (bool, error) { return confirmRedeploy(a, question) }
+	m.Tally = a.tally
 	return m
 }
 
@@ -99,7 +101,7 @@ func opCtrStopBroker(a *App) error  { return ctrManager(a).Stop(bg()) }
 // action is not a deletion and a prompt that says otherwise would be read as one.
 func opCtrRestartBroker(a *App) error {
 	if ok, err := confirmAction(a, "Restart", "restart", containerWhat(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return ctrManager(a).Restart(bg())
 }
@@ -126,7 +128,7 @@ func opCtrConfigServerCerts(a *App) error {
 	if remove {
 		if ok, err := confirmAction(a, "Remove the TLS server certificate from", "remove the TLS server certificate from",
 			containerWhat(a)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return ctrOps(a).RemoveServerCerts(bg(), config.Primary)
 	}
@@ -152,7 +154,7 @@ func opCtrConfigDomainCerts(a *App) error {
 	if remove {
 		if ok, err := confirmAction(a, "Remove the configured domain CA certificates from",
 			"remove the configured domain CA certificates from", containerWhat(a)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return ctrOps(a).RemoveDomainCerts(bg(), config.Primary, domainCANames(certs))
 	}
@@ -167,7 +169,7 @@ func opCtrConfigProductKeys(a *App) error {
 	if remove {
 		if ok, err := confirmAction(a, "Revoke every configured product key from", "revoke the product keys from",
 			containerWhat(a)); err != nil || !ok {
-			return err
+			return declined(err)
 		}
 		return ctrOps(a).RemoveProductKeys(bg(), a.Cfg.Broker.ProductKeys, config.Primary)
 	}
@@ -187,7 +189,7 @@ func opCtrConfigDefaultVPN(a *App) error {
 	}
 	if ok, err := confirmAction(a, "Shut down the default message-VPN on",
 		"shut down the default message-VPN on", containerWhat(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return ctrOps(a).DisableDefaultVPN(bg(), config.Primary)
 }
@@ -205,7 +207,7 @@ func opCtrConfigDefaultUsers(a *App) error {
 	}
 	if ok, err := confirmAction(a, "Shut down the default client-username in every message-VPN on",
 		"shut down the default client-username in every message-VPN on", containerWhat(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return ctrOps(a).DisableDefaultUsers(bg(), config.Primary)
 }
@@ -226,7 +228,7 @@ func opCtrConfigDefaultUsers(a *App) error {
 func opCtrConfigLeader(a *App) error {
 	o := ctrOps(a)
 	if !a.Cfg.RedundancyEnabled() {
-		return o.Leader(bg(), config.Primary) // reports the [SKIP]
+		return o.Leader(bg(), config.Primary) // reports the [skip]
 	}
 	role, err := detectContainerRole(a, a.pod, true, "broker perform assert-leader")
 	if err != nil {
@@ -240,7 +242,7 @@ func opCtrConfigLeader(a *App) error {
 		return err
 	}
 	if ok, err := confirmAssertFromBackup(a); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	return o.LeaderAssert(bg(), role)
 }
@@ -360,7 +362,9 @@ func opCtrLogs(a *App) error {
 		return err
 	}
 	o.Previous = a.previous
-	return ctrManager(a).Logs(bg(), o)
+	ctx, stop := followContext(a)
+	defer stop()
+	return endedByInterrupt(ctx, ctrManager(a).Logs(ctx, o))
 }
 
 // opCtrCLI / opCtrShell hand the terminal over, so the session's own exit status is
@@ -444,7 +448,7 @@ func opCtrGenArtifact(a *App) error {
 // fatal, because leaving a private key on the host is the worst outcome available.
 func opCtrRemoveBroker(a *App) error {
 	if ok, err := confirmDelete(a, containerWhat(a)); err != nil || !ok {
-		return err
+		return declined(err)
 	}
 	purge, err := confirmLayer(a, layerData)
 	if err != nil {

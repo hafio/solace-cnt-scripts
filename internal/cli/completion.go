@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/spf13/cobra"
 
 	"solace/internal/config"
@@ -46,7 +47,7 @@ func newCompletionCmd() *cobra.Command {
 		// instead, and makes the bare command say what to pass. `--help` is unaffected:
 		// the help flag short-circuits ahead of both.
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("%s needs a shell: bash, zsh, fish, or powershell", cmd.CommandPath())
+			return exitcode.Usagef("%s needs a shell: bash, zsh, fish, or powershell", cmd.CommandPath())
 		},
 	}
 	c.AddCommand(

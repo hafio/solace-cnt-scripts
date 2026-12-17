@@ -1,9 +1,10 @@
 package k8s
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
+
+	"solace/internal/engine"
 )
 
 // The operator is cluster-scoped and shared by every broker in the cluster, so
@@ -141,6 +142,9 @@ func imageFromDeployment(dep *deploymentItem) string {
 // does NOT downgrade by default -- the same direction every other destructive question
 // in this tool takes.
 //
+// A declined question returns engine.ErrDeclined and prints nothing: the command layer says
+// that nothing was changed.
+//
 // It returns nil when there is nothing to ask about: a preview, a first install,
 // an upgrade, the same version, or tags that cannot be ordered.
 func (c *Cluster) confirmNoDowngrade(dep *deploymentItem) error {
@@ -151,7 +155,7 @@ func (c *Cluster) confirmNoDowngrade(dep *deploymentItem) error {
 	if body == nil {
 		return nil
 	}
-	c.progress().Warning("operator downgrade", body...)
+	c.progress().Warn("%s", "the installed operator is newer than kubernetes.operator.image\n"+strings.Join(body, "\n"))
 	ok, err := c.confirm("Downgrade the operator?")
 	if err != nil {
 		return err
@@ -159,6 +163,5 @@ func (c *Cluster) confirmNoDowngrade(dep *deploymentItem) error {
 	if ok {
 		return nil
 	}
-	return fmt.Errorf("operator downgrade declined; nothing was applied. The operator already installed is " +
-		"newer than kubernetes.operator.image -- point that at the installed version, or skip `deploy operator`")
+	return engine.ErrDeclined
 }
