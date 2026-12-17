@@ -342,7 +342,7 @@ func TestManagerCheckDryRun(t *testing.T) {
 		for _, want := range []string{
 			"=== Broker deployment (" + string(tc.p) + ")",
 			tc.mode,
-			"+ " + cfg.ContainerRuntime(tc.p) + " version",
+			"+ " + cfg.ContainerRuntime(tc.p) + " info",
 			"skipped (preview)",
 		} {
 			if !strings.Contains(out, want) {
@@ -777,6 +777,209 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 			t.Errorf("Deploy should say it left the container alone:\n%s", buf.String())
 		}
 	})
+}
+
+// hostChange is the first call of rr that changes the host or the engine's state -- what the
+// host preparation and the writes of a deploy do -- or "" when there is none. The reads the
+// compare makes (ps, inspect, secret inspect, is-active, the rootless session) are not here.
+func hostChange(rr *capRunner) string {
+	for _, c := range rr.calls {
+		line := c.name + " " + strings.Join(c.args, " ")
+		switch {
+		case c.name == "mkdir", c.name == "chmod", c.name == "chown":
+			return line
+		case slices.Contains(c.args, "unshare") && (slices.Contains(c.args, "chmod") || slices.Contains(c.args, "chown")):
+			return line
+		case slices.Contains(c.args, "enable-linger"), slices.Contains(c.args, "login"):
+			return line
+		case c.name == "podman" && (slices.Contains(c.args, "create") || slices.Contains(c.args, "rm")):
+			return line
+		case slices.Contains(c.args, "up"), slices.Contains(c.args, "down"):
+			return line
+		case c.name == "systemctl" && (slices.Contains(c.args, "daemon-reload") ||
+			slices.Contains(c.args, "start") || slices.Contains(c.args, "restart")):
+			return line
+		}
+	}
+	return ""
+}
+
+// TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite: the preparation runs inside
+// the deploy, so a step of it that fails (here the registry login, its last) ends the deploy
+// with that step's own error, and nothing of the broker is written: no compose up, no unit
+// file, no secret and no systemd change.
+func TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite(t *testing.T) {
+	denied := errors.New("unauthorized")
+	for _, tc := range []struct {
+		p    config.Platform
+		want string
+	}{
+		{config.Docker, "Docker login to registry registry.example.com failed"},
+		{config.Podman, "Podman login to registry registry.example.com failed"},
+	} {
+		t.Run(string(tc.p), func(t *testing.T) {
+			cfg := ctrCfg(tc.p, "false")
+			cfg.Image.User, cfg.Image.Pass, cfg.Image.Registry = "repo-user", "repo-pass", "registry.example.com"
+			cfg.Podman.QuadletDir = t.TempDir()
+			m, rr, _ := newCapMgr(cfg, tc.p)
+			m.Geteuid = func() int { return 0 }
+			if tc.p == config.Podman {
+				podmanHost(rr, "inactive", nil)
+				reads, healthy := rr.outFor, healthyRootlessOut(healthyNrOpen)
+				rr.outFor = func(name string, args []string) []byte {
+					if out := reads(name, args); out != nil {
+						return out
+					}
+					return healthy(name, args)
+				}
+			} else {
+				dockerHost(rr, false, "")
+			}
+			rr.fail = func(_ string, args []string) error {
+				if slices.Contains(args, "login") {
+					return denied
+				}
+				return nil
+			}
+			rr.outFail = rr.fail
+
+			err := m.Deploy(context.Background(), config.Primary)
+			if !errors.Is(err, denied) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Deploy err = %v, want %q with its cause", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "repo-pass") {
+				t.Errorf("the registry password must not reach an error: %v", err)
+			}
+			for _, c := range rr.calls {
+				for _, word := range []string{"up", "create", "daemon-reload", "start", "restart"} {
+					if slices.Contains(c.args, word) {
+						t.Errorf("a failed preparation must stop the deploy before its first write: %s %v", c.name, c.args)
+					}
+				}
+			}
+			if left, _ := os.ReadDir(cfg.Podman.QuadletDir); len(left) != 0 {
+				t.Errorf("a unit file was written after a failed preparation: %v", left)
+			}
+		})
+	}
+}
+
+// TestADeclinedRedeployLeavesTheHostAsItWas: the redeploy question comes before the host is
+// changed. A "no", a question that cannot be asked (no terminal, no --no-prompt) and a Manager
+// with no Confirm all leave the host exactly as it was -- no mkdir, chmod, chown, no podman
+// unshare, no loginctl enable-linger, no registry login, no secret created or removed, no unit
+// written, no compose up -- on docker, rootful podman and rootless podman (whose linger is OFF
+// here, so a preparation that ran would repair it). A yes prepares the host only after the
+// question was asked, and does so before the first write.
+func TestADeclinedRedeployLeavesTheHostAsItWas(t *testing.T) {
+	type host struct {
+		name string
+		// setup builds the Manager over a host whose running broker is out of date. off is
+		// whether the user's linger is off, which a preparation that ran would repair.
+		setup func(t *testing.T, off bool) (*Manager, *capRunner, string)
+	}
+	registry := func(c *config.Config) {
+		c.Image.User, c.Image.Pass, c.Image.Registry = "repo-user", "repo-pass", "registry.example.com"
+	}
+	podmanSetup := func(rootful bool) func(*testing.T, bool) (*Manager, *capRunner, string) {
+		return func(t *testing.T, off bool) (*Manager, *capRunner, string) {
+			t.Helper()
+			dir := t.TempDir()
+			cfg := ctrCfg(config.Podman, "false")
+			cfg.Podman.QuadletDir = dir
+			cfg.Podman.Rootful = rootful
+			if !rootful {
+				cfg.Podman.SystemctlUser = "--user"
+			}
+			registry(cfg)
+			older := ctrCfg(config.Podman, "false")
+			older.Image.Tag = "previous"
+			unit := filepath.Join(dir, "sol-pod.container")
+			if err := os.WriteFile(unit, mustQuadlet(t, older, older.ResolveNode(config.Primary)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m, rr, _ := newCapMgr(cfg, config.Podman)
+			podmanHost(rr, "active", map[string]string{"sol-pod-admin-password": "secret-pass"})
+			reads := rr.outFor
+			prepared := healthyRootlessOut(healthyNrOpen)
+			if off {
+				prepared = lingerOff(healthyNrOpen)
+			}
+			rr.outFor = func(name string, args []string) []byte {
+				if out := reads(name, args); out != nil {
+					return out
+				}
+				return prepared(name, args)
+			}
+			m.Geteuid = func() int { return 1000 }
+			if rootful {
+				m.Geteuid = func() int { return 0 }
+			}
+			return m, rr, unit
+		}
+	}
+	hosts := []host{
+		{"docker", func(t *testing.T, _ bool) (*Manager, *capRunner, string) {
+			t.Helper()
+			cfg := ctrCfg(config.Docker, "false")
+			registry(cfg)
+			m, rr, _ := newCapMgr(cfg, config.Docker)
+			dockerHost(rr, true, "an-older-deploy")
+			return m, rr, ""
+		}},
+		{"rootful podman", podmanSetup(true)},
+		{"rootless podman", podmanSetup(false)},
+	}
+	for _, h := range hosts {
+		t.Run(h.name+"/refused", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				confirm func(string) (bool, error)
+				want    error
+			}{
+				{"answered no", func(string) (bool, error) { return false, nil }, engine.ErrDeclined},
+				{"no terminal and no flag", func(string) (bool, error) { return false, errNoTerminal }, errNoTerminal},
+				{"no Confirm seam", nil, engine.ErrDeclined},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					m, rr, unit := h.setup(t, true)
+					m.Confirm = tc.confirm
+					before, _ := os.ReadFile(unit)
+					if err := m.Deploy(context.Background(), config.Primary); !errors.Is(err, tc.want) {
+						t.Fatalf("Deploy err = %v, want %v", err, tc.want)
+					}
+					if line := hostChange(rr); line != "" {
+						t.Errorf("a refused redeploy changed the host: %s\n%+v", line, rr.calls)
+					}
+					if unit != "" {
+						if after, _ := os.ReadFile(unit); !bytes.Equal(before, after) {
+							t.Error("a refused redeploy must leave the unit on disk as it was")
+						}
+					}
+				})
+			}
+		})
+		t.Run(h.name+"/a yes prepares the host after the question", func(t *testing.T) {
+			m, rr, _ := h.setup(t, false)
+			changedBeforeAsk, asked := "", false
+			m.Confirm = func(string) (bool, error) {
+				asked, changedBeforeAsk = true, hostChange(rr)
+				return true, nil
+			}
+			if err := m.Deploy(context.Background(), config.Primary); err != nil {
+				t.Fatalf("Deploy: %v", err)
+			}
+			if !asked {
+				t.Fatal("a changed running broker must be asked about")
+			}
+			if changedBeforeAsk != "" {
+				t.Errorf("the host was changed before the question: %s", changedBeforeAsk)
+			}
+			if !hasCall(rr, "mkdir", []string{"-p", "/opt/solace/data"}) {
+				t.Errorf("after a yes the host is prepared (mkdir -p of the data dir):\n%+v", rr.calls)
+			}
+		})
+	}
 }
 
 // TestManagerRedeployChangedNeedsConsent is the core of the redeploy rule: a changed
@@ -1563,6 +1766,9 @@ func TestManagerDeployPodmanWritesUnit(t *testing.T) {
 		cfg.Podman.SystemctlUser = "--user"
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	// The host preparation runs inside Deploy, after the (here absent) question, so the
+	// readiness block it runs has to pass for the unit to be reached.
+	rr.outFor = healthyRootlessOut(healthyNrOpen)
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
@@ -2054,7 +2260,13 @@ var errListFailed = errors.New("cannot connect to the docker daemon")
 // diagnose.
 func TestStatusAllWrapsListError(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outErr = errListFailed
+	// The engine check (`info`) answers; the listing after it is what cannot be asked.
+	rr.outFail = func(_ string, args []string) error {
+		if eqArgs(args, []string{"info"}) {
+			return nil
+		}
+		return errListFailed
+	}
 	err := m.StatusAll(context.Background(), false)
 	if err == nil || !strings.Contains(err.Error(), "listing containers") {
 		t.Fatalf("StatusAll err = %v, want it to name the listing failure", err)
@@ -2368,8 +2580,8 @@ func TestManagerSessionNeedsAContainerName(t *testing.T) {
 	if err := m.Shell(context.Background()); err == nil || !strings.Contains(err.Error(), "container name") {
 		t.Fatalf("Shell err = %v, want the missing-name refusal", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may be attached without a name:\n%+v", rr.calls)
+	if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, []string{"info"}) {
+		t.Errorf("nothing may be attached without a name (the engine check is the only call):\n%+v", rr.calls)
 	}
 }
 
@@ -2377,11 +2589,14 @@ func TestManagerSessionNeedsAContainerName(t *testing.T) {
 
 // --- error paths: the capRunner.fail hook drives each `err != nil` wrap branch ---
 
-func TestManagerCheckReachableError(t *testing.T) {
+func TestManagerCheckEngineError(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outErr = fmt.Errorf("no engine") // the `version` probe is the only Output call
+	rr.outErr = fmt.Errorf("no engine") // the `info` probe is the first Output call
 	if err := m.Check(context.Background()); err == nil {
-		t.Fatal("Check should fail when the runtime version probe errors")
+		t.Fatal("Check should fail when the engine check errors")
+	}
+	if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, []string{"info"}) {
+		t.Errorf("calls = %+v, want `info` alone: nothing is probed after an engine that does not answer", rr.calls)
 	}
 }
 

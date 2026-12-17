@@ -85,6 +85,25 @@ func TestWatchAppendsWhenNotATerminal(t *testing.T) {
 	}
 }
 
+// TestWatchChecksTheEngineOncePerRefresh: each refresh of a container status is a command of
+// its own, so it asks `<runtime> info` first, once -- two refreshes, two checks, not one for
+// the whole watch and not one per call the refresh makes.
+func TestWatchChecksTheEngineOncePerRefresh(t *testing.T) {
+	var slept []time.Duration
+	out, err := runRootWith(t, []string{"broker", "status", "--detail", "--watch",
+		"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
+		echoRunner(a)
+		a.Terminal = func() bool { return false }
+		a.Sleep = stopAfter(2, &slept)
+	})
+	if err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	if n := strings.Count(out, "+ docker info\n"); n != 2 {
+		t.Errorf("%d `info` calls over two refreshes, want 2:\n%s", n, out)
+	}
+}
+
 // TestWatchKeepsGoingAfterAFailedRefresh: a refresh that fails -- here the engine refusing
 // the listing -- is shown, and the next one still runs. Someone watching wants to see an
 // outage come and go, not restart the watch by hand.

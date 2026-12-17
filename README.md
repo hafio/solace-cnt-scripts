@@ -279,8 +279,8 @@ artifact or secrets changed is restarted only with `--restart` or your consent: 
 first, `--no-prompt` approves, and with no terminal and no `--no-prompt` it fails before
 changing anything. A "no" leaves the host exactly as it was. That is how an image-tag bump, a
 rotated password and a renewed certificate are all applied (Kubernetes asks only about the
-certificate, answered by `--restart` or a terminal), while `broker configure server-certs`
-swaps in a renewed certificate with no restart at all -- see
+certificate, answered by `--restart`, `--no-prompt` or a terminal), while
+`broker configure server-certs` swaps in a renewed certificate with no restart at all -- see
 [Docker and Podman mechanics](docs/operations.md#docker-and-podman-mechanics).
 
 ## Common commands
@@ -293,7 +293,7 @@ The full surface -- every command, argument, and flag with its default -- is
 | `validate` | all | Check the whole env file and the platform. `broker validate` / `operator validate` are the scoped halves |
 | `operator deploy` | kubernetes | Install the cluster-scoped operator. Re-run from another env file and its watch list grows |
 | `operator remove` | kubernetes | Remove it, or narrow its watch list if other namespaces still need it |
-| `broker deploy` | all | Prerequisites and the broker, idempotent (`--restart`, and `--no-prompt` on docker/podman; `--pod` names this host) |
+| `broker deploy` | all | Prerequisites and the broker, idempotent (`--restart`, `--no-prompt`; `--pod` names this host on docker/podman) |
 | `broker remove` | all | Remove the broker. Data kept unless `--delete-data`; the namespace (Kubernetes) only if nothing else is in it, and only after a yes and its typed name, or `--no-prompt --delete-namespace` |
 | `broker generate` | all | Print what `broker deploy` would apply, without applying it |
 | `broker status` | all | Pods/services/statefulset, or the local container. `--all` (every broker: by the tool's label, a part of the name and the image's own name on docker/podman; every broker resource on Kubernetes), `--detail`, `--pod`, `--watch`/`--interval` |

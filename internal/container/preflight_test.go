@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -18,11 +19,7 @@ import (
 // podman's store -- would be host state left behind by a deploy that then failed on
 // a stopped daemon.
 func TestPreflightRunsBeforeAnything(t *testing.T) {
-	cases := []struct {
-		name string
-		p    config.Platform
-		call func(*Manager) error
-	}{
+	cases := []engineEntry{
 		{"docker deploy", config.Docker, func(m *Manager) error { return m.Deploy(context.Background(), config.Primary) }},
 		{"podman deploy", config.Podman, func(m *Manager) error { return m.Deploy(context.Background(), config.Primary) }},
 		{"docker delete", config.Docker, func(m *Manager) error { return m.Delete(context.Background(), false) }},
@@ -35,6 +32,7 @@ func TestPreflightRunsBeforeAnything(t *testing.T) {
 		{"docker restart", config.Docker, func(m *Manager) error { return m.Restart(context.Background()) }},
 		{"podman restart", config.Podman, func(m *Manager) error { return m.Restart(context.Background()) }},
 	}
+	cases = append(cases, readEntries()...)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir()) // keep any written artifact out of the repo
@@ -269,4 +267,134 @@ func TestComposeSecretEnvIsTheOnlyChildEnvironment(t *testing.T) {
 	if !slices.Equal(got, names) {
 		t.Errorf("child variables = %v, want exactly %v", got, names)
 	}
+}
+
+// engineEntry is one Manager entry that reaches the engine, run on a platform.
+type engineEntry struct {
+	name string
+	p    config.Platform
+	call func(*Manager) error
+}
+
+// readEntries is every entry that reaches the engine without changing the host -- the
+// status, log, session, copy and validate entries -- on both platforms, so they ask the
+// engine first like the mutating ones.
+func readEntries() []engineEntry {
+	ctx := context.Background()
+	var out []engineEntry
+	for _, p := range []config.Platform{config.Docker, config.Podman} {
+		for _, e := range []struct {
+			name string
+			call func(*Manager) error
+		}{
+			{"status", func(m *Manager) error { return m.Status(ctx) }},
+			{"status all", func(m *Manager) error { return m.StatusAll(ctx, true) }},
+			{"logs", func(m *Manager) error { return m.Logs(ctx, runner.LogOptions{}) }},
+			{"cli", func(m *Manager) error { return m.CLI(ctx) }},
+			{"shell", func(m *Manager) error { return m.Shell(ctx) }},
+			{"describe", func(m *Manager) error { return m.Describe(ctx) }},
+			{"copy from", func(m *Manager) error { return m.CopyFrom(ctx, []string{"/tmp/a.log"}) }},
+			{"copy into", func(m *Manager) error { return m.CopyInto(ctx, []string{"a.cli"}, "/tmp") }},
+			{"check", func(m *Manager) error { return m.Check(ctx) }},
+		} {
+			out = append(out, engineEntry{string(p) + " " + e.name, p, e.call})
+		}
+	}
+	return out
+}
+
+// TestAnEngineThatDoesNotAnswerRunsNothingElse: every entry that reaches the engine stops at
+// a refused `<runtime> info` with that error, and makes no other call -- not a listing, not an
+// exec, not a copy, not a compose or systemd command -- so a stopped daemon is one error
+// and never a half-run command.
+func TestAnEngineThatDoesNotAnswerRunsNothingElse(t *testing.T) {
+	ctx := context.Background()
+	entries := readEntries()
+	for _, p := range []config.Platform{config.Docker, config.Podman} {
+		entries = append(entries,
+			engineEntry{string(p) + " deploy", p, func(m *Manager) error { return m.Deploy(ctx, config.Primary) }},
+			engineEntry{string(p) + " prep host", p, func(m *Manager) error { return m.PrepHost(ctx) }})
+	}
+	for _, tc := range entries {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			cfg := ctrCfg(tc.p, "false")
+			cfg.Podman.QuadletDir = t.TempDir()
+			m, rr, _ := newCapMgr(cfg, tc.p)
+			m.Geteuid = func() int { return 0 }
+			rr.outErr = errors.New("daemon is down")
+			err := tc.call(m)
+			if err == nil || !strings.Contains(err.Error(), "daemon is down") {
+				t.Fatalf("err = %v, want the engine's own error", err)
+			}
+			if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, []string{"info"}) {
+				t.Errorf("calls = %+v, want `info` alone", rr.calls)
+			}
+			if m.EngineChecked {
+				t.Error("a refused check must not count as made")
+			}
+		})
+	}
+}
+
+// TestTheEngineIsAskedOncePerManager: a command that reaches the engine through two entries
+// (status --detail is Status then Describe) asks `info` once, a caller that has already asked
+// is believed, and a check that failed is asked again by the next entry.
+func TestTheEngineIsAskedOncePerManager(t *testing.T) {
+	ctx := context.Background()
+	infos := func(rr *capRunner) int {
+		n := 0
+		for _, c := range rr.calls {
+			if eqArgs(c.args, []string{"info"}) {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("two entries, one check", func(t *testing.T) {
+		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
+		if err := m.Status(ctx); err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if err := m.Describe(ctx); err != nil {
+			t.Fatalf("Describe: %v", err)
+		}
+		if n := infos(rr); n != 1 {
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.calls)
+		}
+	})
+	t.Run("a deploy checks once however many steps need it", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
+		if err := m.Deploy(ctx, config.Primary); err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		if n := infos(rr); n != 1 {
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.calls)
+		}
+	})
+	t.Run("a check the caller already made is not made again", func(t *testing.T) {
+		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
+		m.EngineChecked = true
+		if err := m.Describe(ctx); err != nil {
+			t.Fatalf("Describe: %v", err)
+		}
+		if n := infos(rr); n != 0 {
+			t.Errorf("%d `info` calls, want none:\n%+v", n, rr.calls)
+		}
+	})
+	t.Run("a failed check is asked again", func(t *testing.T) {
+		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
+		rr.outErr = errors.New("daemon is down")
+		if err := m.Status(ctx); err == nil {
+			t.Fatal("Status should fail on a refused check")
+		}
+		rr.outErr = nil
+		if err := m.Status(ctx); err != nil {
+			t.Fatalf("Status after the daemon came up: %v", err)
+		}
+		if n := infos(rr); n != 2 {
+			t.Errorf("%d `info` calls, want 2 (one refused, one answered):\n%+v", n, rr.calls)
+		}
+	})
 }

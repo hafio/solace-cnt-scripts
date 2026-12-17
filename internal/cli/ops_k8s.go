@@ -121,8 +121,9 @@ func opK8sDeploy(a *App) error {
 // running broker. The Secret is updated, but a pod reads it only when it starts, and a
 // Secret's content is not part of the pod template -- so, unlike a CR change, nothing
 // makes the operator roll the pods. The same consent a container deploy takes: --restart
-// pre-approves, otherwise it asks, and a non-interactive run leaves the broker running
-// and says how to finish. The restart is broker restart's own rolling one.
+// pre-approves, --no-prompt approves, otherwise it asks, and a non-interactive run without
+// either leaves the broker running and says how to finish. The restart is broker restart's own
+// rolling one.
 //
 // If the same deploy also changed the CR, the operator may already be rolling the pods
 // with the new Secret mounted; declining is then the right answer.
@@ -325,7 +326,7 @@ func opK8sConfigDefaultUsers(a *App) error {
 // opK8sConfigLeader asserts the config-sync leader from the PRIMARY pod, always: the pod is
 // not a choice (--pod is refused on Kubernetes), and Ops.Leader refuses unless that pod
 // reports Local Active. The backup and the monitor are never touched, and nothing here asks
-// a question -- which is why --no-prompt is refused here too.
+// a question -- so --no-prompt, which the command takes on every platform, is ignored here.
 func opK8sConfigLeader(a *App) error { return k8sOps(a).Leader(bg(), config.Primary) }
 
 // `config apply additional-users` is gone, and so is the broker-CLI op behind it.
@@ -342,7 +343,7 @@ func opK8sConfigLeader(a *App) error { return k8sOps(a).Leader(bg(), config.Prim
 // per-node settings, so a capture of the primary does not fully describe the
 // backup.
 func opK8sExportConfig(a *App, role config.Role) error {
-	return runExport(a, k8sOps(a), role)
+	return runExport(a, k8sOps(a), role, nil)
 }
 
 // opK8sImportConfig applies a captured configuration to the target pod.
@@ -356,7 +357,7 @@ func opK8sImportConfig(a *App, file string) error {
 	if err != nil {
 		return err
 	}
-	return runImport(a, k8sOps(a), role, file)
+	return runImport(a, k8sOps(a), role, file, nil)
 }
 
 // opK8sExecCLI uploads a Solace CLI script from broker.cliScriptsDir to the target pod

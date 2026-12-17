@@ -118,13 +118,16 @@ func confirmRedeploy(a *App, question string) (bool, error) {
 }
 
 // confirmRestart asks whether a running Kubernetes broker may be rolled to serve a renewed
-// server certificate. A session with no terminal declines: the caller then leaves the
-// broker running and warns. It stays lenient where the container deploy's gate is not
-// because --no-prompt is not a flag of `deploy` on Kubernetes, so an error naming it
-// there would be one the operator cannot act on.
+// server certificate. --no-prompt answers yes, as --restart does. A session with no terminal
+// and no flag declines: the caller then leaves the broker running and warns. It is lenient
+// where the container deploy's gate is not: the broker is still serving, and the two warnings
+// name the ways to finish, so an error that fails the deploy would add nothing.
 //
 // It takes the App so the prompt goes through the same seams as the other confirm helpers.
 func confirmRestart(a *App, question string) bool {
+	if a.noPrompt {
+		return true
+	}
 	p := a.prompter()
 	if !p.Terminal() {
 		return false

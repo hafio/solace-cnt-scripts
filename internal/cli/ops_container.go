@@ -56,19 +56,38 @@ func ctrManager(a *App) *container.Manager {
 	m.ProgramResolver = a.ProgramResolver
 	m.Confirm = func(question string) (bool, error) { return confirmRedeploy(a, question) }
 	m.Tally = a.tally
+	m.EngineChecked = a.engineChecked
 	return m
+}
+
+// engineUp is the engine check of the broker commands that reach the engine only through
+// the exec transport (configure ..., perform ..., import-config, the script runners). It runs
+// `<runtime> info` once, and marks the run as checked so a Manager the command builds later
+// (the server certificate's secret store, for one) does not ask again.
+//
+// Each command calls it itself, after its own input is validated -- a usage error must not
+// need an engine -- and before it asks its question or makes its first exec. That is the
+// smallest place that keeps both promises; the transport cannot hold it, because the
+// question comes before the first exec and the check has to come before the question.
+func engineUp(a *App) error {
+	if err := ctrManager(a).Preflight(bg()); err != nil {
+		return err
+	}
+	a.engineChecked = true
+	return nil
 }
 
 // lifecycle
 
 func opCtrCheck(a *App) error { return ctrManager(a).Check(bg()) }
 
-// opCtrDeployHost brings this host's broker up: the host prerequisites, then the
-// container.
+// opCtrDeployHost brings this host's broker up: the container, and the host prerequisites
+// ahead of its first write.
 //
-// PrepHost is folded in rather than being its own `broker deploy` verb, because every step
-// it takes is idempotent and none of them has a side effect worth a separate command:
-// mkdir -p, chown, a DNS check, a registry login.
+// The host preparation is folded into Deploy rather than being its own `broker deploy` verb,
+// because every step it takes is idempotent and none of them has a side effect worth a
+// separate command: mkdir -p, chown, a DNS check, a registry login. Deploy runs it after the
+// redeploy question is answered, so a "no" leaves the host as it was.
 //
 // Nothing here generates the redundancy pre-shared key either. It is the operator's to
 // make (`openssl rand -base64 32`, the same value on all three hosts), config refuses an
@@ -78,12 +97,7 @@ func opCtrDeployHost(a *App) error {
 	if err != nil {
 		return err
 	}
-	m := ctrManager(a)
-	ctx := bg()
-	if err := m.PrepHost(ctx); err != nil {
-		return err
-	}
-	return m.Deploy(ctx, role)
+	return ctrManager(a).Deploy(bg(), role)
 }
 
 // opCtrStartBroker / opCtrStopBroker act on a container that is already deployed:
@@ -125,6 +139,9 @@ func opCtrConfigServerCerts(a *App) error {
 	if err != nil {
 		return err
 	}
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	if remove {
 		if ok, err := confirmAction(a, "Remove the TLS server certificate from", "remove the TLS server certificate from",
 			containerWhat(a)); err != nil || !ok {
@@ -151,6 +168,9 @@ func opCtrConfigDomainCerts(a *App) error {
 	if err != nil {
 		return err
 	}
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	if remove {
 		if ok, err := confirmAction(a, "Remove the configured domain CA certificates from",
 			"remove the configured domain CA certificates from", containerWhat(a)); err != nil || !ok {
@@ -164,6 +184,9 @@ func opCtrConfigDomainCerts(a *App) error {
 func opCtrConfigProductKeys(a *App) error {
 	remove, err := wantRemove(a)
 	if err != nil {
+		return err
+	}
+	if err := engineUp(a); err != nil {
 		return err
 	}
 	if remove {
@@ -184,6 +207,9 @@ func opCtrConfigDefaultVPN(a *App) error {
 	if err != nil {
 		return err
 	}
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	if enable {
 		return ctrOps(a).EnableDefaultVPN(bg(), config.Primary)
 	}
@@ -200,6 +226,9 @@ func opCtrConfigDefaultVPN(a *App) error {
 func opCtrConfigDefaultUsers(a *App) error {
 	enable, err := wantEnable(a)
 	if err != nil {
+		return err
+	}
+	if err := engineUp(a); err != nil {
 		return err
 	}
 	if enable {
@@ -225,6 +254,9 @@ func opCtrConfigDefaultUsers(a *App) error {
 // The question lives here because internal/broker has no Confirm seam; that is why Ops
 // splits the read (LeaderCheck) from the write (LeaderAssert). A declined or unanswered
 // question returns nil, as every other asker in this tree does.
+//
+// The engine check comes once the role is known, and not for a standalone deployment (a [skip],
+// nothing is read) or the monitor (refused before anything is read): neither reaches the engine.
 func opCtrConfigLeader(a *App) error {
 	o := ctrOps(a)
 	if !a.Cfg.RedundancyEnabled() {
@@ -233,6 +265,11 @@ func opCtrConfigLeader(a *App) error {
 	role, err := detectContainerRole(a, a.pod, true, "broker perform assert-leader")
 	if err != nil {
 		return err
+	}
+	if role != config.Monitor {
+		if err := engineUp(a); err != nil {
+			return err
+		}
 	}
 	if !leaderAsksFirst(a, role) {
 		return o.Leader(bg(), role)
@@ -279,13 +316,13 @@ func confirmAssertFromBackup(a *App) (bool, error) {
 // there is one broker per host. Which is also why there is no --pod here -- an
 // accepted-and-ignored flag is worse than a refused one.
 func opCtrExportConfig(a *App) error {
-	return runExport(a, ctrOps(a), config.Primary)
+	return runExport(a, ctrOps(a), config.Primary, func() error { return engineUp(a) })
 }
 
 // opCtrImportConfig applies a captured configuration to this host's broker. The
 // path is used as given, for the reason opK8sImportConfig records.
 func opCtrImportConfig(a *App, file string) error {
-	return runImport(a, ctrOps(a), config.Primary, file)
+	return runImport(a, ctrOps(a), config.Primary, file, func() error { return engineUp(a) })
 }
 
 // opCtrExecCLI uploads a Solace CLI script from broker.cliScriptsDir to this host's broker
@@ -297,6 +334,9 @@ func opCtrExecCLI(a *App, file string) error {
 	if err != nil {
 		return err
 	}
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	return ctrOps(a).ExecCLI(bg(), config.Primary, localPath)
 }
 
@@ -304,6 +344,9 @@ func opCtrExecCLI(a *App, file string) error {
 func opCtrExecShell(a *App, file string) error {
 	localPath, err := resolveScriptPath(a, file, "shell-script")
 	if err != nil {
+		return err
+	}
+	if err := engineUp(a); err != nil {
 		return err
 	}
 	return ctrOps(a).ExecShellScript(bg(), config.Primary, localPath)
@@ -324,6 +367,12 @@ func opCtrVerifyLogin(a *App) error { return ctrLogin(a, ctrOps(a)) }
 // preflighted before anything is released, so a firewalled mate aborts while the
 // redundancy group is still undisturbed.
 func opCtrVerifyRedundancy(a *App) error {
+	// A standalone deployment is a [skip] that reads nothing, so it needs no engine.
+	if a.Cfg.RedundancyEnabled() {
+		if err := engineUp(a); err != nil {
+			return err
+		}
+	}
 	return ctrOps(a).RedundancyCoordinated(bg(), a.pod)
 }
 
@@ -334,6 +383,9 @@ func opCtrVerifyDiagnostics(a *App) error {
 	if err != nil {
 		return err
 	}
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	return ctrOps(a).Diagnostics(bg(), a.Cfg.Broker.HostDiagnosticDir, nowStamp(), opts, config.Primary)
 }
 
@@ -342,6 +394,9 @@ func opCtrVerifyDiagnostics(a *App) error {
 // turns a failed login into a non-zero exit.
 func ctrLogin(a *App, o *broker.Ops) error {
 	if err := a.Cfg.UnsetSecret(&a.Cfg.SEMP.AdminPass); err != nil {
+		return err
+	}
+	if err := engineUp(a); err != nil {
 		return err
 	}
 	ok, err := o.Login(bg(), config.Primary, config.AdminUser, a.Cfg.SEMP.AdminPass)
@@ -355,7 +410,6 @@ func ctrLogin(a *App, o *broker.Ops) error {
 }
 
 // day-2 ops (node-local)
-func opCtrStatus(a *App) error { return ctrManager(a).Status(bg()) }
 func opCtrLogs(a *App) error {
 	o, err := logOptions(a)
 	if err != nil {
@@ -369,9 +423,8 @@ func opCtrLogs(a *App) error {
 
 // opCtrCLI / opCtrShell hand the terminal over, so the session's own exit status is
 // this tool's -- the container half of what opK8sCLI/opK8sShell document.
-func opCtrCLI(a *App) error      { return exitcode.ChildExit(ctrManager(a).CLI(bg())) }
-func opCtrShell(a *App) error    { return exitcode.ChildExit(ctrManager(a).Shell(bg())) }
-func opCtrDescribe(a *App) error { return ctrManager(a).Describe(bg()) }
+func opCtrCLI(a *App) error   { return exitcode.ChildExit(ctrManager(a).CLI(bg())) }
+func opCtrShell(a *App) error { return exitcode.ChildExit(ctrManager(a).Shell(bg())) }
 
 // opCtrStatusBroker reports on this host's broker: the running-artifact summary,
 // plus the full inspection (and, on podman, the installed unit) under --detail.
@@ -381,16 +434,17 @@ func opCtrDescribe(a *App) error { return ctrManager(a).Describe(bg()) }
 // answer to the cluster survey `--all` gives on Kubernetes. One deployed by hand,
 // or under a name this config never mentions, still shows up.
 func opCtrStatusBroker(a *App) error {
+	m := ctrManager(a)
 	if a.all {
-		return ctrManager(a).StatusAll(bg(), a.detail)
+		return m.StatusAll(bg(), a.detail)
 	}
-	if err := opCtrStatus(a); err != nil {
+	if err := m.Status(bg()); err != nil {
 		return err
 	}
 	if !a.detail {
 		return nil
 	}
-	return opCtrDescribe(a)
+	return m.Describe(bg())
 }
 
 func opCtrCopyFrom(a *App, files []string) error { return ctrManager(a).CopyFrom(bg(), files) }

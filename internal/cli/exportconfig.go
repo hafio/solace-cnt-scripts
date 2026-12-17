@@ -25,9 +25,15 @@ import (
 // artifact IS stdout, so a Section header there would corrupt a piped capture --
 // while the narration on stderr is unconditional, so nothing essential is lost
 // either way.
-func runExport(a *App, o *broker.Ops, role config.Role) error {
+//
+// ready is run after the scope flags are validated and before the broker is reached (see
+// readyOrNil).
+func runExport(a *App, o *broker.Ops, role config.Role, ready func() error) error {
 	vpns, brokerOnly, err := exportScope(a)
 	if err != nil {
+		return err
+	}
+	if err := readyOrNil(ready); err != nil {
 		return err
 	}
 	body, err := o.ExportConfig(bg(), role, vpns, brokerOnly, nowStamp())
@@ -40,13 +46,22 @@ func runExport(a *App, o *broker.Ops, role config.Role) error {
 	return emitOrWrite(a, body, "configuration export")
 }
 
+// readyOrNil runs the check a platform wants made once the command's input is validated and
+// before it asks or reaches the broker (the container platforms' engine check); nil asks for none.
+func readyOrNil(ready func() error) error {
+	if ready == nil {
+		return nil
+	}
+	return ready()
+}
+
 // runImport applies an artifact back to the broker: plan, confirm, apply, verify.
 //
 // Plan and apply are separate calls because every confirmation lives in this
 // package -- broker.Ops has no Confirm seam, deliberately -- so the question has to
 // be asked between reading the target and writing to it. That is the same shape
 // `operator remove` already uses: read the cluster, ask, then act.
-func runImport(a *App, o *broker.Ops, role config.Role, file string) error {
+func runImport(a *App, o *broker.Ops, role config.Role, file string, ready func() error) error {
 	artifact, err := os.ReadFile(file)
 	if err != nil {
 		// The operator chose this path, so a bad one is a usage error rather than a
@@ -54,6 +69,9 @@ func runImport(a *App, o *broker.Ops, role config.Role, file string) error {
 		// %w, not %v: the underlying *fs.PathError stays reachable through the usage
 		// wrapper, so errors.Is(err, os.ErrNotExist) still answers.
 		return exitcode.Usagef("read the configuration artifact %q: %w", file, err)
+	}
+	if err := readyOrNil(ready); err != nil {
+		return err
 	}
 
 	plan, err := o.ImportPlan(bg(), role, artifact)

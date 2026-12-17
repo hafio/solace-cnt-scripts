@@ -283,7 +283,8 @@ func TestAConvertThatDoesNotConvertIsAUsageError(t *testing.T) {
 }
 
 // TestEveryContainerQuestionAnsweredNoIsADecline: each destructive question of the container
-// handlers, answered no, ends with the info line, exit 0 and not one write to the engine.
+// handlers, answered no, ends with the info line, exit 0 and not one call to the engine beyond
+// the engine check (`<runtime> info`) that runs before the question.
 func TestEveryContainerQuestionAnsweredNoIsADecline(t *testing.T) {
 	for _, args := range [][]string{
 		{"broker", "restart"},
@@ -302,8 +303,10 @@ func TestEveryContainerQuestionAnsweredNoIsADecline(t *testing.T) {
 			if !strings.Contains(errOut, "[info] cancelled; nothing was changed\n") {
 				t.Errorf("stderr = %q, want the cancelled info line", errOut)
 			}
-			if strings.Contains(out, "+ docker") {
-				t.Errorf("a declined question reached the engine:\n%s", out)
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "+ docker") && line != "+ docker info" {
+					t.Errorf("a declined question reached the engine: %q\n%s", line, out)
+				}
 			}
 		})
 	}

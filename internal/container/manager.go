@@ -95,6 +95,11 @@ type Manager struct {
 	// Tally counts the tagged rows both sinks print, so the command that set it can end a list
 	// or a report with output.Summary. nil counts nothing.
 	Tally *output.Tally
+	// EngineChecked is true once `<runtime> info` has answered for this command (Preflight sets it),
+	// so a command that reaches the engine through two entries, or whose caller already ran the
+	// check before it asked anything, asks the engine once. A caller that ran the check on another
+	// Manager of the same command sets it. A refused check leaves it false.
+	EngineChecked bool
 	// validating is true while Check runs: a failed check then carries its remedy on its own
 	// [fail] row (failRow) in place of in the error it returns, which is then marked reported.
 	validating bool
@@ -284,19 +289,20 @@ func (m *Manager) Check(ctx context.Context) error {
 	m.validating = true
 	defer func() { m.validating = false }()
 	m.CheckEnv()
-	// Reachability is the one hard stop: with no engine every probe after it would
+	// The engine answering is the one hard stop: with no engine every probe after it would
 	// fail for that same reason, and three identical failures are less useful than
 	// one. Everything after it reports in one pass, because `validate` promises to
 	// name every problem it finds rather than stopping at the first.
-	if err := m.Reachable(ctx); err != nil {
+	//
+	// It is the same `<runtime> info` every other command runs first, so validate reports what
+	// deploy would refuse on rather than passing and leaving deploy to fail at its own first
+	// step. `version` is not asked: it answers from a binary that has not talked to anything,
+	// while `info` is what exercises the rootless user session and its subuid mapping
+	// (preflight.go).
+	if err := m.Preflight(ctx); err != nil {
 		return err
 	}
-	// The same `<runtime> info` probe every mutating op runs first, so validate
-	// reports what deploy would refuse on rather than passing and leaving deploy to
-	// fail at its own first step. `version` is not a substitute: it answers from a
-	// binary that has not talked to anything, while `info` is what exercises the
-	// rootless user session and its subuid mapping (preflight.go).
-	if err := m.Preflight(ctx); err != nil {
+	if err := m.checkCompose(ctx); err != nil {
 		return err
 	}
 	// fix=false: `validate` promises a run that disturbs nothing, so the linger row
@@ -399,7 +405,7 @@ func (m *Manager) CheckEnv() {
 			cfg.Podman.Rootful, cfg.Podman.QuadletDir)})
 	} else {
 		// The compose command docker.cli and docker.compose make, like the runtime line
-		// above. The module's client checked the keys at load; Reachable (next in Check) is
+		// above. The module's client checked the keys at load; checkCompose (in Check) is
 		// what fails loud if the engine refuses them.
 		rows = append(rows, output.KV{Key: "docker", Value: "compose=" + m.composeLine()})
 	}
@@ -423,26 +429,21 @@ func (m *Manager) CheckEnv() {
 	}
 }
 
-// Reachable probes `<runtime> version` so a missing/stopped engine fails with an
-// actionable error before any deploy step runs. On docker it also probes the
-// configured compose command, since every deploy goes through it and the plugin
-// is a separate install from the engine. Under the Echo runner it only echoes.
-func (m *Manager) Reachable(ctx context.Context) error {
-	// Build the client first so a refused client key reports why it is refused, rather
-	// than being reported as an unreachable runtime.
+// checkCompose probes the configured compose command on docker, since every deploy goes
+// through it and the plugin is a separate install from the engine. It runs after the engine
+// check (Preflight), which has already built and exercised the client. Podman has nothing
+// to ask, and under the Echo runner it only echoes.
+func (m *Manager) checkCompose(ctx context.Context) error {
+	if m.P != config.Docker {
+		return nil
+	}
 	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err
 	}
-	rt := m.Cfg.ContainerProgram(m.P)
-	if _, _, err := cl.Output(ctx, []string{"version"}, containercli.RunOptions{}); err != nil && !m.previewed(err) {
-		return fmt.Errorf("cannot reach the %s runtime %q (is it installed and running?): %w", platformTitle(m.P), rt, err)
-	}
-	if m.P == config.Docker {
-		if _, err := cl.ComposeVersion(ctx); err != nil {
-			return fmt.Errorf("cannot run the compose command %q (install the docker compose plugin, "+
-				"or set docker.compose to standalone for this host's 'docker-compose' binary): %w", m.composeLine(), err)
-		}
+	if _, err := cl.ComposeVersion(ctx); err != nil {
+		return fmt.Errorf("cannot run the compose command %q (install the docker compose plugin, "+
+			"or set docker.compose to standalone for this host's 'docker-compose' binary): %w", m.composeLine(), err)
 	}
 	return nil
 }
@@ -502,13 +503,16 @@ func (m *Manager) checkDNS(ctx context.Context) error {
 
 // --- PrepHost ---------------------------------------------------------------
 
-// PrepHost prepares this host for the broker container: it creates and chowns
-// the data directory, resolves the broker hostname(s), and (HA only) ensures a
-// redundancy PSK exists -- generating one and writing it back into the env file
-// when absent. It ports bash/docker-podman/002-host-prep.sh.
+// PrepHost prepares this host for the broker container: the host ceilings and the podman
+// readiness block (which may repair linger and fs.nr_open), the data directory's creation
+// and ownership, the broker hostname check and the registry login. It ports
+// bash/docker-podman/002-host-prep.sh.
+//
+// Deploy runs it, and only after the redeploy question has been answered: a "no", or a
+// question that could not be asked, leaves the host exactly as it was. It is the first
+// thing that changes the host, so it takes the same engine check as everything else (a
+// no-op once Deploy has made it).
 func (m *Manager) PrepHost(ctx context.Context) error {
-	// Before mkdir/chown and before a generated PSK is written back into the env
-	// file: prep changes host state, so it takes the same probe deploy does.
 	if err := m.Preflight(ctx); err != nil {
 		return err
 	}
@@ -598,9 +602,11 @@ func (m *Manager) registryLogin(ctx context.Context) error {
 // The broker's secret settings are externalized first, since the rendered artifact
 // only references them by name.
 //
-// The order is compare, ask, write. Nothing is written to the host, and nothing is
-// restarted, until the operator has answered for a running service whose artifact or
-// secrets changed; a "no" leaves the host exactly as it was.
+// The order is the engine check, what only reads (the euid, the extraHosts floor, the
+// secrets), the compare, the question, and only then the host preparation (PrepHost) and the
+// writes. Nothing is changed on the host -- not a directory made, not a limit raised, not a
+// login made -- and nothing is restarted, until the operator has answered for a running
+// service whose artifact or secrets changed; a "no" leaves the host exactly as it was.
 func (m *Manager) Deploy(ctx context.Context, role config.Role) error {
 	// Ahead of every write and every mutating call: deployPodman loads values into
 	// podman's store and drops a unit on disk, so an engine that cannot be reached
@@ -867,7 +873,8 @@ func (m *Manager) cancelled() error { return engine.ErrDeclined }
 // restarts the service, and only after the operator has agreed to restart a running one;
 // an unchanged deploy writes nothing and restarts nothing. secrets are the values
 // prepareSecrets resolved, so a certificate that could not be read has already aborted
-// the deploy before anything was touched.
+// the deploy before anything was touched. The host preparation (PrepHost) runs after the
+// answer and before the first write; none of the compare reads what it makes.
 //
 // `daemon-reload` runs only when something was written. `systemctl start` on an active
 // unit is a no-op and a reload never restarts, so a running service picks a change up only
@@ -920,6 +927,11 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 		if !ok {
 			return m.cancelled()
 		}
+	}
+
+	// The question is answered (or there was none to ask): the host may now be changed.
+	if err := m.PrepHost(ctx); err != nil {
+		return err
 	}
 
 	// The unit first, then systemd's own reading of it: a secret created with a podman other
@@ -1012,6 +1024,9 @@ func (m *Manager) checkUnitProgram(ctx context.Context, outcome string) error {
 // about whether the container exists, and reading that silence as "not running" would let
 // a transient engine failure skip the question for a LIVE broker. containerRunningKnown is
 // read directly so an unanswered probe stops here instead of guessing either way.
+//
+// The host preparation (PrepHost) runs after the answer and before `up`; none of the compare
+// reads what it makes.
 func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) error {
 	cl, err := m.engineClient(ctx)
 	if err != nil {
@@ -1045,6 +1060,10 @@ func (m *Manager) deployDocker(ctx context.Context, id config.NodeIdentity) erro
 		if !ok {
 			return m.cancelled()
 		}
+	}
+	// The question is answered (or there was none to ask): the host may now be changed.
+	if err := m.PrepHost(ctx); err != nil {
+		return err
 	}
 	recreate := running && !changed && m.RestartApproved
 	if recreate {
@@ -1439,6 +1458,9 @@ func printableRow(r containercli.Row) []string {
 // detail adds each container's mounts and any secrets it carries -- the static
 // makeup behind the running row.
 func (m *Manager) StatusAll(ctx context.Context, detail bool) error {
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	r := m.report()
 	cl, err := m.engineClient(ctx)
 	if err != nil {
@@ -1529,6 +1551,9 @@ func solaceRows(s *output.Sink, listed []containercli.Row) []string {
 // answered whether the container exists, so the command has reported something
 // useful and must not exit non-zero because the extra detail was unavailable.
 func (m *Manager) Status(ctx context.Context) error {
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	if m.P == config.Podman {
 		// The unit is podman's half of "is it up": a quadlet container that systemd
 		// never started has no engine-side row to find.
@@ -1586,6 +1611,9 @@ func (m *Manager) statusDetail(ctx context.Context) error {
 // listing does not. Podman additionally shows the installed unit definition, which
 // answers "what did we actually deploy" -- the summary is already in Status.
 func (m *Manager) Describe(ctx context.Context) error {
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	if m.P == config.Podman {
 		svc := m.name() + ".service"
 		sc, err := m.systemdClient(ctx)
@@ -1617,6 +1645,9 @@ func (m *Manager) Logs(ctx context.Context, o runner.LogOptions) error {
 	if o.Previous {
 		return containercli.NoPrevious(containercli.Engine(m.P))
 	}
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	return m.engineDo(ctx, func(c *containercli.Client) (runner.Result, error) { return c.Logs(ctx, m.name(), o) })
 }
 
@@ -1626,6 +1657,9 @@ func (m *Manager) Logs(ctx context.Context, o runner.LogOptions) error {
 func (m *Manager) CopyFrom(ctx context.Context, files []string) error {
 	if len(files) == 0 {
 		return fmt.Errorf("no files specified to copy from the broker")
+	}
+	if err := m.Preflight(ctx); err != nil {
+		return err
 	}
 	t := m.transport()
 	return m.copyEach(files, func(f string) error {
@@ -1673,6 +1707,9 @@ func (m *Manager) CopyInto(ctx context.Context, files []string, destDir string) 
 	if destDir == "" {
 		destDir = "."
 	}
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	t := m.transport()
 	return m.copyEach(files, func(f string) error {
 		m.logf("copying %s into container %s:%s", f, m.name(), destDir)
@@ -1692,6 +1729,9 @@ func (m *Manager) Shell(ctx context.Context) error { return m.session(ctx, "bash
 
 // session attaches this terminal to argv inside the container: `exec -i -t <name> argv`.
 func (m *Manager) session(ctx context.Context, argv ...string) error {
+	if err := m.Preflight(ctx); err != nil {
+		return err
+	}
 	cl, err := m.engineClient(ctx)
 	if err != nil {
 		return err

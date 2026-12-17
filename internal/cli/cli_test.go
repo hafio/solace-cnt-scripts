@@ -950,8 +950,8 @@ func TestCtrWiredDryRun(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"docker check deploy", []string{"validate", "--platform", "docker"}, "+ docker version"},
-		{"podman check deploy", []string{"validate", "--platform", "podman"}, "+ podman version"},
+		{"docker check deploy", []string{"validate", "--platform", "docker"}, "+ docker info"},
+		{"podman check deploy", []string{"validate", "--platform", "podman"}, "+ podman info"},
 		{"docker status broker", []string{"broker", "status", "--platform", "docker"}, "+ docker ps"},
 		{"podman status broker", []string{"broker", "status", "--platform", "podman"}, "+ podman ps"},
 		{"docker copy from", []string{"broker", "copy", "from", "a.log", "--platform", "docker"}, "+ docker cp"},
@@ -2281,9 +2281,9 @@ func isDeletePod(c opCall) bool {
 // TLS Secret, which a running pod does not re-read and the operator does not roll out,
 // so a Kubernetes deploy takes the consent a container deploy does. The live Secret's
 // digest decides whether anything changed; the pods decide whether anything runs.
-// Renewed and running restarts every pod in RestartOrder on --restart or a yes, and
-// leaves them running without a terminal; unchanged, or nothing running, restarts
-// nothing even under --restart.
+// Renewed and running restarts every pod in RestartOrder on --restart, --no-prompt or a
+// yes, and leaves them running without a terminal and without either flag; unchanged, or
+// nothing running, restarts nothing even under --restart.
 func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 	stale := strings.Repeat("0", 64)
 	for _, tc := range []struct {
@@ -2291,15 +2291,19 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 		live        func(current string) string
 		pods        bool
 		restart     bool
+		noPrompt    bool
 		answer      string
 		wantRestart bool
 	}{
-		{"renewed, running, --restart", func(string) string { return stale }, true, true, "", true},
-		{"renewed, running, answered yes", func(string) string { return stale }, true, false, "y\n", true},
-		{"renewed, running, answered no", func(string) string { return stale }, true, false, "n\n", false},
-		{"renewed, running, no terminal", func(string) string { return stale }, true, false, "", false},
-		{"renewed, nothing running", func(string) string { return stale }, false, true, "", false},
-		{"unchanged, running, --restart", func(cur string) string { return cur }, true, true, "", false},
+		{"renewed, running, --restart", func(string) string { return stale }, true, true, false, "", true},
+		{"renewed, running, --no-prompt", func(string) string { return stale }, true, false, true, "", true},
+		{"renewed, running, answered yes", func(string) string { return stale }, true, false, false, "y\n", true},
+		{"renewed, running, answered no", func(string) string { return stale }, true, false, false, "n\n", false},
+		{"renewed, running, no terminal", func(string) string { return stale }, true, false, false, "", false},
+		{"renewed, nothing running, --no-prompt", func(string) string { return stale }, false, false, true, "", false},
+		{"renewed, nothing running", func(string) string { return stale }, false, true, false, "", false},
+		{"unchanged, running, --restart", func(cur string) string { return cur }, true, true, false, "", false},
+		{"unchanged, running, --no-prompt", func(cur string) string { return cur }, true, false, true, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeK8sTLSEnv(t, "true")
@@ -2316,7 +2320,7 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 				}
 				return k8sDeployAllOutputHook(c)
 			}}
-			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, restart: tc.restart,
+			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, restart: tc.restart, noPrompt: tc.noPrompt,
 				Interactive: func() bool { return tc.answer != "" }, PromptIn: strings.NewReader(tc.answer)}
 			var err error
 			captureStdout(t, func() { err = opK8sDeploy(a) })
@@ -3924,6 +3928,19 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 	return a, m, rr
 }
 
+// hostPrepCall is the first recorded call that is part of the host preparation of a deploy
+// (mkdir, chmod, chown, podman unshare, loginctl enable-linger, a registry login), or "" when
+// there is none: what a refused redeploy question must not have run.
+func hostPrepCall(rr *opRunner) string {
+	for _, c := range rr.calls {
+		if c.name == "mkdir" || c.name == "chmod" || c.name == "chown" ||
+			opArgvMatch(c, "unshare") || opArgvMatch(c, "enable-linger") || slices.Contains(c.args, "login") {
+			return c.name + " " + strings.Join(c.args, " ")
+		}
+	}
+	return ""
+}
+
 // TestCtrRedeployGate is the redeploy rule through the CLI's own wiring, on both
 // platforms: a deploy that would restart or recreate a running broker because something
 // changed (1) with no terminal and no flag fails, exit 1, naming --no-prompt, and changes
@@ -3962,6 +3979,9 @@ func TestCtrRedeployGate(t *testing.T) {
 			if applied(rr, p) || ran(rr, "create") || ran(rr, "daemon-reload") {
 				t.Errorf("a refused question must change nothing:\n%s", rr.dump())
 			}
+			if line := hostPrepCall(rr); line != "" {
+				t.Errorf("a refused question must leave the host unprepared, but %s ran:\n%s", line, rr.dump())
+			}
 			if _, statErr := os.Stat(filepath.Join(m.Cfg.Podman.QuadletDir, m.Cfg.ContainerBlock(p).Name+".container")); statErr == nil {
 				t.Error("a refused question must not write the unit")
 			}
@@ -3989,6 +4009,9 @@ func TestCtrRedeployGate(t *testing.T) {
 			}
 			if applied(rr, p) || ran(rr, "create") || ran(rr, "daemon-reload") {
 				t.Errorf("a \"no\" must change nothing:\n%s", rr.dump())
+			}
+			if line := hostPrepCall(rr); line != "" {
+				t.Errorf("a \"no\" must leave the host unprepared, but %s ran:\n%s", line, rr.dump())
 			}
 		})
 		t.Run(string(p)+" a yes at the terminal applies", func(t *testing.T) {
@@ -4047,24 +4070,43 @@ func TestCtrDeployEchoesTheProjectDirectory(t *testing.T) {
 	}
 }
 
-// TestDeployNoPromptIsRegisteredOnContainersOnly: --no-prompt answers the redeploy question,
-// which only docker and podman ask, so Kubernetes refuses it by name instead of accepting
-// and ignoring it. (Kubernetes asks one question on deploy, about a renewed certificate,
-// answered by --restart or a terminal.)
-func TestDeployNoPromptIsRegisteredOnContainersOnly(t *testing.T) {
+// TestDeployNoPromptIsRegisteredOnEveryPlatform: --no-prompt answers the redeploy question
+// on docker and podman and the restart for a renewed certificate on Kubernetes, so the
+// command takes it on every platform and its usage is not scoped to one.
+func TestDeployNoPromptIsRegisteredOnEveryPlatform(t *testing.T) {
 	cmd := findCmd(t, newRootCmd(&App{}), "broker", "deploy")
 	f := cmd.Flags().Lookup("no-prompt")
 	if f == nil {
 		t.Fatal("broker deploy has no --no-prompt")
 	}
-	if !strings.Contains(f.Usage, "docker/podman only") {
-		t.Errorf("--no-prompt usage = %q, want it scoped to docker/podman", f.Usage)
+	if strings.Contains(f.Usage, "only)") {
+		t.Errorf("--no-prompt usage = %q, want it not scoped to a platform", f.Usage)
 	}
 	path := writePlatformEnv(t, config.K8s, config.Docker, config.Podman)
-	_, err := runRootWith(t, []string{"broker", "deploy", "--no-prompt", "--platform", string(config.K8s), "--env", path},
-		func(a *App) { a.Interactive = func() bool { return false }; echoRunner(a) })
-	if err == nil || !strings.Contains(err.Error(), "--no-prompt") {
-		t.Errorf("--no-prompt on kubernetes deploy err = %v, want it refused by name", err)
+	for _, p := range []config.Platform{config.K8s, config.Docker, config.Podman} {
+		_, err := runRootWith(t, []string{"broker", "deploy", "--no-prompt", "--platform", string(p), "--env", path},
+			func(a *App) { a.Interactive = func() bool { return false }; echoRunner(a) })
+		if err != nil {
+			t.Errorf("--no-prompt on %s deploy err = %v, want it accepted", p, err)
+		}
+	}
+}
+
+// TestAssertLeaderNoPromptIsAcceptedAndIgnoredOnKubernetes: the flag is the silencer of the
+// backup-host question on docker and podman; Kubernetes asks nothing there, and takes the
+// flag as every command that takes it does -- it changes nothing.
+func TestAssertLeaderNoPromptIsAcceptedAndIgnoredOnKubernetes(t *testing.T) {
+	path := writePlatformEnv(t, config.K8s, config.Docker, config.Podman)
+	run := func(extra ...string) string {
+		out, err := runRootWith(t, append([]string{"broker", "perform", "assert-leader", "--platform", "kubernetes",
+			"--env", path}, extra...), func(a *App) { a.Interactive = func() bool { return false }; echoRunner(a) })
+		if err != nil {
+			t.Fatalf("assert-leader %v err = %v, want nil", extra, err)
+		}
+		return out
+	}
+	if without, with := run(), run("--no-prompt"); without != with {
+		t.Errorf("--no-prompt changed what assert-leader does on kubernetes:\n--- without\n%s\n--- with\n%s", without, with)
 	}
 }
 

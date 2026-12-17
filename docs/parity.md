@@ -37,9 +37,10 @@ Both tools follow every rule in this section today.
    `internal/k8s/preflight.go`.
 
 3. **The engine is checked first.** `<engine> info` runs before any other docker or podman
-   command. A failure reports a platform hint, such as a stopped daemon or a missing rootless
-   socket, in one message both tools take from the shared `containercli`. `solmq-conn-util`:
-   `internal/runner/runner.go` (`Preflight`). `solace-util`: `internal/container/preflight.go`.
+   command, on every run that uses one. A failure shows the engine's own lines, then a platform
+   hint, such as a stopped daemon or a missing rootless socket, in one message both tools take
+   from the shared `containercli`. `solmq-conn-util`: `cmd/solmq-conn-util/main.go`
+   (`preflight`). `solace-util`: `internal/container/preflight.go`.
 
 4. **Podman units are driven through systemd.** After the unit file is written the tool runs
    `systemctl [--user] daemon-reload`, then `start`, `stop` or `restart <service>`. The
@@ -68,8 +69,9 @@ Both tools follow every rule in this section today.
 7. **Inspect output is decoded the same way.** Both tools ask `container inspect` and decode
    the answer with the shared `inspect` package. The leading slash is stripped from `Name`.
    Health comes from `State.Health` or, on older podman, `State.Healthcheck`. On podman the
-   restart count comes from systemd, not from the engine. Engine text is printed without its
-   control characters. `solmq-conn-util`: `internal/statusreport/parse.go`. `solace-util`:
+   restart count of the deployment's own unit comes from systemd, not from the engine; when
+   systemd cannot answer, no count is shown. Engine text is printed without its control
+   characters. `solmq-conn-util`: `internal/statusreport/parse.go`. `solace-util`:
    `internal/container/inspect.go`.
 
 8. **Containers are listed, then filtered in Go.** `<engine> ps --all --no-trunc --format` with
@@ -127,7 +129,7 @@ Both tools follow every rule in this section today.
     | A watch or a log follow ended by Ctrl-C | 0 |
     | No command was given | 2 |
     | An unknown command, flag or value; a wrong number of arguments; `help` for an unknown command | 2 |
-    | A flag that has no effect on this command or platform | 2 |
+    | A flag that has no effect on this command or platform, except `--no-prompt`, which is accepted and ignored where nothing is asked | 2 |
     | The env file is missing, unreadable or invalid, or a file or variable it names is | 2 |
     | Any other input file is unreadable or wrong | 2 |
     | The platform cannot be chosen: several sections, no `--platform`, no terminal | 2 |
@@ -255,7 +257,10 @@ compose child receives, so compose recreates exactly when one of them changed. O
 secret's stored value and the unit on disk are compared with the new ones; only a change is
 written, and only a change restarts an active unit. When a running service would be recreated
 or restarted, the tool asks before writing anything. A "no" changes nothing. `--no-prompt`
-approves, and without a terminal the deploy fails with exit 1 naming it.
+approves, and without a terminal the deploy fails with exit 1 naming it. On Kubernetes
+`solace-util` asks one question, the restart that a renewed server certificate needs;
+`--no-prompt` and `--restart` approve it, and without a terminal the broker is left running with
+a warning.
 
 **Namespace gate.** The gate is the union of both tools' checks: what neither tool counts is
 not counted, and what either tool asked before deleting is asked. It is a convenience, so

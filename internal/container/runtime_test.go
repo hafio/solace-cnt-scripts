@@ -46,7 +46,7 @@ func TestCtrExecutorRefusesAClientKeyTheModuleRefuses(t *testing.T) {
 			return mgrOver(rr, cfg).Logs(context.Background(), runner.LogOptions{})
 		}},
 		{"output", func(cfg *config.Config, rr *capRunner) error {
-			return mgrOver(rr, cfg).Reachable(context.Background())
+			return mgrOver(rr, cfg).checkCompose(context.Background())
 		}},
 		{"compose", func(cfg *config.Config, rr *capRunner) error {
 			return mgrOver(rr, cfg).deleteDocker(context.Background())
@@ -140,20 +140,29 @@ func withContext(rest ...string) []string {
 	return append([]string{"--context=lima-vm"}, rest...)
 }
 
-// TestManagerReachableProbesRuntimeThenCompose: on docker both the engine and the
-// compose command are probed, and the compose plugin's command line derives from the
+// TestManagerCheckProbesInfoThenCompose: on docker the engine check is `info` and the compose
+// command is probed after it, and the compose plugin's command line derives from the
 // runtime's -- a docker.context must yield `docker --context <name> compose`, not a
-// bare `docker compose` that would reach another engine.
-func TestManagerReachableProbesRuntimeThenCompose(t *testing.T) {
+// bare `docker compose` that would reach another engine. `version` is not asked.
+func TestManagerCheckProbesInfoThenCompose(t *testing.T) {
 	m, rr, _ := newCapMgr(contextCtrCfg(), config.Docker)
-	if err := m.Reachable(context.Background()); err != nil {
-		t.Fatalf("Reachable: %v", err)
+	if err := m.Preflight(context.Background()); err != nil {
+		t.Fatalf("Preflight: %v", err)
 	}
-	if !hasCall(rr, "docker", withContext("version")) {
-		t.Errorf("Reachable should probe the engine with the context:\n%+v", rr.calls)
+	if err := m.checkCompose(context.Background()); err != nil {
+		t.Fatalf("checkCompose: %v", err)
 	}
-	if !hasCall(rr, "docker", withContext("compose", "version")) {
-		t.Errorf("Reachable should probe compose with the context:\n%+v", rr.calls)
+	if len(rr.calls) != 2 {
+		t.Fatalf("calls = %+v, want the engine check then the compose check", rr.calls)
+	}
+	if !eqArgs(rr.calls[0].args, withContext("info")) {
+		t.Errorf("the engine check should be `info` with the context:\n%+v", rr.calls)
+	}
+	if !eqArgs(rr.calls[1].args, withContext("compose", "version")) {
+		t.Errorf("checkCompose should probe compose with the context:\n%+v", rr.calls)
+	}
+	if hasCall(rr, "docker", withContext("version")) {
+		t.Errorf("the runtime's `version` is no longer asked:\n%+v", rr.calls)
 	}
 }
 
@@ -174,11 +183,10 @@ func TestManagerHonoursRuntime(t *testing.T) {
 			wantArgs:   withContext("logs", "solace"),
 		},
 		{
-			// Reachable probes the engine then the compose command, so the compose
-			// probe is the last call; the engine probe is asserted separately in
-			// TestManagerReachableProbesRuntimeThenCompose.
+			// The compose probe is the last call of Check; the engine check before it is
+			// asserted separately in TestManagerCheckProbesInfoThenCompose.
 			name:       "output",
-			call:       func(m *Manager) error { return m.Reachable(context.Background()) },
+			call:       func(m *Manager) error { return m.checkCompose(context.Background()) },
 			wantMethod: "Output",
 			wantArgs:   withContext("compose", "version"),
 		},

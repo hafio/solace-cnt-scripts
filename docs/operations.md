@@ -81,7 +81,11 @@ together under the header, and a refresh cut short by Ctrl-C draws nothing.
 Every command that writes a file or changes remote state runs one cheap **read-only** probe
 first, using the same command the real work will use. On Kubernetes the probes ask about
 **writes only**: a read is made, never probed as a requirement, and a refused read becomes a
-warning (see [Permissions](#permissions)).
+warning (see [Permissions](#permissions)). On Docker and Podman `<runtime> info` is the first
+call of **every** command that reaches the engine -- `validate`, `status`, `logs`, `cli`,
+`shell`, `describe`, the copies and the `configure` and `perform` commands included -- and it
+is asked once per command, once per refresh under `--watch`, before anything is asked or
+written.
 
 | Platform | Probe | Answers |
 | --- | --- | --- |
@@ -129,7 +133,7 @@ bound only inside the broker namespace can deploy, report on and remove its brok
 | `broker remove` | `delete` on the broker resource, on the Secrets this env file owns and, with `--delete-data`, on PVCs -- all asked before the first delete | listing what is left in the namespace; `delete` on `namespaces/<ns>` (asked in the namespace itself), probed after the broker is gone and before the question, and only when `--no-prompt --delete-namespace` or a terminal can answer -- a refusal, a decline, a wrong name, no terminal or a failed delete keeps the namespace with a warning, and the removal itself succeeds |
 | `broker cli`, `shell`, `copy`, `configure`, `perform` | `create` on `pods/exec`, `get` on pods; `get` on Secrets where the admin password is read back; `configure server-certs` also `get` and `patch` on the TLS Secret | -- |
 | `broker logs` | `get` on pods and `pods/log` | -- |
-| `broker start`, `stop`, `restart` | scaling the StatefulSets (`statefulsets/scale`, start and stop), `delete` on pods (restart) | `get` and `watch` on StatefulSets to follow the rollout; a refused wait warns that the change was applied and the step succeeds (a timeout still fails) |
+| `broker start`, `stop`, `restart` | `patch` on `statefulsets/scale` (start and stop), `delete` on pods (restart) -- each asked once, before the first change (and after the restart question) | `get` and `watch` on StatefulSets to follow the rollout; a refused wait warns that the change was applied and the step succeeds (a timeout still fails) |
 | `operator status` | -- | `get` on Deployments in the operator namespace (else a `[skip]` row) |
 | `operator deploy`, `remove` | Cluster-wide: CRDs (`remove` only with `--delete-crd`, which also reads the broker resource in every namespace before the first delete -- a read, not probed; a refusal stops the removal there with nothing deleted), ClusterRoles and ClusterRoleBindings; in the operator namespace: ServiceAccounts, Roles, RoleBindings, Deployments, and the image-pull Secret when credentials are set | Deployments listed cluster-wide (else the operator namespace is read by name) |
 
@@ -210,7 +214,7 @@ of them at runtime**:
 
 Why nothing enforces them: `version` reports this tool's own build, the preflight probes
 reachability and one permission, and `validate` proves only that the runtime answers
-`version`. Parsing an engine's version string is its own class of problem, so the floors are
+`info`. Parsing an engine's version string is its own class of problem, so the floors are
 documented rather than gated. The one version the deploy does read is podman's own, to choose
 between `secret create --replace` and remove-then-create ([Podman secret flags](#podman-secret-flags)).
 The consequence worth knowing is that a floor failure is loud on
@@ -452,12 +456,12 @@ or run `redundancy revert-activity` in the backup's CLI; on a standby backup, ru
 node that holds activity instead. It never moves activity, never waits and
 never reaches the mate, so it needs no SEMP and no `redundancy.backup.addr`; this is a change
 from earlier releases, which reverted the backup first and waited for the primary. On
-Kubernetes it always acts on the primary pod and asks nothing, so `--pod` and `--no-prompt`
-are refused there. On docker/podman it acts on this host's broker, with the role detected as
-for `broker deploy`: a host that is -- or, despite `--pod`, looks like -- the backup is asked
-before it asserts, once its read has shown it holds activity (a standby backup fails without
-a question); `--no-prompt` answers yes, and declining asserts nothing and exits 0. The
-monitor is refused as an invalid operation before anything is read. `semp-login-check`
+Kubernetes it always acts on the primary pod and asks nothing, so `--pod` is refused there
+and `--no-prompt` is accepted and ignored. On docker/podman it acts on this host's broker,
+with the role detected as for `broker deploy`: a host that is -- or, despite `--pod`, looks
+like -- the backup is asked before it asserts, once its read has shown it holds activity (a
+standby backup fails without a question); `--no-prompt` answers yes, and declining asserts
+nothing and exits 0. The monitor is refused as an invalid operation before anything is read. `semp-login-check`
 passes credentials on stdin as a curl config file so the password never reaches an argv,
 process list or log, and a failed login is reported as a failure of the login itself -- the
 request was made and answered, and the answer was no. On Kubernetes without `semp.adminPass`
@@ -955,11 +959,16 @@ does not turn it off again.
 
 ### Re-deploying is safe and explicit
 
-`broker deploy` on Docker and Podman works in the order **compare, ask, write**. It works
-out what would change before it writes or restarts anything: what is deployed is compared
+`broker deploy` on Docker and Podman works in the order **engine check, read, compare, ask,
+prepare the host, write**. It works out what would change before it writes or restarts
+anything: what is deployed is compared
 with what this env file would deploy, and only a **running** broker that would be restarted
 or recreated for a change is asked about. A "no" leaves the host exactly as it was -- no
-file written, no secret stored, no container touched -- so the next deploy asks again.
+file written, no secret stored, no container touched -- so the next deploy asks again. The
+host preparation (the host limits and, on podman, the readiness block with its repairs, the
+data directory's `mkdir`, `chmod` and `chown`, the DNS check and the registry login) comes
+after the answer, so a "no", or a run with no terminal and no flag, makes none of those
+changes either.
 
 What is compared, and how the platform acts on it:
 
@@ -1444,6 +1453,12 @@ asked, so **pass `--no-prompt`** there, and in every unattended run: CI, cron, a
 least-privilege decision no flag makes for you, so that question needs a terminal; without one,
 or when the input ends unanswered, the deploy fails and names the env-file setting that selects
 the watched namespaces instead, `kubernetes.operator.watchNamespaces`.
+
+`broker deploy` takes it on Kubernetes too: it answers yes to the one question a deploy asks
+there, the restart for a renewed server certificate, exactly as `--restart` does. With neither
+and no terminal the broker is left running with two warnings. `broker perform assert-leader`
+accepts it on Kubernetes and ignores it, since nothing there is asked. Alone it never deletes a
+namespace or data, and never approves the operator watching more namespaces.
 
 On Kubernetes, deleting a pod is graceful, not abrupt: it sends SIGTERM and honours
 `terminationGracePeriodSeconds`, and only `--force --grace-period=0` would kill outright --
@@ -2103,7 +2118,7 @@ secrets whose stored value differs, which it finds by reading each back with `po
 inspect --showsecret` (4.7 and later; below that every secret is rewritten); it mounts them into the
 container (`type=mount`), none of which the oldest podman builds support. The symptom is an
 unknown-flag or unknown-directive error at deploy time, because `validate` proves only that the
-runtime answers `version`. See [Version floors](#version-floors) for the floors. The version is
+runtime answers `info`. See [Version floors](#version-floors) for the floors. The version is
 asked once per deploy, from stdout alone, and a preview (the Echo runner) never asks and shows the
 remove-then-create pair. `broker remove` removes each secret with its own `secret rm --ignore`.
 

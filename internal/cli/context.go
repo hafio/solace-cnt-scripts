@@ -59,6 +59,10 @@ type App struct {
 	// at an artifact before applying it.
 	NewRunner func(a *App) runner.Runner
 
+	// engineChecked is set by engineUp once `<runtime> info` has answered for this command
+	// (docker/podman), and carried to the Manager the command builds (ctrManager).
+	engineChecked bool
+
 	// Command-local flag scratch space. Only one command runs per invocation,
 	// so sharing these on the app context is safe.
 	deleteLayer bool     // remove --delete-data / --delete-crd (take the retained layer too)

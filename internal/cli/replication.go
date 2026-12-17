@@ -335,6 +335,9 @@ func opK8sConfigureReplication(a *App) error {
 }
 
 func opCtrConfigureReplication(a *App) error {
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	return opConfigureReplication(a, ctrOps(a), config.Primary)
 }
 
@@ -347,5 +350,8 @@ func opK8sPerformReplication(a *App) error {
 }
 
 func opCtrPerformReplication(a *App) error {
+	if err := engineUp(a); err != nil {
+		return err
+	}
 	return opPerformReplication(a, ctrOps(a), config.Primary, mateChannel)
 }

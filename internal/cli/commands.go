@@ -121,8 +121,9 @@ func newBrokerValidateCmd(app *App) *cobra.Command {
 
 const brokerDeployLong = "Applies every prerequisite -- namespace, secrets, TLS -- then the broker, and is\n" +
 	"safe to re-run. A running broker is restarted for a change only on consent, or\n" +
-	"with --restart (docker/podman also take --no-prompt, which approves; with no\n" +
-	"terminal and no --no-prompt the deploy fails before it changes anything).\n" +
+	"with --restart or --no-prompt, which approve. On docker/podman, with no terminal\n" +
+	"and no --no-prompt the deploy fails before it changes anything; on Kubernetes\n" +
+	"the broker is then left running with a warning.\n" +
 	"Kubernetes readiness is not waited on; `broker status` watches it."
 
 func newBrokerDeployCmd(app *App) *cobra.Command {
@@ -143,11 +144,10 @@ func newBrokerDeployCmd(app *App) *cobra.Command {
 	// Every platform: on Kubernetes a renewed certificate is the one change the operator
 	// does not roll out itself (opK8sDeploy).
 	addRestartFlag(c, app)
-	// Docker/podman only: the answer to the redeploy question. On Kubernetes the operator
+	// Every platform: the answer to the redeploy question. On Kubernetes the operator
 	// rolls a changed CR itself, and the one question a deploy asks there (a renewed
-	// certificate) is answered by --restart or a terminal.
+	// certificate) is answered by --restart, --no-prompt or a terminal.
 	addRemoveFlags(c, app, nil)
-	flagOnlyOn(c, "no-prompt", config.Docker, config.Podman)
 	return c
 }
 
@@ -549,11 +549,10 @@ func newPerformAssertLeaderCmd(app *App) *cobra.Command {
 	c := withLong(rolePositionalTeachesPod(dispatchLeaf(app, "assert-leader",
 		"Assert the config-sync leader (HA only)",
 		platformOps(opK8sConfigLeader, opCtrConfigLeader))), performAssertLeaderLong)
-	// The silencer for the backup-host question, scoped like --pod: Kubernetes always acts
-	// on the primary pod and asks nothing, and an accepted-and-ignored flag there would be
-	// worse than a refused one. flagOnlyOn needs the flag declared first.
+	// The silencer for the backup-host question. Kubernetes always acts on the primary pod
+	// and asks nothing, so there it is accepted and ignored, as a command that takes the flag
+	// takes it on every platform.
 	addRemoveFlags(c, app, nil)
-	flagOnlyOn(c, "no-prompt", config.Docker, config.Podman)
 	addPodFlag(c, app, config.Docker, config.Podman)
 	return c
 }

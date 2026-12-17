@@ -577,8 +577,9 @@ Deploy the broker and its prerequisites
 
 Applies every prerequisite -- namespace, secrets, TLS -- then the broker, and is
 safe to re-run. A running broker is restarted for a change only on consent, or
-with --restart (docker/podman also take --no-prompt, which approves; with no
-terminal and no --no-prompt the deploy fails before it changes anything).
+with --restart or --no-prompt, which approve. On docker/podman, with no terminal
+and no --no-prompt the deploy fails before it changes anything; on Kubernetes
+the broker is then left running with a warning.
 Kubernetes readiness is not waited on; `broker status` watches it.
 
 ```
@@ -591,9 +592,9 @@ Reads the whole env file and runs the full check. Every other command needs only
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask (docker/podman only) |
+| `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
-| `--restart` | `false` | restart or recreate an already-running broker without asking, for a changed artifact, secret or server certificate and also for an unchanged one (otherwise docker/podman ask, and fail with no terminal unless --no-prompt is given; Kubernetes asks only about a renewed certificate) |
+| `--restart` | `false` | restart or recreate an already-running broker without asking, for a changed artifact, secret or server certificate and also for an unchanged one (otherwise docker/podman ask, and fail with no terminal unless --no-prompt is given; Kubernetes asks only about a renewed certificate, and leaves the broker running with a warning when it cannot ask) |
 
 
 ### solace-util broker generate
@@ -687,7 +688,7 @@ solace-util broker perform assert-leader [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask (docker/podman only) |
+| `--no-prompt` | `false` | do not ask: answer yes to every question this command would ask |
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (docker/podman only) |
 
 

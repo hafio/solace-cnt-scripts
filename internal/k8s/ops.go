@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/config"
@@ -119,7 +120,19 @@ func (c *Cluster) CopyInto(ctx context.Context, role config.Role, files []string
 // the operator updates the template and then waits for a human, so without this
 // there was no in-tool way to finish an upgrade. --ignore-not-found makes a repeat
 // call harmless, and the readiness wait is bounded like ReplicasStart's.
+//
+// It asks `delete` on pods once, before the delete (the read and the rollout wait are not
+// asked about); RestartRolling asks once for all of its pods.
 func (c *Cluster) RestartPod(ctx context.Context, role config.Role) error {
+	if err := c.Preflight(ctx, "delete", "pods"); err != nil {
+		return err
+	}
+	return c.restartPod(ctx, role)
+}
+
+// restartPod is RestartPod after the permission question, so a rolling restart asks it
+// once instead of once per pod.
+func (c *Cluster) restartPod(ctx context.Context, role config.Role) error {
 	pod := podName(c.Cfg, role)
 	c.logf("deleting pod %s so the statefulset recreates it", pod)
 	if err := c.deleteNamed(ctx, "pod", pod); err != nil {
@@ -153,6 +166,12 @@ func (c *Cluster) waitRollout(ctx context.Context, kind, name, ns string) error 
 		return nil
 	}
 	return err
+}
+
+// scaleProbe is the permission `kubectl scale` needs on a StatefulSet: patch on its scale
+// subresource.
+func scaleProbe() rbac.Probe {
+	return rbac.Probe{Verb: "patch", Resource: "statefulsets", Subresource: "scale"}
 }
 
 // scale sets a StatefulSet of the broker namespace to replicas.
@@ -197,17 +216,26 @@ func (c *Cluster) program() string {
 }
 
 // RestartRolling restarts every broker pod in RestartOrder, stopping at the first
-// failure so a broken restart never cascades into the next role.
+// failure so a broken restart never cascades into the next role. `delete` on pods is asked
+// once, before the first delete.
 func (c *Cluster) RestartRolling(ctx context.Context) error {
+	if err := c.Preflight(ctx, "delete", "pods"); err != nil {
+		return err
+	}
 	for _, role := range RestartOrder(c.Cfg) {
-		if err := c.RestartPod(ctx, role); err != nil {
+		if err := c.restartPod(ctx, role); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// ReplicasStart scales every broker StatefulSet up to one replica and waits for each. It asks
+// `patch` on statefulsets/scale (what `kubectl scale` sends) once, before the first scale.
 func (c *Cluster) ReplicasStart(ctx context.Context) error {
+	if err := c.PreflightAll(ctx, scaleProbe()); err != nil {
+		return err
+	}
 	for _, role := range HARoles(c.Cfg) {
 		sts := stsName(c.Cfg, role)
 		c.logf("scaling %s up to 1 replica", sts)
@@ -224,8 +252,12 @@ func (c *Cluster) ReplicasStart(ctx context.Context) error {
 
 // ReplicasStop scales every broker StatefulSet down to zero replicas, porting
 // replicas-stop-broker.sh:23-26. The bash script's y/n confirmation lives in the CLI
-// layer; here the decision to stop has already been made.
+// layer; here the decision to stop has already been made. It asks the same permission
+// question as ReplicasStart, once, before the first scale.
 func (c *Cluster) ReplicasStop(ctx context.Context) error {
+	if err := c.PreflightAll(ctx, scaleProbe()); err != nil {
+		return err
+	}
 	for _, role := range HARoles(c.Cfg) {
 		sts := stsName(c.Cfg, role)
 		c.logf("scaling %s down to 0 replicas", sts)

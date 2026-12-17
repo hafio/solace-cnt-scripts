@@ -66,7 +66,7 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-99 test files, 1808 test functions. One of those is not a test: `TestMain` in
+100 test files, 1819 test functions. One of those is not a test: `TestMain` in
 `internal/cli`, which points `os.Stdin` at an already-closed pipe for the whole package.
 That pipe is not a terminal under `confirm.StdinIsTerminal`, so a test that reaches a confirm
 helper without injecting `App.Interactive` gets the "pass --no-prompt instead" error at once
@@ -76,17 +76,17 @@ own tests carry the os/exec helper-process shim.
 
 | Package | Files | Tests |
 | --- | --- | --- |
-| internal/k8s | 19 | 325 |
+| internal/k8s | 19 | 326 |
 | internal/broker | 24 | 510 |
-| internal/cli | 15 | 291 |
+| internal/cli | 16 | 297 |
 | internal/config | 19 | 276 |
-| internal/container | 12 | 245 |
+| internal/container | 12 | 249 |
 | internal/convert | 1 | 51 |
 | internal/render | 5 | 77 |
 | internal/engine | 2 | 12 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **99** | **1808** |
+| **Total** | **100** | **1819** |
 
 
 ## Coverage
@@ -94,6 +94,13 @@ own tests carry the os/exec helper-process shim.
 Last recorded run, from `scripts/logs/cov.log` (2026-11-11), total **97.7%**. Re-run `cov`
 after any change; these figures go stale the moment tests move, and the previous total is
 the floor the next run has to hold.
+
+**The follow-up to step 4, measured at 98.1%, the new floor.** The engine check before every
+docker and podman command, the permission probes of `broker start`, `stop` and `restart`, the
+redeploy question before the host preparation, and `--no-prompt` on every platform. The first
+`cov` read 97.9%: the refused engine check of seven commands and a failed host preparation had no
+test. Rows in `TestAContainerBrokerCommandStopsWhenTheEngineDoesNotAnswer` and
+`TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite` cover them.
 
 **Step 4 of the adoption round, measured at 98.0%, unchanged: printing and exit codes.**
 `internal/output` left with its 16 tests, since the shared module's `output` prints every line.
@@ -979,7 +986,7 @@ without a live broker;
 fixtures stand in for a captured `show current-config` transcript; and
 `exportconfigReadCounter` wraps `App.PromptIn` to prove a confirmation prompt was never
 actually read, not merely that the command did not block.
-275 tests across 14 files.
+281 tests across 15 files.
 
 Because the platform is a flag rather than the first word of a command, the
 invocations here name it explicitly (`--platform docker`) rather than relying on
@@ -1069,14 +1076,15 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestPromptSeamsBeatStdin` | an App carrying `Interactive`/`PromptIn` never touches `os.Stdin` (the App's Prompter is a terminal under the seam although `TestMain`'s stdin is not), which is what keeps the ~200 wiring tests independent of what the suite was launched from |
 | `TestPromptKeepsBufferedAnswersForLaterQuestions` | A command asking TWO questions in one run (`broker remove --delete-data`) gets both answers: a pipe delivering `y\nyes\n` in one read must not lose the second to the first question's reader. Kept here although the `confirm` package has its own reader tests, because the one-Prompter-per-App memoisation is this package's |
 | `TestCtrManagerConfirmWiring` | `ctrManager` wires `Manager.Confirm` to `confirmRedeploy`, which is the shared `Gate`: with no terminal and no `--no-prompt` it is `(false, an error naming --no-prompt)` that exits 1, `--no-prompt` approves without asking, and at a terminal `y` approves and `n` declines with no error |
-| `TestCtrRedeployGate` | The redeploy rule through the CLI's own wiring, on docker and podman over a fake runner that reports the container running and stale: no terminal and no flag fails exit 1 naming `--no-prompt` and changes nothing (no `up`/`create`/`daemon-reload`, no unit written); `--no-prompt` applies without asking; a terminal `n` changes nothing and is not an error; a terminal `y` applies; `--restart` applies without a terminal |
+| `TestCtrRedeployGate` | The redeploy rule through the CLI's own wiring, on docker and podman over a fake runner that reports the container running and stale: no terminal and no flag fails exit 1 naming `--no-prompt` and changes nothing (no `up`/`create`/`daemon-reload`, no unit written, and none of the host preparation -- mkdir, chmod, chown, unshare, enable-linger, registry login -- run); `--no-prompt` applies without asking; a terminal `n` changes nothing and is not an error; a terminal `y` applies; `--restart` applies without a terminal |
 | `TestCtrManagerReadsTheRestartFlag` | `ctrManager` hands `--restart` to the Manager as `RestartApproved`, which is what pre-approves a redeploy |
 | `TestCtrDeployEchoesTheProjectDirectory` | A docker deploy over Echo shows `compose -f - --project-directory <the env file's directory> up -d`, asks nothing and leaks no password |
-| `TestDeployNoPromptIsRegisteredOnContainersOnly` | `--no-prompt` is a `broker deploy` flag scoped to docker/podman in its usage, and refused by name on Kubernetes rather than accepted and ignored |
+| `TestDeployNoPromptIsRegisteredOnEveryPlatform` | `--no-prompt` is a `broker deploy` flag on every platform -- its usage is not scoped to one, and Kubernetes accepts it as docker and podman do (it answers the redeploy question there and the restart for a renewed certificate on Kubernetes) |
+| `TestAssertLeaderNoPromptIsAcceptedAndIgnoredOnKubernetes` | `broker perform assert-leader --no-prompt` is accepted on Kubernetes, which asks nothing there, and does exactly what the command does without it |
 | `TestK8sLoginOutcomes` | a transport failure propagates as an error and a canned 200 OK response returns nil, the two real SEMP outcomes runner.Echo's fixed (nil,nil) can never produce; without `semp.adminPass` the password is read back from the admin Secret the broker uses (`kubernetes.secrets.credentials.existing`) and reaches curl on stdin, never argv, and a failed read never reaches curl |
 | `TestCtrLoginOutcomes` | same as TestK8sLoginOutcomes for the container login path |
 | `TestOpK8sDeployAborts` | `opK8sDeploy`'s error-return arms (CreateNamespace, CreateSecrets, DeployBroker), each failed in its own sub-test with no later step's command issued afterward. Two arms the `deploy all` version had are gone: no Check step, since a deploy runs the per-operation preflight rather than the whole validate report, and no operator-apply step, since the operator has its own noun |
-| `TestK8sDeployRestartsForARenewedCertificate` | A renewed certificate changes only the TLS Secret, which a running pod does not re-read and the operator does not roll out, so a Kubernetes deploy takes the container deploy's consent. The live Secret's digest decides whether anything changed and the primary pod whether anything runs: renewed and running restarts all three pods in `RestartOrder` (monitor first) on `--restart` or a yes, and not on a no or with no terminal; nothing running, or an unchanged digest, restarts nothing even under `--restart` |
+| `TestK8sDeployRestartsForARenewedCertificate` | A renewed certificate changes only the TLS Secret, which a running pod does not re-read and the operator does not roll out, so a Kubernetes deploy takes the container deploy's consent. The live Secret's digest decides whether anything changed and the primary pod whether anything runs: renewed and running restarts all three pods in `RestartOrder` (monitor first) on `--restart`, `--no-prompt` or a yes, and not on a no or with no terminal and no flag; nothing running, or an unchanged digest, restarts nothing even under `--restart` |
 | `TestConfigureServerCertsHotSwapsWithoutARestart` | On Kubernetes the TLS Secret is rewritten FIRST -- what a pod mounts when it next starts -- and then the certificate is loaded over the CLI into all three pods, which is what the running broker serves; no pod is deleted and nothing is rolled out |
 | `TestOpK8sRemoveAborts` | `opK8sRemoveBroker`'s two error-return arms (DeleteBroker, DeleteSecrets): a failed broker- or secrets-deletion stops before the namespace is even inspected (run under both namespace flags, so the gate would otherwise reach the listing). The failure is injected on the n-th REAL delete and only real deletes are counted -- the removal's up-front `auth can-i delete` probes delete nothing. That question is only meaningful once everything this env file owns is gone -- getting it wrong would offer to cascade-delete a namespace still holding a broker whose deletion had failed |
 | `TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain` | The command-level half of `TestRetainedPVCsKeepTheNamespace`: `broker remove --no-prompt --delete-namespace` without `--delete-data`, with the namespace listing (`nsgate.Read`'s two calls) returning a kept PVC, which carries no ownerReference to the broker, issues no `delete namespace` and no PVC delete, and the report names the PVC. Both flags answer every question, so the listing is the only thing standing between kept data and a cascade. The empty-listing arm DOES delete the namespace, which proves the assertion can fail |
@@ -1172,7 +1180,7 @@ the destructive-confirmation tests use.
 | `TestPlatformFlagRejectsUndeclaredSection` | Naming a platform the file does not describe is refused, naming both what was asked for and what the file declares -- the alternative is deploying from defaults nobody wrote down |
 | `TestPlatformFlagRejectsUnknownValue` | Keeps `k8s` and `k8` out, along with other near-misses (`swarm`) |
 | `TestUnsupportedCommandFailsLoud` | The other half of the one-tree decision: since the tree shows every command everywhere, the refusal is what tells an operator a command does not apply -- and it names where it does apply, so the message is not a dead end. Covers both directions (kubernetes-only commands on docker, container-only on kubernetes) |
-| `TestScopedFlagFailsLoud` | `--pod` and `--previous` are refused where they mean nothing rather than accepted and ignored -- a `--previous` that did nothing would read as "no earlier run" -- and so are `--pod` and `--no-prompt` on Kubernetes `assert-leader`, which always acts on the primary pod and never asks. `--restart` left the table when it came to mean something on Kubernetes too (`TestK8sDeployRestartsForARenewedCertificate`) |
+| `TestScopedFlagFailsLoud` | `--pod` and `--previous` are refused where they mean nothing rather than accepted and ignored -- a `--previous` that did nothing would read as "no earlier run" -- and so is `--pod` on Kubernetes `assert-leader`, which always acts on the primary pod. (`--no-prompt` there is accepted and ignored: `TestAssertLeaderNoPromptIsAcceptedAndIgnoredOnKubernetes`.) `--restart` left the table when it came to mean something on Kubernetes too (`TestK8sDeployRestartsForARenewedCertificate`) |
 | `TestUnusableRoleFailsLoud` | A role that was TYPED must never be silently dropped. No command takes a `[role]` positional any more, so every case is the one migration error (`noRolePositional`), on both platforms -- `broker logs backup`, `broker cli backup`, `broker shell monitor`, `broker status backup`, `broker restart backup`, `broker deploy backup`. The two refusal kinds collapsed into one when `rejectRole` went with the positional; the platform half of the guard is now `--pod` being scoped per command, which `TestScopedFlagFailsLoud` covers |
 | `TestRolePositionalTeachesPodFlag` | The likelier half of the H2 migration: an operator on KUBERNETES typing the OLD documented spelling (`shell backup`, `broker logs monitor`, `cli primary`, `broker status backup`, `broker restart backup`, `broker perform semp-login-check backup`) gets an error naming both `--pod` and the role typed, rather than cobra's bare "unknown command" hiding the fact that it merely moved. A `shell typo` subtest pins the other side: a word that is not a role keeps cobra's own wording and never offers the `--pod` hint, since a typo is not a migration |
 | `TestPlatformIsAnnouncedInThePreamble` | The platform is inferred rather than typed by the operator, so it is stated in the preamble -- otherwise the one fact the operator does not type themselves would also be the one they cannot see |
@@ -1344,8 +1352,8 @@ The one place the DECLARED `podman.rootful` (unset is rootless) is checked again
 command (`container.GuardPodmanEUID`, called by `cli.prepare`). It lives at the CLI boundary
 rather than in the Manager because fifteen container commands -- every `broker configure *`
 and `broker perform *` -- reach the broker over `podman exec` and never build a Manager at
-all, and because `Reachable`'s `podman version` and `Preflight`'s `podman info` would
-otherwise already have run as the wrong account.
+all, and because the engine check (`podman info`) would otherwise already have run as the
+wrong account.
 
 Every case drives a NON-Echo `opRunner`, since the property under test is that the runner is
 never reached; an Echo runner would pass the guard for its own reason and prove nothing. That
@@ -1425,6 +1433,7 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 | `TestWatchRedrawsInPlaceOnATerminal` | On a terminal each refresh clears the screen and prints the `Every <interval>: solace-util <command>` header before rerunning the same report -- twice here, waiting the `--interval` asked for |
 | `TestWatchAppendsWhenNotATerminal` | Piped or redirected, no escape byte is written; each report is appended under its own timestamped `===` line, at the 5s default |
 | `TestWatchKeepsGoingAfterAFailedRefresh` | A refresh the engine refuses is shown on stderr with the retry, and the next refresh still runs |
+| `TestWatchChecksTheEngineOncePerRefresh` | Each refresh of a container `status --detail` asks `<runtime> info` once (two refreshes, two checks), not once for the whole watch and not once per call the refresh makes |
 | `TestWatchEndsQuietlyWhenInterrupted` | A read that fails because Ctrl-C cancelled the watch ends it with nil, after one run and with no retry message |
 | `TestWatchDrawsTheRefreshAsOneFrame` | A refresh's report, its warning and the stdout and stderr of the command it runs are collected into one frame and drawn under the header in order, nothing reaches stdout or stderr on the side, and the App's frame sinks and runner are restored afterwards |
 | `TestWatchDrawsNothingForARefreshCutShort` | Ctrl-C while a refresh is collected draws nothing of it, not even the header, and the watch ends with nil |
@@ -1432,6 +1441,18 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 | `TestWatchIntervalIsValidated` | `--interval` below 1s, above 1h, not a duration, or given without `--watch` is a usage error (exit 2) refused before anything runs; 1s and 1h exactly are accepted |
 | `TestStatusWithoutWatchRunsOnce` | Without `--watch` the report runs exactly once and never waits |
 | `TestOperatorStatusWatches` | `operator status --detail --watch` refreshes the same way, its header naming `--detail` |
+
+### ops_container_test.go
+
+The engine check of the docker/podman commands that reach the broker through the exec transport
+(`engineUp`, `ops_container.go`), driven over `opRunner` and the Echo seam.
+
+| Test | What it covers |
+| --- | --- |
+| `TestContainerBrokerCommandsCheckTheEngineOnceFirst` | Every `configure` leaf and `perform` command that goes through the exec transport runs `<runtime> info` once, as its first call, and before it reads its question, on docker and podman |
+| `TestAContainerBrokerCommandStopsWhenTheEngineDoesNotAnswer` | An engine that refuses `info` is exit 1 with the engine's own error, and the command asks nothing and makes no other call; the script, import, replication and HA commands included |
+| `TestCtrManagerHonoursAnEngineCheckAlreadyMade` | A command that checked the engine itself builds a Manager that does not check again |
+| `TestACommandThatReachesTheEngineTwiceChecksItOnce` | `status --detail` (Status then Describe), `broker deploy` and `validate` each ask `info` once, on docker and podman |
 
 ### closing_test.go
 
@@ -1448,7 +1469,7 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 | `TestThePlatformMenuIsTheSharedChoose` | The platform menu asks through `Prompter.Choose`; a reply that is no choice and an answer that never comes both end with `pass --platform ... instead` |
 | `TestVersionPrintsTheSharedNotice` | `version` prints the shared version block: the version line, a blank line, the support line |
 | `TestAConvertThatDoesNotConvertIsAUsageError` | A source that does not convert exits 2 |
-| `TestEveryContainerQuestionAnsweredNoIsADecline` | Each destructive question of the container handlers answered no ends with the info line, exit 0 and no write to the engine |
+| `TestEveryContainerQuestionAnsweredNoIsADecline` | Each destructive question of the container handlers answered no ends with the info line, exit 0 and no call to the engine beyond the `<runtime> info` check that runs before the question |
 | `TestTheHelpCompletionOffersTheTopicsOfACommand` | B's `help` command completes the words of a command and offers nothing under an unknown topic |
 
 ---
@@ -2285,7 +2306,7 @@ operator, day-2 ops, secrets, and the pod transport, plus the operator's watch-l
 algebra and the namespace occupancy gate, plus the mate channel that reaches a
 replication site in another cluster, and the Secret read that supplies a mate's
 password -- or this broker's own admin password, when the env file does not carry it.
-322 tests across 19 files.
+323 tests across 19 files.
 
 ### adminsecret_test.go
 
@@ -2634,12 +2655,13 @@ in `statusreport_test.go` below (`TestBrokerReportRunningPicture` and neighbours
 | `TestCLIAndShellAreInteractive` | `cli` and `shell` run interactively with the right in-pod command |
 | `TestCopyFrom` | Each file downloads under its base name; an empty list errors; failures are aggregated after every file is attempted |
 | `TestCopyInto` | Uploads into the target dir, defaults it to `.`, errors on an empty list, aggregates failures |
-| `TestRestartPod` | The manualPodRestart step: delete the role's pod with --ignore-not-found, then wait for the statefulset within the bounded rollout timeout |
+| `TestRestartPod` | The manualPodRestart step: probe `delete` on pods, delete the role's pod with --ignore-not-found, then wait for the statefulset within the bounded rollout timeout |
+| `TestRestartPodRefusedProbeDeletesNothing` | A `delete pods` probe answered no, or not answered at all, ends the restart at the probe: no delete, no wait |
 | `TestRestartPodWarnsWhenTheRolloutWaitIsRefused` | The wait is a convenience over a pod already deleted, so a refusal of it (`kube.Forbidden` on kubectl's stderr) is a warning naming the StatefulSet and that the change was applied, and the step succeeds; a timeout still fails with the step's own message |
 | `TestRestartPodDeleteFails` | A failing pod delete surfaces its own actionable message and never reaches the rollout-status wait |
-| `TestRestartRolling` | HA bounces monitor -> backup -> primary in that order, standalone only the primary, and a pod that does not come back stops the sequence before the next role; a refused rollout wait warns and the roll continues to the next role |
-| `TestReplicasStart` | HA scales and waits for all three roles, standalone only the primary; a stuck rollout fails loud at the first role, and the scale command itself failing outright is its own distinct error; a refused rollout wait warns naming the StatefulSet and every role is still scaled |
-| `TestReplicasStop` | HA scales all three to zero, standalone only the primary, and a failing scale-down itself is its own distinct error |
+| `TestRestartRolling` | One `delete pods` probe for the whole roll (not one per pod), and a refused probe deletes no pod. HA bounces monitor -> backup -> primary in that order, standalone only the primary, and a pod that does not come back stops the sequence before the next role; a refused rollout wait warns and the roll continues to the next role |
+| `TestReplicasStart` | One `patch statefulsets --subresource scale` probe before the first scale, and a refused probe scales and waits for nothing. HA scales and waits for all three roles, standalone only the primary; a stuck rollout fails loud at the first role, and the scale command itself failing outright is its own distinct error; a refused rollout wait warns naming the StatefulSet and every role is still scaled |
+| `TestReplicasStop` | The same single scale probe before the first scale-down, and a refused probe scales nothing. HA scales all three to zero, standalone only the primary, and a failing scale-down itself is its own distinct error |
 
 ### inspect_test.go
 
@@ -2765,7 +2787,7 @@ host rlimit ceilings every engine is bounded by. The engine commands are built b
 shared module's `containercli` (and `containercli/inspect`, `podman`), whose tests carry
 the argv and decode pins; these pin what the manager makes of them -- above all the
 redeploy order, compare then ask then write.
-233 tests across 11 files.
+236 tests across 11 files.
 
 ### refusals_test.go
 
@@ -2789,8 +2811,8 @@ A client key the module refuses stops every engine, podman and systemd step befo
 
 | Test | What it covers |
 | --- | --- |
-| `TestManagerHonoursRuntime` | The manager's shell-outs (`Logs`, `Reachable`, `CLI`, `Shell`) run argv[0] from `docker.cli` with `--context` and `docker.context` ahead of the subcommand. The sessions are `exec -i -t` (containercli's spelling, not `-it`) |
-| `TestManagerReachableProbesRuntimeThenCompose` | Docker `Reachable` probes both the engine and compose, and the compose command line keeps the docker context (`docker --context c compose`) |
+| `TestManagerHonoursRuntime` | The manager's shell-outs (`Logs`, `checkCompose`, `CLI`, `Shell`) run argv[0] from `docker.cli` with `--context` and `docker.context` ahead of the subcommand. The sessions are `exec -i -t` (containercli's spelling, not `-it`) |
+| `TestManagerCheckProbesInfoThenCompose` | On docker the engine check is `info` and the compose command is probed after it (`checkCompose`), the compose command line keeps the docker context (`docker --context c compose`), and the runtime's `version` is no longer asked |
 | `TestCtrTransportHonoursRuntime` | The node-local transport does the same for `exec`, the stdin `Upload`, and `cp` |
 | `TestCtrRuntimeDefaultArgvUnchanged` | A single-token runtime produces exactly the argv it did before, for both docker and podman |
 | `TestCtrExecutorRefusesAClientKeyTheModuleRefuses` | Is the container half of layer 5: the Manager and the transport are built straight from a *config.Config that never went through config.Load, so nothing validated it -- and every path that could reach exec must still refuse, handing nothing to the runner. |
@@ -2802,7 +2824,9 @@ The read-only engine probe, and the child-environment hygiene it shares with
 
 | Test | What it covers |
 | --- | --- |
-| `TestPreflightRunsBeforeAnything` | The layer-7 ordering guarantee: `<runtime> info` is the FIRST call `Deploy`, `Delete`, `PrepHost`, `Start`, `Stop` and `Restart` make, on both platforms -- anything before it would be host state left behind by an operation that then failed on a stopped daemon |
+| `TestPreflightRunsBeforeAnything` | The layer-7 ordering guarantee: `<runtime> info` is the FIRST call `Deploy`, `Delete`, `PrepHost`, `Start`, `Stop`, `Restart`, `Status`, `StatusAll`, `Logs`, `CLI`, `Shell`, `Describe`, `CopyFrom`, `CopyInto` and `Check` make, on both platforms -- anything before it would be host state left behind by an operation that then failed on a stopped daemon |
+| `TestAnEngineThatDoesNotAnswerRunsNothingElse` | Every entry that reaches the engine -- the reads, the sessions, the copies, `Check`, `Deploy`, `PrepHost` -- stops at a refused `info` with the engine's own error and makes no other call; the refused check does not count as made |
+| `TestTheEngineIsAskedOncePerManager` | Status then Describe on one Manager ask `info` once, a deploy asks once however many steps need the engine, a check the caller already made (`EngineChecked`) is not made again, and a failed check is asked again by the next entry |
 | `TestPreflightFailureStopsTheDeploy` | An unreachable engine stops `Deploy` nonzero with `containercli.InfoError`'s message (the shared wording, which names the engine and carries the cause but not the engine's output, since stderr already streamed it) and the actionable hint, and issues no call after the probe |
 | `TestPreflightFailureStopsLifecycle` | The same ordering guarantee for `Start`, `Stop` and `Restart`: an unreachable engine fails each one with no call beyond the probe -- these act on an already-deployed broker, so there is no artifact write to check, only that nothing else ran |
 | `TestPreflightHintIsPlatformShaped` | Docker gets the daemon/context/group hint; rootful podman gets `sudo systemctl start podman.socket`; rootless podman gets the user-session hint and explicitly NOT a sudo suggestion, which would start the engine its deploy is not using. None of them offers to act on the operator's behalf. The hints are `containercli.EngineHint`'s, merged with solmq-conn-util's |
@@ -2814,7 +2838,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 
 | Test | What it covers |
 | --- | --- |
-| `TestManagerCheckDryRun` | Preflight report for docker/podman x HA/standalone: title, mode line, runtime version probe, dry-run skip note |
+| `TestManagerCheckDryRun` | Preflight report for docker/podman x HA/standalone: title, mode line, engine `info` probe, dry-run skip note |
 | `TestCheckEnvReportsTheEngineRows` | The engine rows of the check report: the run user from `<platform>.runAs`, the network word as stated (an empty `network.mode` is the sink's default network, shown as `default`), the podman row with no `podman.baseDir`, and the docker row naming `compose=` and the guarded compose command (default, with a context, standalone) or `(refused)` |
 | `TestManagerCheckDNSFailsLoudInHA` | An unresolvable redundancy host fails the check and is named |
 | `TestManagerCheckStandaloneDNSWarnsOnly` | Standalone tolerates an unresolved name |
@@ -2864,7 +2888,9 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerLifecycleDocker` | `Start`/`Stop`/`Restart` on docker run the plain engine verb on the container (`docker {start|stop|restart} solace`), through no compose at all: it works on every compose implementation and needs no file, on disk or on stdin |
 | `TestManagerLifecycleDockerDryRun` | The preview shows the same plain verb (`+ docker start solace`) |
 | `TestManagerRedeployUnchangedIsNoOp` | Re-deploying an unchanged artifact against a running broker changes nothing and asks nothing. Podman: no `daemon-reload`, `start`, `restart` or `secret create`/`rm`, the unit file is not rewritten, and the log says it is unchanged and names `--restart`. Docker: the plain `up -d` still runs (compose decides, and with the label equal it recreates nothing), never with `--force-recreate` |
-| `TestManagerRedeployChangedNeedsConsent` | The redeploy rule, compare then ask then write: a changed unit or compose file against a RUNNING broker asks first. A "no" (or a Manager with no `Confirm` seam) writes no unit, stores no secret, runs no `daemon-reload`/`restart`/`compose` and says nothing was changed; a `Confirm` error (no terminal, no `--no-prompt`) fails the deploy with that error and the same nothing; `--restart` applies without asking; a yes writes, reloads, then restarts (docker: a plain `up -d`). A stopped broker is not asked about. Docker asks too when the container has no digest label, its inspect fails, or the answer holds no container |
+| `TestManagerRedeployChangedNeedsConsent` | The redeploy rule, compare then ask, then prepare the host and write: a changed unit or compose file against a RUNNING broker asks first. A "no" (or a Manager with no `Confirm` seam) writes no unit, stores no secret, runs no `daemon-reload`/`restart`/`compose` and says nothing was changed; a `Confirm` error (no terminal, no `--no-prompt`) fails the deploy with that error and the same nothing; `--restart` applies without asking; a yes writes, reloads, then restarts (docker: a plain `up -d`). A stopped broker is not asked about. Docker asks too when the container has no digest label, its inspect fails, or the answer holds no container |
+| `TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite` | The preparation runs inside the deploy: a registry login that fails, its last step, ends the deploy with the login error on docker and podman, and no compose up, unit file, secret or systemd change follows; the password is in no error |
+| `TestADeclinedRedeployLeavesTheHostAsItWas` | The question comes before the host is changed, on docker, rootful podman and rootless podman (linger off, registry credentials set): a "no", a question that cannot be asked and a Manager with no `Confirm` run no mkdir, chmod, chown, `podman unshare`, `loginctl enable-linger`, registry login, secret create or remove, unit write or compose up, and leave the unit on disk as it was; a yes prepares the host (the data directory's `mkdir`) only after the question was asked |
 | `TestManagerRedeployRotatedPasswordAsks` | Why the comparison exists: a rotated password leaves the compose file and the quadlet unit byte-identical, yet the deploy notices it and asks, on both platforms. Docker: the label of the container equals the digest of the OLD password, so the new one differs. Podman: the store holds the old password and the current PSK, so only the changed secret is rewritten and the unchanged one skipped, then the service is reloaded and restarted |
 | `TestManagerRedeployPodmanDeclinedRotationWritesNothing` | A "no" to a rotated password stores nothing, so the next deploy asks again |
 | `TestManagerDescribe` | `<runtime> container inspect <name>` on both platforms, plus the installed unit on podman, with a missing unit tolerated |
@@ -2881,7 +2907,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerLogsCLIShell` | `logs` builds `containercli.Logs` (options before the name, in the shared order: `-f`, `--timestamps`, `--tail`, `--since`), and `cli` and `shell` exec interactively as `exec -i -t <name> ...` |
 | `TestManagerLogsRefusesPrevious` | `--previous` is refused on both engines with `containercli.NoPrevious`'s message naming the engine, and nothing reaches the runner |
 | `TestManagerSessionNeedsAContainerName` | `containercli.Exec` refuses an empty name, so a Manager over a config with no container name attaches nothing |
-| `TestManagerCheckReachableError` | A failing runtime version probe fails the check |
+| `TestManagerCheckEngineError` | A failing engine check (`info`) fails `Check` and is its only call: nothing is probed after an engine that does not answer |
 | `TestManagerPrepHostMkdirError` | A mkdir failure propagates |
 | `TestManagerPrepHostChownError` | A chown failure propagates |
 | `TestManagerPrepHostRootlessUnshareChownError` | A rootless `unshare chown` failure propagates |

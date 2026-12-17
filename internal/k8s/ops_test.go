@@ -169,16 +169,20 @@ func TestRestartPod(t *testing.T) {
 	if err := c.RestartPod(context.Background(), config.Backup); err != nil {
 		t.Fatalf("RestartPod: %v", err)
 	}
-	if len(rr.calls) != 2 {
-		t.Fatalf("RestartPod made %d calls, want 2 (delete + rollout status)", len(rr.calls))
+	if len(rr.calls) != 3 {
+		t.Fatalf("RestartPod made %d calls, want 3 (probe + delete + rollout status)", len(rr.calls))
+	}
+	wantProbe := []string{"auth", "can-i", "delete", "pods", "-n", "solace"}
+	if !eqArgs(rr.calls[0].args, wantProbe) {
+		t.Errorf("probe argv = %v, want %v", rr.calls[0].args, wantProbe)
 	}
 	wantDelete := []string{"delete", "pod", "dev-broker-pubsubplus-b-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-	if !eqArgs(rr.calls[0].args, wantDelete) {
-		t.Errorf("delete argv = %v, want %v", rr.calls[0].args, wantDelete)
+	if !eqArgs(rr.calls[1].args, wantDelete) {
+		t.Errorf("delete argv = %v, want %v", rr.calls[1].args, wantDelete)
 	}
 	wantWait := []string{"rollout", "status", "statefulset/dev-broker-pubsubplus-b", "-n", "solace", "--timeout=300s"}
-	if !eqArgs(rr.calls[1].args, wantWait) {
-		t.Errorf("rollout argv = %v, want %v", rr.calls[1].args, wantWait)
+	if !eqArgs(rr.calls[2].args, wantWait) {
+		t.Errorf("rollout argv = %v, want %v", rr.calls[2].args, wantWait)
 	}
 }
 
@@ -203,8 +207,8 @@ func TestRestartPodWarnsWhenTheRolloutWaitIsRefused(t *testing.T) {
 			t.Errorf("warning should contain %q:\n%s", want, buf.String())
 		}
 	}
-	if len(rr.calls) != 2 {
-		t.Errorf("calls = %+v, want the delete and the one refused wait", rr.calls)
+	if len(rr.calls) != 3 {
+		t.Errorf("calls = %+v, want the probe, the delete and the one refused wait", rr.calls)
 	}
 
 	rr = &recRunner{runErrQueue: []error{nil, errFake}, stderrQueue: []string{"error: timed out waiting for the condition\n"}}
@@ -225,8 +229,30 @@ func TestRestartPodDeleteFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "deleting pod") {
 		t.Fatalf("RestartPod error = %v, want it to wrap \"deleting pod\"", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("RestartPod should stop before the rollout wait; got %d calls", len(rr.calls))
+	if len(rr.calls) != 2 {
+		t.Errorf("RestartPod should stop before the rollout wait; got %d calls (probe + delete)", len(rr.calls))
+	}
+}
+
+// TestRestartPodRefusedProbeDeletesNothing: `delete` on pods is asked before the delete, and
+// a "no" or a server that cannot answer ends the restart there -- no delete, no wait.
+func TestRestartPodRefusedProbeDeletesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rr   *recRunner
+	}{
+		{"refused", &recRunner{canI: "no"}},
+		{"unanswered", &recRunner{canIErr: errFake}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := newCluster(tc.rr).RestartPod(context.Background(), config.Backup)
+			if err == nil {
+				t.Fatal("RestartPod must fail when the probe is not answered yes")
+			}
+			if len(tc.rr.calls) != 1 || !isCanI(tc.rr.calls[0].args) {
+				t.Errorf("calls = %+v, want the probe alone: nothing may be deleted or waited for", tc.rr.calls)
+			}
+		})
 	}
 }
 
@@ -237,14 +263,26 @@ func TestRestartRolling(t *testing.T) {
 		if err := c.RestartRolling(context.Background()); err != nil {
 			t.Fatalf("RestartRolling: %v", err)
 		}
-		if len(rr.calls) != 6 {
-			t.Fatalf("RestartRolling(HA) made %d calls, want 6 (delete+wait x3)", len(rr.calls))
+		if len(rr.calls) != 7 {
+			t.Fatalf("RestartRolling(HA) made %d calls, want 7 (one probe, then delete+wait x3)", len(rr.calls))
+		}
+		if !isCanI(rr.calls[0].args) {
+			t.Errorf("the first call = %v, want the one `delete pods` probe", rr.calls[0].args)
 		}
 		// Monitor first, primary last: the delete calls carry the pod names.
 		for i, want := range []string{"dev-broker-pubsubplus-m-0", "dev-broker-pubsubplus-b-0", "dev-broker-pubsubplus-p-0"} {
-			if got := rr.calls[i*2].args[2]; got != want {
+			if got := rr.calls[1+i*2].args[2]; got != want {
 				t.Errorf("delete %d targeted %q, want %q", i, got, want)
 			}
+		}
+		probes := 0
+		for _, c := range rr.calls {
+			if isCanI(c.args) {
+				probes++
+			}
+		}
+		if probes != 1 {
+			t.Errorf("%d probes, want one for the whole roll, not one per pod", probes)
 		}
 	})
 	t.Run("standalone bounces only the primary", func(t *testing.T) {
@@ -253,8 +291,8 @@ func TestRestartRolling(t *testing.T) {
 		if err := c.RestartRolling(context.Background()); err != nil {
 			t.Fatalf("RestartRolling: %v", err)
 		}
-		if len(rr.calls) != 2 {
-			t.Fatalf("RestartRolling(standalone) made %d calls, want 2", len(rr.calls))
+		if len(rr.calls) != 3 {
+			t.Fatalf("RestartRolling(standalone) made %d calls, want 3 (probe, delete, wait)", len(rr.calls))
 		}
 	})
 	t.Run("a refused wait warns and the roll continues to the next role", func(t *testing.T) {
@@ -268,8 +306,8 @@ func TestRestartRolling(t *testing.T) {
 		if err := c.RestartRolling(context.Background()); err != nil {
 			t.Fatalf("RestartRolling with every wait refused: %v", err)
 		}
-		if len(rr.calls) != 6 {
-			t.Errorf("RestartRolling made %d calls, want 6 -- a refused wait must not stop the roll", len(rr.calls))
+		if len(rr.calls) != 7 {
+			t.Errorf("RestartRolling made %d calls, want 7 -- a refused wait must not stop the roll", len(rr.calls))
 		}
 		if n := strings.Count(buf.String(), "was refused"); n != 3 {
 			t.Errorf("%d warnings, want one per role:\n%s", n, buf.String())
@@ -284,8 +322,17 @@ func TestRestartRolling(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "did not become ready") {
 			t.Fatalf("RestartRolling should fail loud on a pod that stays down, got %v", err)
 		}
-		if len(rr.calls) != 2 {
-			t.Errorf("RestartRolling made %d calls, want 2 -- it must not continue to the next role", len(rr.calls))
+		if len(rr.calls) != 3 {
+			t.Errorf("RestartRolling made %d calls, want 3 -- it must not continue to the next role", len(rr.calls))
+		}
+	})
+	t.Run("a refused probe deletes no pod", func(t *testing.T) {
+		rr := &recRunner{canI: "no"}
+		if err := newCluster(rr).RestartRolling(context.Background()); err == nil {
+			t.Fatal("RestartRolling must fail when the probe is refused")
+		}
+		if len(rr.calls) != 1 || !isCanI(rr.calls[0].args) {
+			t.Errorf("calls = %+v, want the probe alone", rr.calls)
 		}
 	})
 }
@@ -297,16 +344,20 @@ func TestReplicasStart(t *testing.T) {
 		if err := c.ReplicasStart(context.Background()); err != nil {
 			t.Fatalf("ReplicasStart: %v", err)
 		}
-		if len(rr.calls) != 6 {
-			t.Fatalf("ReplicasStart(HA) made %d calls, want 6 (scale+rollout x3)", len(rr.calls))
+		if len(rr.calls) != 7 {
+			t.Fatalf("ReplicasStart(HA) made %d calls, want 7 (one probe, then scale+rollout x3)", len(rr.calls))
 		}
+		wantProbe := []string{"auth", "can-i", "patch", "statefulsets", "--subresource", "scale", "-n", "solace"}
 		wantScale := []string{"scale", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--replicas=1"}
 		wantRollout := []string{"rollout", "status", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--timeout=300s"}
-		if !eqArgs(rr.calls[0].args, wantScale) {
-			t.Errorf("scale argv = %v, want %v", rr.calls[0].args, wantScale)
+		if !eqArgs(rr.calls[0].args, wantProbe) {
+			t.Errorf("probe argv = %v, want %v", rr.calls[0].args, wantProbe)
 		}
-		if !eqArgs(rr.calls[1].args, wantRollout) {
-			t.Errorf("rollout argv = %v, want %v", rr.calls[1].args, wantRollout)
+		if !eqArgs(rr.calls[1].args, wantScale) {
+			t.Errorf("scale argv = %v, want %v", rr.calls[1].args, wantScale)
+		}
+		if !eqArgs(rr.calls[2].args, wantRollout) {
+			t.Errorf("rollout argv = %v, want %v", rr.calls[2].args, wantRollout)
 		}
 	})
 	t.Run("standalone scales only the primary", func(t *testing.T) {
@@ -315,8 +366,8 @@ func TestReplicasStart(t *testing.T) {
 		if err := c.ReplicasStart(context.Background()); err != nil {
 			t.Fatalf("ReplicasStart: %v", err)
 		}
-		if len(rr.calls) != 2 {
-			t.Fatalf("ReplicasStart(standalone) made %d calls, want 2", len(rr.calls))
+		if len(rr.calls) != 3 {
+			t.Fatalf("ReplicasStart(standalone) made %d calls, want 3 (probe, scale, wait)", len(rr.calls))
 		}
 	})
 	t.Run("a refused wait warns and the step succeeds", func(t *testing.T) {
@@ -327,8 +378,8 @@ func TestReplicasStart(t *testing.T) {
 		if err := c.ReplicasStart(context.Background()); err != nil {
 			t.Fatalf("a refused wait must warn, not fail the start: %v", err)
 		}
-		if len(rr.calls) != 6 {
-			t.Errorf("ReplicasStart made %d calls, want 6 -- every role is scaled", len(rr.calls))
+		if len(rr.calls) != 7 {
+			t.Errorf("ReplicasStart made %d calls, want 7 -- every role is scaled", len(rr.calls))
 		}
 		if !strings.Contains(buf.String(), "rollout wait for statefulset/dev-broker-pubsubplus-p was refused") {
 			t.Errorf("want a warning naming the StatefulSet:\n%s", buf.String())
@@ -343,7 +394,7 @@ func TestReplicasStart(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "did not become ready") {
 			t.Fatalf("ReplicasStart should fail loud on a stuck rollout, got %v", err)
 		}
-		if len(rr.calls) != 2 {
+		if len(rr.calls) != 3 {
 			t.Errorf("ReplicasStart should stop at the first stuck role; got %d calls", len(rr.calls))
 		}
 	})
@@ -357,8 +408,17 @@ func TestReplicasStart(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "scaling") || !strings.Contains(err.Error(), "up") {
 			t.Fatalf("ReplicasStart error = %v, want it to wrap \"scaling ... up\"", err)
 		}
-		if len(rr.calls) != 1 {
+		if len(rr.calls) != 2 {
 			t.Errorf("ReplicasStart should stop before the rollout wait; got %d calls", len(rr.calls))
+		}
+	})
+	t.Run("a refused probe scales nothing", func(t *testing.T) {
+		rr := &recRunner{canI: "no"}
+		if err := newCluster(rr).ReplicasStart(context.Background()); err == nil {
+			t.Fatal("ReplicasStart must fail when the probe is refused")
+		}
+		if len(rr.calls) != 1 || !isCanI(rr.calls[0].args) {
+			t.Errorf("calls = %+v, want the probe alone: nothing may be scaled or waited for", rr.calls)
 		}
 	})
 }
@@ -370,12 +430,16 @@ func TestReplicasStop(t *testing.T) {
 		if err := c.ReplicasStop(context.Background()); err != nil {
 			t.Fatalf("ReplicasStop: %v", err)
 		}
-		if len(rr.calls) != 3 {
-			t.Fatalf("ReplicasStop(HA) made %d calls, want 3", len(rr.calls))
+		if len(rr.calls) != 4 {
+			t.Fatalf("ReplicasStop(HA) made %d calls, want 4 (one probe, then 3 scales)", len(rr.calls))
+		}
+		wantProbe := []string{"auth", "can-i", "patch", "statefulsets", "--subresource", "scale", "-n", "solace"}
+		if !eqArgs(rr.calls[0].args, wantProbe) {
+			t.Errorf("probe argv = %v, want %v", rr.calls[0].args, wantProbe)
 		}
 		want := []string{"scale", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--replicas=0"}
-		if !eqArgs(rr.calls[0].args, want) {
-			t.Errorf("scale-down argv = %v, want %v", rr.calls[0].args, want)
+		if !eqArgs(rr.calls[1].args, want) {
+			t.Errorf("scale-down argv = %v, want %v", rr.calls[1].args, want)
 		}
 	})
 	t.Run("standalone scales only the primary", func(t *testing.T) {
@@ -384,8 +448,8 @@ func TestReplicasStop(t *testing.T) {
 		if err := c.ReplicasStop(context.Background()); err != nil {
 			t.Fatalf("ReplicasStop: %v", err)
 		}
-		if len(rr.calls) != 1 {
-			t.Fatalf("ReplicasStop(standalone) made %d calls, want 1", len(rr.calls))
+		if len(rr.calls) != 2 {
+			t.Fatalf("ReplicasStop(standalone) made %d calls, want 2 (probe, scale)", len(rr.calls))
 		}
 	})
 	t.Run("fails loud when the scale-down itself fails", func(t *testing.T) {
@@ -397,8 +461,17 @@ func TestReplicasStop(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "scaling") || !strings.Contains(err.Error(), "down") {
 			t.Fatalf("ReplicasStop error = %v, want it to wrap \"scaling ... down\"", err)
 		}
-		if len(rr.calls) != 1 {
+		if len(rr.calls) != 2 {
 			t.Errorf("ReplicasStop should stop at the first failing role; got %d calls", len(rr.calls))
+		}
+	})
+	t.Run("a refused probe scales nothing", func(t *testing.T) {
+		rr := &recRunner{canI: "no"}
+		if err := newCluster(rr).ReplicasStop(context.Background()); err == nil {
+			t.Fatal("ReplicasStop must fail when the probe is refused")
+		}
+		if len(rr.calls) != 1 || !isCanI(rr.calls[0].args) {
+			t.Errorf("calls = %+v, want the probe alone: nothing may be scaled", rr.calls)
 		}
 	})
 }
