@@ -79,15 +79,15 @@ func TestNewMateChannelArgv(t *testing.T) {
 	upload, exec := r.Calls()[0], r.Calls()[1]
 
 	wantUpload := []string{"--context=dr", "exec", "-i", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--", "sh", "-c"}
-	if upload.Argv[0] != "kubectl" || !hasPrefixArgv(argsOf(upload), wantUpload) {
-		t.Errorf("upload = %s %v,\nwant kubectl %v ...", upload.Argv[0], argsOf(upload), wantUpload)
+	if upload.Argv[0] != "kubectl" || !hasPrefixArgv(upload.Args(), wantUpload) {
+		t.Errorf("upload = %s %v,\nwant kubectl %v ...", upload.Argv[0], upload.Args(), wantUpload)
 	}
 	wantExec := []string{"--context=dr", "exec", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--",
 		"/usr/sw/loads/currentload/bin/cli", "-Apes", ".repl-show-replication.cli"}
-	if exec.Argv[0] != "kubectl" || strings.Join(argsOf(exec), " ") != strings.Join(wantExec, " ") {
-		t.Errorf("exec = %s %v,\nwant kubectl %v", exec.Argv[0], argsOf(exec), wantExec)
+	if exec.Argv[0] != "kubectl" || strings.Join(exec.Args(), " ") != strings.Join(wantExec, " ") {
+		t.Errorf("exec = %s %v,\nwant kubectl %v", exec.Argv[0], exec.Args(), wantExec)
 	}
-	if strings.Contains(strings.Join(argsOf(exec), " "), "-primary-0") {
+	if strings.Contains(strings.Join(exec.Args(), " "), "-primary-0") {
 		t.Error("the pod is named with the role LETTER; `-primary-0` names a pod that does not exist")
 	}
 
@@ -96,7 +96,7 @@ func TestNewMateChannelArgv(t *testing.T) {
 	if !strings.Contains(string(upload.Stdin), "show replication") {
 		t.Errorf("the script must be uploaded on stdin, got %q", string(upload.Stdin))
 	}
-	if strings.Contains(strings.Join(argsOf(upload), " "), "show replication") {
+	if strings.Contains(strings.Join(upload.Args(), " "), "show replication") {
 		t.Error("the script body must never reach argv")
 	}
 	// And it opens the way every generated script does.
@@ -121,13 +121,13 @@ func TestNewMateChannelUsesTheSiteNotTheLocalDeployment(t *testing.T) {
 	// Matched as the exact operand of `-n`, not by substring: the local namespace here
 	// is "solace", which IS a substring of the site's "solace-dr", so a containment
 	// check would pass no matter which one the code used.
-	ns := operandOf(argsOf(r.Calls()[1]), "-n")
+	ns := operandOf((r.Calls()[1]).Args(), "-n")
 	if ns != "solace-dr" {
 		t.Errorf("argv %v passed -n %q, want the SITE's namespace; the local one is %q",
-			argsOf(r.Calls()[1]), ns, cfg.K8s.Namespace)
+			(r.Calls()[1]).Args(), ns, cfg.K8s.Namespace)
 	}
 	// Same for the pod, built from the SITE's broker name rather than cfg.K8s.Name.
-	pod := argsOf(r.Calls()[1])[indexOf(argsOf(r.Calls()[1]), "-n")-1]
+	pod := (r.Calls()[1]).Args()[indexOf((r.Calls()[1]).Args(), "-n")-1]
 	if pod != "dr-broker-pubsubplus-p-0" {
 		t.Errorf("pod = %q, want one named from the site's broker name %q, not the local %q",
 			pod, "dr-broker", cfg.K8s.Name)
@@ -171,10 +171,10 @@ func TestNewMateChannelRemovesTheScriptItUploaded(t *testing.T) {
 			_ = c.Preflight(context.Background())
 
 			last := r.Calls()[len(r.Calls())-1]
-			joined := strings.Join(argsOf(last), " ")
+			joined := strings.Join(last.Args(), " ")
 			if !strings.Contains(joined, "rm -f") {
 				t.Fatalf("the uploaded script was left on the MATE's broker; last call was %s %v",
-					last.Argv[0], argsOf(last))
+					last.Argv[0], last.Args())
 			}
 			// Removed by its ABSOLUTE path: the cleanup is its own exec and does not
 			// inherit the CLI's working directory the way `-Apes` does.
@@ -182,8 +182,8 @@ func TestNewMateChannelRemovesTheScriptItUploaded(t *testing.T) {
 				t.Errorf("cleanup names %q, want the script's absolute in-broker path", joined)
 			}
 			// And against the SITE, not this deployment.
-			if operandOf(argsOf(last), "-n") != "solace-dr" {
-				t.Errorf("cleanup went to namespace %q, want the site's", operandOf(argsOf(last), "-n"))
+			if operandOf(last.Args(), "-n") != "solace-dr" {
+				t.Errorf("cleanup went to namespace %q, want the site's", operandOf(last.Args(), "-n"))
 			}
 		})
 	}
@@ -292,12 +292,12 @@ func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 	c := r.Calls()[0]
 	want := []string{"--context=dr", "get", "secret", "dr-creds", "-n", "solace-dr",
 		"--ignore-not-found", "-o", "jsonpath={.data.adminpass}"}
-	if c.Argv[0] != "kubectl" || strings.Join(argsOf(c), " ") != strings.Join(want, " ") {
-		t.Errorf("read = %s %v,\nwant kubectl %v", c.Argv[0], argsOf(c), want)
+	if c.Argv[0] != "kubectl" || strings.Join(c.Args(), " ") != strings.Join(want, " ") {
+		t.Errorf("read = %s %v,\nwant kubectl %v", c.Argv[0], c.Args(), want)
 	}
 	// `get -o yaml` would pull every key of the Secret through this process, and a
 	// redirect of it into a file would leave them on disk.
-	if strings.Contains(strings.Join(argsOf(c), " "), "-o yaml") {
+	if strings.Contains(strings.Join(c.Args(), " "), "-o yaml") {
 		t.Error("only the one key is fetched; -o yaml would carry every other one with it")
 	}
 }
@@ -312,7 +312,7 @@ func TestReadSecretKeyEscapesADottedKey(t *testing.T) {
 	if _, err := ReadSecretKey(r, replCfg(t), replSite(), ref); err != nil {
 		t.Fatalf("ReadSecretKey: %v", err)
 	}
-	got := operandOf(argsOf(r.Calls()[0]), "-o")
+	got := operandOf((r.Calls()[0]).Args(), "-o")
 	if got != `jsonpath={.data.tls\.key}` {
 		t.Errorf("jsonpath = %q, want the dot escaped so it names one key", got)
 	}
@@ -330,7 +330,7 @@ func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 	if _, err := ReadSecretKey(r, cfg, site, site.Via.SEMP.PassSecret); err != nil {
 		t.Fatalf("ReadSecretKey: %v", err)
 	}
-	if strings.Contains(strings.Join(argsOf(r.Calls()[0]), " "), "--context dr") {
+	if strings.Contains(strings.Join((r.Calls()[0]).Args(), " "), "--context dr") {
 		t.Error("a site with no via.kubernetes has no cluster command to borrow; " +
 			"the read must fall back to this env file's runtime")
 	}
@@ -483,10 +483,10 @@ func TestReadSecretKeyRefusesAMalformedReference(t *testing.T) {
 		if len(r.Calls()) != 1 {
 			t.Fatalf("made %d calls, want exactly one read: %+v", len(r.Calls()), r.Calls())
 		}
-		if got := operandOf(argsOf(r.Calls()[0]), "secret"); got != "prod.dr-creds" {
+		if got := operandOf((r.Calls()[0]).Args(), "secret"); got != "prod.dr-creds" {
 			t.Errorf("secret name = %q, want the dotted name passed through", got)
 		}
-		if got := operandOf(argsOf(r.Calls()[0]), "-o"); got != `jsonpath={.data.-Admin_pass\.v2}` {
+		if got := operandOf((r.Calls()[0]).Args(), "-o"); got != `jsonpath={.data.-Admin_pass\.v2}` {
 			t.Errorf("jsonpath = %q, want the key verbatim with its dot escaped", got)
 		}
 	})

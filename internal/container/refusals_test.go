@@ -11,6 +11,7 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/podman/podmantest"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/config"
@@ -61,8 +62,8 @@ func TestPodmanClientRefusalStopsEveryPodmanStep(t *testing.T) {
 	if err := m.checkExtraHostsFloor(ctx, true); err != nil {
 		t.Errorf("an unreadable podman is a warning, not an error: %v", err)
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "podman" {
+	for _, c := range rr.Calls() {
+		if c.Name() == "podman" {
 			t.Errorf("a refused client reached the runner: %+v", c)
 		}
 	}
@@ -94,9 +95,9 @@ func TestSessionRefusalReachesEverySystemdStep(t *testing.T) {
 	if err := m.checkUserManagerLimits(ctx, "solace"); err == nil {
 		t.Error("checkUserManagerLimits must fail without a user session")
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "systemctl" || c.name == "loginctl" {
-			t.Errorf("a refused session reached %s: %+v", c.name, c)
+	for _, c := range rr.Calls() {
+		if c.Name() == "systemctl" || c.Name() == "loginctl" {
+			t.Errorf("a refused session reached %s: %+v", c.Name(), c)
 		}
 	}
 }
@@ -154,8 +155,8 @@ func TestDockerClientRefusalStopsEveryEngineStep(t *testing.T) {
 			if err := tc.call(m); err == nil {
 				t.Error("a refused docker.cli must fail the step")
 			}
-			if len(capCalls(rr)) != 0 {
-				t.Errorf("a refused client reached the runner: %+v", capCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("a refused client reached the runner: %+v", rr.Calls())
 			}
 		})
 	}
@@ -205,11 +206,11 @@ func refusedBeforeAnySecret(t *testing.T, m *Manager, rr *runnertest.Fake, err e
 			t.Errorf("error = %v, want it to contain %q", err, w)
 		}
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "podman" && len(c.args) > 1 && c.args[0] == "secret" && c.args[1] != "inspect" {
+	for _, c := range rr.Calls() {
+		if c.Name() == "podman" && len(c.Args()) > 1 && c.Args()[0] == "secret" && c.Args()[1] != "inspect" {
 			t.Errorf("a secret command ran before the refusal: %+v", c)
 		}
-		if c.name == "systemctl" && (slices.Contains(c.args, "start") || slices.Contains(c.args, "restart")) {
+		if c.Name() == "systemctl" && (slices.Contains(c.Args(), "start") || slices.Contains(c.Args(), "restart")) {
 			t.Errorf("the unit was started or restarted after the refusal: %+v", c)
 		}
 	}
@@ -224,7 +225,7 @@ func refusedBeforeAnySecret(t *testing.T, m *Manager, rr *runnertest.Fake, err e
 func TestDeployPodmanRefusesAProgramSystemdDoesNotRun(t *testing.T) {
 	m, rr := unitProgramDeploy(t)
 	m.Cfg.Podman.CLI = "/opt/other/podman"
-	m.ProgramResolver = func(p string) (string, error) { return p, nil }
+	m.ProgramResolver = podmantest.Resolver(nil)
 	err := m.Deploy(context.Background(), config.Primary)
 	refusedBeforeAnySecret(t, m, rr, err, "/opt/other/podman", "/usr/bin/podman")
 }
@@ -248,26 +249,21 @@ func TestDeployPodmanRefusesWhenTheUnitsProgramCannotBeRead(t *testing.T) {
 func TestDeployPodmanAcceptsTheSameProgramThroughALink(t *testing.T) {
 	m, rr := unitProgramDeploy(t)
 	m.Cfg.Podman.CLI = "podman-link"
-	m.ProgramResolver = func(p string) (string, error) {
-		if p == "podman-link" {
-			return "/usr/bin/podman", nil
-		}
-		return fakeProgramResolver(p)
-	}
+	m.ProgramResolver = podmantest.Resolver(programLinks())
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	reload, show := -1, -1
-	for i, c := range capCalls(rr) {
-		if c.name == "systemctl" && slices.Contains(c.args, "daemon-reload") {
+	for i, c := range rr.Calls() {
+		if c.Name() == "systemctl" && slices.Contains(c.Args(), "daemon-reload") {
 			reload = i
 		}
-		if c.name == "systemctl" && slices.Contains(c.args, "ExecStart") {
+		if c.Name() == "systemctl" && slices.Contains(c.Args(), "ExecStart") {
 			show = i
 		}
 	}
 	if reload < 0 || show < reload {
-		t.Errorf("the program is read after the reload (reload %d, show %d):\n%+v", reload, show, capCalls(rr))
+		t.Errorf("the program is read after the reload (reload %d, show %d):\n%+v", reload, show, rr.Calls())
 	}
 }
 
@@ -299,8 +295,8 @@ func certUpdateHost(t *testing.T) (*Manager, *runnertest.Fake) {
 }
 
 func secretCreated(rr *runnertest.Fake) bool {
-	for _, c := range capCalls(rr) {
-		if c.name == "podman" && len(c.args) > 1 && c.args[0] == "secret" && c.args[1] == "create" {
+	for _, c := range rr.Calls() {
+		if c.Name() == "podman" && len(c.Args()) > 1 && c.Args()[0] == "secret" && c.Args()[1] == "create" {
 			return true
 		}
 	}
@@ -314,14 +310,14 @@ func TestUpdateServerCertSecretHoldsPodmanCLIToTheUnitsProgram(t *testing.T) {
 	t.Run("a mismatch writes no secret", func(t *testing.T) {
 		m, rr := certUpdateHost(t)
 		m.Cfg.Podman.CLI = "/opt/other/podman"
-		m.ProgramResolver = func(p string) (string, error) { return p, nil }
+		m.ProgramResolver = podmantest.Resolver(nil)
 		err := m.UpdateServerCertSecret(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "no secret was written") ||
 			!strings.Contains(err.Error(), "/opt/other/podman") {
 			t.Fatalf("err = %v, want a refusal saying no secret was written and naming the program", err)
 		}
 		if secretCreated(rr) {
-			t.Errorf("a secret was created despite the refusal:\n%+v", capCalls(rr))
+			t.Errorf("a secret was created despite the refusal:\n%+v", rr.Calls())
 		}
 	})
 	t.Run("a match writes the secret", func(t *testing.T) {
@@ -330,7 +326,7 @@ func TestUpdateServerCertSecretHoldsPodmanCLIToTheUnitsProgram(t *testing.T) {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
 		if !secretCreated(rr) {
-			t.Errorf("the certificate secret should be written:\n%+v", capCalls(rr))
+			t.Errorf("the certificate secret should be written:\n%+v", rr.Calls())
 		}
 	})
 }

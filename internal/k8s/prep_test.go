@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
 
@@ -66,7 +67,7 @@ func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
 		t.Fatalf("CreateNamespace = %v, want an error naming the namespace", err)
 	}
 	// The client refuses the name before the read runs, so the probe is the one call.
-	if len(rr.Calls()) != 1 || !isCanI(argsOf(rr.Calls()[0])) {
+	if len(rr.Calls()) != 1 || !isCanI((rr.Calls()[0]).Args()) {
 		t.Errorf("calls = %+v, want the probe alone, and no read or apply", rr.Calls())
 	}
 }
@@ -96,8 +97,8 @@ func TestCreateNamespace(t *testing.T) {
 	if err := c.CreateNamespace(context.Background()); err != nil {
 		t.Fatalf("CreateNamespace: %v", err)
 	}
-	got := lastCall(rr)
-	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
+	got := rr.Last()
+	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateNamespace argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
 	if !strings.Contains(string(got.Stdin), "kind: Namespace") || !strings.Contains(string(got.Stdin), "name: solace") {
@@ -132,7 +133,7 @@ func TestDeleteNamespace(t *testing.T) {
 	}
 	got := rr.Calls()[0]
 	want := []string{"delete", "namespace", "solace", "--ignore-not-found", "--timeout=300s"}
-	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), want) {
 		t.Errorf("DeleteNamespace argv = %+v, want Run kubectl %v", got, want)
 	}
 }
@@ -157,8 +158,8 @@ func TestCreateSecretsAdminOnly(t *testing.T) {
 	if calls := afterPreflight(t, rr, "create", "secrets"); len(calls) != 1 {
 		t.Fatalf("CreateSecrets made %d calls after the probe, want 1 apply", len(calls))
 	}
-	got := lastCall(rr)
-	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
+	got := rr.Last()
+	if !viaRunInput(got) || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
 	if !strings.Contains(string(got.Stdin), "name: \"dev-broker-admin\"") || !strings.Contains(string(got.Stdin), "type: Opaque") {
@@ -178,8 +179,8 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	dir := t.TempDir()
 	crt := filepath.Join(dir, "tls.crt")
 	key := filepath.Join(dir, "tls.key")
-	writeFile(t, crt, "CERT\n")
-	writeFile(t, key, "KEY\n")
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
 
 	cfg := adminCfg()
 	cfg.TLS.Cert = crt
@@ -196,8 +197,8 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	if calls := afterPreflight(t, rr, "create", "secrets"); len(calls) != 1 {
 		t.Fatalf("CreateSecrets made %d calls after the probe, want 1 apply", len(calls))
 	}
-	got := lastCall(rr)
-	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
+	got := rr.Last()
+	if !viaRunInput(got) || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v", got)
 	}
 	if strings.Count(string(got.Stdin), "---") != 2 {
@@ -208,7 +209,7 @@ func TestCreateSecretsAllThree(t *testing.T) {
 			t.Errorf("stdin missing %q", want)
 		}
 	}
-	if strings.Contains(strings.Join(argsOf(got), " "), "SECRET-REG-PASS") {
+	if strings.Contains(strings.Join(got.Args(), " "), "SECRET-REG-PASS") {
 		t.Error("registry password leaked into the argv")
 	}
 	if strings.Contains(string(got.Stdin), "SECRET-REG-PASS") {
@@ -259,8 +260,8 @@ func TestCreateSecretsPreflight(t *testing.T) {
 		if err := c.CreateSecrets(context.Background()); err != nil {
 			t.Fatalf("an existing Secret needs no certificate on this host: %v", err)
 		}
-		if strings.Contains(string(lastCall(rr).Stdin), "kubernetes.io/tls") {
-			t.Errorf("no TLS Secret may be applied when none was built:\n%s", string(lastCall(rr).Stdin))
+		if strings.Contains(string(rr.Last().Stdin), "kubernetes.io/tls") {
+			t.Errorf("no TLS Secret may be applied when none was built:\n%s", string(rr.Last().Stdin))
 		}
 	})
 }
@@ -341,7 +342,7 @@ func TestDeleteSecrets(t *testing.T) {
 		}
 		for i, name := range wantNames {
 			want := []string{"delete", "secret", name, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-			if got := calls[i]; !viaRun(got) || !eqArgs(argsOf(got), want) {
+			if got := calls[i]; !viaRun(got) || !slices.Equal(got.Args(), want) {
 				t.Errorf("delete[%d] = %+v, want Run kubectl %v", i, got, want)
 			}
 		}
@@ -369,7 +370,7 @@ func TestDeleteSecrets(t *testing.T) {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
 		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
-			for _, a := range argsOf(call) {
+			for _, a := range call.Args() {
 				if a == "byo-tls-secret" {
 					t.Fatalf("a Secret this tool did not build must not be deleted: %+v", call)
 				}
@@ -388,7 +389,7 @@ func TestDeleteSecrets(t *testing.T) {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
 		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
-			for _, a := range argsOf(call) {
+			for _, a := range call.Args() {
 				if a == "byo-image-pull" {
 					t.Fatalf("a Secret this tool did not build must not be deleted: %+v", call)
 				}
@@ -409,7 +410,7 @@ func TestDeleteSecrets(t *testing.T) {
 		want := []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
 		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
-			if eqArgs(argsOf(call), want) {
+			if slices.Equal(call.Args(), want) {
 				saw = true
 			}
 		}
@@ -431,7 +432,7 @@ func TestDeleteSecrets(t *testing.T) {
 		want := []string{"delete", "secret", "dev-broker-image-pull", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
 		for _, call := range calls {
-			if eqArgs(argsOf(call), want) {
+			if slices.Equal(call.Args(), want) {
 				saw = true
 			}
 		}
@@ -489,10 +490,10 @@ func TestDeleteSecretsLeavesAReferencedAdminSecret(t *testing.T) {
 	}
 	var sawTLS bool
 	for _, call := range afterPreflight(t, rr, "delete", "secrets") {
-		if strings.Contains(strings.Join(argsOf(call), " "), "byo-admin") {
+		if strings.Contains(strings.Join(call.Args(), " "), "byo-admin") {
 			t.Fatalf("a referenced admin Secret must never be deleted: %+v", call)
 		}
-		if eqArgs(argsOf(call), []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}) {
+		if slices.Equal(call.Args(), []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}) {
 			sawTLS = true
 		}
 	}
@@ -546,8 +547,8 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		dir := t.TempDir()
 		crt := filepath.Join(dir, "tls.crt")
 		key := filepath.Join(dir, "tls.key")
-		writeFile(t, crt, "CERT\n")
-		writeFile(t, key, "KEY\n")
+		filetest.WriteFile(t, crt, "CERT\n", 0o600)
+		filetest.WriteFile(t, key, "KEY\n", 0o600)
 		cfg := haCfg()
 		cfg.TLS.Cert = crt
 		cfg.TLS.CertKey = key
@@ -556,8 +557,8 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		got := lastCall(rr)
-		if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
+		got := rr.Last()
+		if !viaRunInput(got) || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 			t.Fatalf("UpdateServerCertSecret argv = %+v", got)
 		}
 		if !strings.Contains(string(got.Stdin), "kubernetes.io/tls") || !strings.Contains(string(got.Stdin), "name: \"dev-broker-tls\"") {
@@ -578,8 +579,8 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		dir := t.TempDir()
 		crt := filepath.Join(dir, "tls.crt")
 		key := filepath.Join(dir, "tls.key")
-		writeFile(t, crt, "CERT\n")
-		writeFile(t, key, "KEY\n")
+		filetest.WriteFile(t, crt, "CERT\n", 0o600)
+		filetest.WriteFile(t, key, "KEY\n", 0o600)
 		cfg := haCfg()
 		cfg.TLS.Cert, cfg.TLS.CertKey = crt, key
 		rr := fakeFrom(replies{})
@@ -587,7 +588,7 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		if got := lastCall(rr); !strings.Contains(string(got.Stdin), "name: \"dev-broker-tls\"") {
+		if got := rr.Last(); !strings.Contains(string(got.Stdin), "name: \"dev-broker-tls\"") {
 			t.Errorf("the rotation must apply the Secret under the derived name the CR references:\n%s", string(got.Stdin))
 		}
 	})
@@ -817,7 +818,7 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GenBroker: %v", err)
 			}
-			if got := secretNamesIn(string(stream)); !eqArgs(got, tc.secrets) {
+			if got := secretNamesIn(string(stream)); !slices.Equal(got, tc.secrets) {
 				t.Errorf("generate prints Secrets %v, want %v:\n%s", got, tc.secrets, stream)
 			}
 			adminLine := "  adminCredentialsSecret: \"" + tc.crAdmin + "\"\n"
@@ -858,7 +859,7 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 				appliedSecrets = append(appliedSecrets, secretNamesIn(string(call.Stdin))...)
 			}
 			sort.Strings(appliedSecrets)
-			if !eqArgs(appliedSecrets, tc.secrets) {
+			if !slices.Equal(appliedSecrets, tc.secrets) {
 				t.Errorf("deploy applies Secrets %v, want %v", appliedSecrets, tc.secrets)
 			}
 			wantApplies := 2 // Namespace, CR
@@ -876,12 +877,12 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 			}
 			var deleted []string
 			for _, call := range rr.Calls() {
-				if len(argsOf(call)) > 2 && argsOf(call)[0] == "delete" && argsOf(call)[1] == "secret" {
-					deleted = append(deleted, argsOf(call)[2])
+				if len(call.Args()) > 2 && call.Args()[0] == "delete" && call.Args()[1] == "secret" {
+					deleted = append(deleted, call.Args()[2])
 				}
 			}
 			sort.Strings(deleted)
-			if !eqArgs(deleted, tc.secrets) {
+			if !slices.Equal(deleted, tc.secrets) {
 				t.Errorf("remove deletes Secrets %v, want %v", deleted, tc.secrets)
 			}
 			if tc.neverRef != "" {
@@ -938,8 +939,8 @@ func tlsCfg(t *testing.T) *config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	crt, key := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
-	writeFile(t, crt, "CERT\n")
-	writeFile(t, key, "KEY\n")
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
 	cfg := haCfg()
 	cfg.TLS.Cert, cfg.TLS.CertKey = crt, key
 	return cfg
@@ -975,13 +976,13 @@ func TestServerCertChanged(t *testing.T) {
 			if got != tc.want {
 				t.Errorf("changed = %t, want %t", got, tc.want)
 			}
-			call := lastCall(rr)
-			if !slices.Contains(argsOf(call), "dev-broker-tls") || !slices.Contains(argsOf(call), "--ignore-not-found") {
-				t.Errorf("argv = %v, want a get of the derived Secret that tolerates its absence", argsOf(call))
+			call := rr.Last()
+			if !slices.Contains(call.Args(), "dev-broker-tls") || !slices.Contains(call.Args(), "--ignore-not-found") {
+				t.Errorf("argv = %v, want a get of the derived Secret that tolerates its absence", call.Args())
 			}
-			for _, a := range argsOf(call) {
+			for _, a := range call.Args() {
 				if a == "json" || a == "yaml" || (strings.HasPrefix(a, "jsonpath=") && strings.Contains(a, ".data")) {
-					t.Errorf("argv = %v must read only the name and the annotation, never the data", argsOf(call))
+					t.Errorf("argv = %v must read only the name and the annotation, never the data", call.Args())
 				}
 			}
 		})
@@ -1016,8 +1017,8 @@ func TestBrokerPodsExist(t *testing.T) {
 		if got := c.BrokerPodsExist(context.Background()); got != tc.want {
 			t.Errorf("out=%q err=%v: BrokerPodsExist = %t, want %t", tc.out, tc.err, got, tc.want)
 		}
-		if call := lastCall(rr); !slices.Contains(argsOf(call), "dev-broker-pubsubplus-p-0") {
-			t.Errorf("argv = %v, want the primary pod", argsOf(call))
+		if call := rr.Last(); !slices.Contains(call.Args(), "dev-broker-pubsubplus-p-0") {
+			t.Errorf("argv = %v, want the primary pod", call.Args())
 		}
 		// A failed read answers false, but never silently: the renewed certificate is in
 		// the Secret while a running broker serves the old one, so the way to finish is named.
@@ -1077,7 +1078,7 @@ func TestCreateNamespaceStopsWhenTheCreateProbeIsUnanswered(t *testing.T) {
 	if strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("an unanswered probe is not a refusal: %v", err)
 	}
-	if viaRunInput(lastCall(rr)) {
+	if viaRunInput(rr.Last()) {
 		t.Errorf("nothing may be applied: %+v", rr.Calls())
 	}
 }
@@ -1093,7 +1094,7 @@ func TestCreateNamespaceSkipsANamespaceThatExists(t *testing.T) {
 		t.Fatalf("an existing namespace must not need create on namespaces: %v", err)
 	}
 	want := []string{"get", "namespace", "solace", "--ignore-not-found", "-o", "name"}
-	if len(rr.Calls()) != 1 || !eqArgs(argsOf(rr.Calls()[0]), want) {
+	if len(rr.Calls()) != 1 || !slices.Equal((rr.Calls()[0]).Args(), want) {
 		t.Errorf("calls = %+v, want only the read %v", rr.Calls(), want)
 	}
 }
@@ -1109,7 +1110,7 @@ func TestCreateNamespaceCreatesAnAbsentNamespace(t *testing.T) {
 	if len(rr.Calls()) != 3 {
 		t.Fatalf("calls = %+v, want the read, the probe and the apply", rr.Calls())
 	}
-	if argsOf(rr.Calls()[0])[0] != "get" || !isCanI(argsOf(rr.Calls()[1])) || !viaRunInput(rr.Calls()[2]) {
+	if (rr.Calls()[0]).Args()[0] != "get" || !isCanI((rr.Calls()[1]).Args()) || !viaRunInput(rr.Calls()[2]) {
 		t.Errorf("order = %+v, want the read, then `auth can-i create namespaces`, then the apply", rr.Calls())
 	}
 }
@@ -1140,7 +1141,7 @@ func TestCreateNamespaceDecidesByTheProbeWhenTheReadFails(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, want an error: %v", err, tc.wantErr)
 			}
-			if applied := viaRunInput(lastCall(rr)); applied != tc.wantApply {
+			if applied := viaRunInput(rr.Last()); applied != tc.wantApply {
 				t.Errorf("applied = %v, want %v (calls %+v)", applied, tc.wantApply, rr.Calls())
 			}
 			if tc.wantWarn != "" && !strings.Contains(narration.String(), tc.wantWarn) {

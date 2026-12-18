@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func (f fixtures) script() runnertest.Script {
 		if c.Stdin != nil {
 			return runnertest.Reply{}
 		}
-		out, err := f.output(argsOf(c))
+		out, err := f.output(c.Args())
 		return runnertest.Reply{Stdout: string(out), Err: err}
 	}
 }
@@ -73,7 +74,7 @@ func reads(rr *runnertest.Fake) []string {
 	var out []string
 	for _, c := range rr.Calls() {
 		if viaOutput(c) {
-			out = append(out, strings.Join(argsOf(c), " "))
+			out = append(out, strings.Join(c.Args(), " "))
 		}
 	}
 	return out
@@ -403,7 +404,7 @@ func TestClusterReportAsksForEveryNamespaceThroughTheFind(t *testing.T) {
 		t.Fatalf("ClusterReport: %v", err)
 	}
 	want := []string{"get", "pubsubpluseventbrokers", "--all-namespaces", "-o", "json"}
-	if len(rr.Calls()) != 1 || !eqArgs(argsOf(rr.Calls()[0]), want) {
+	if len(rr.Calls()) != 1 || !slices.Equal((rr.Calls()[0]).Args(), want) {
 		t.Errorf("calls = %+v, want one read %v and no selector", rr.Calls(), want)
 	}
 	if !strings.Contains(buf.String(), "dev-broker") {
@@ -415,7 +416,7 @@ func TestClusterReportAsksForEveryNamespaceThroughTheFind(t *testing.T) {
 // list every namespace gets a warning and the env file's own namespace, found the same way.
 func TestClusterReportFallsBackToTheNamespaceWhenTheClusterListIsRefused(t *testing.T) {
 	rr := fakeFrom(replies{
-		outErrQueue: []error{exitFailure{"exit status 1"}, nil},
+		outErrQueue: []error{runnertest.Exit("exit status 1", 1), nil},
 		stderrQueue: []string{forbiddenGet},
 		outQueue:    [][]byte{nil, []byte(ownedBrokerListJSON)},
 	})
@@ -425,7 +426,7 @@ func TestClusterReportFallsBackToTheNamespaceWhenTheClusterListIsRefused(t *test
 	if err := c.ClusterReport(context.Background(), false); err != nil {
 		t.Fatalf("ClusterReport: %v", err)
 	}
-	if len(rr.Calls()) != 2 || !eqArgs(argsOf(rr.Calls()[1]), []string{"get", "pubsubpluseventbrokers", "-n", "solace", "-o", "json"}) {
+	if len(rr.Calls()) != 2 || !slices.Equal((rr.Calls()[1]).Args(), []string{"get", "pubsubpluseventbrokers", "-n", "solace", "-o", "json"}) {
 		t.Errorf("calls = %+v, want the cluster-wide read and then the namespace's", rr.Calls())
 	}
 	if !strings.Contains(logs.String(), "was refused") || !strings.Contains(logs.String(), "listing namespace solace only") {
@@ -446,7 +447,7 @@ func TestClusterReportFailsWhenNeitherListIsAnswered(t *testing.T) {
 		wantIn string
 	}{
 		{"unreachable", fakeFrom(replies{outErr: errFake}), 1, "listing brokers across the cluster"},
-		{"refused twice", fakeFrom(replies{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}), 2, "--all needs list on"},
+		{"refused twice", fakeFrom(replies{outErr: runnertest.Exit("exit status 1", 1), stderr: forbiddenGet}), 2, "--all needs list on"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewCluster(tc.rr, loadK8s(t), nil, &bytes.Buffer{})

@@ -3,6 +3,7 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,9 +19,9 @@ func TestDescribeBroker(t *testing.T) {
 	if err := c.DescribeBroker(context.Background(), config.Backup); err != nil {
 		t.Fatalf("DescribeBroker: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	want := []string{"describe", "pod", "-n", "solace", "dev-broker-pubsubplus-b-0"}
-	if !viaRun(got) || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || !slices.Equal(got.Args(), want) {
 		t.Errorf("DescribeBroker argv = %+v, want Run kubectl %v", got, want)
 	}
 }
@@ -31,9 +32,9 @@ func TestDescribeLB(t *testing.T) {
 	if err := c.DescribeLB(context.Background()); err != nil {
 		t.Fatalf("DescribeLB: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	want := []string{"describe", "service/dev-broker-pubsubplus", "-n", "solace"}
-	if !viaRun(got) || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || !slices.Equal(got.Args(), want) {
 		t.Errorf("DescribeLB argv = %+v, want Run kubectl %v", got, want)
 	}
 }
@@ -44,9 +45,9 @@ func TestLogs(t *testing.T) {
 	if err := c.Logs(context.Background(), config.Primary, runner.LogOptions{Follow: true, Tail: 100}); err != nil {
 		t.Fatalf("Logs: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	want := []string{"logs", "dev-broker-pubsubplus-p-0", "-n", "solace", "-f", "--tail", "100"}
-	if !viaRun(got) || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || !slices.Equal(got.Args(), want) {
 		t.Errorf("Logs argv = %+v, want Run kubectl %v", got, want)
 	}
 }
@@ -58,9 +59,9 @@ func TestCLIAndShellAreInteractive(t *testing.T) {
 		if err := c.CLI(context.Background(), config.Monitor); err != nil {
 			t.Fatalf("CLI: %v", err)
 		}
-		got := lastCall(rr)
+		got := rr.Last()
 		want := []string{"exec", "-i", "-t", "dev-broker-pubsubplus-m-0", "-n", "solace", "--", "cli", "-A"}
-		if !viaAttach(got) || !eqArgs(argsOf(got), want) {
+		if !viaAttach(got) || !slices.Equal(got.Args(), want) {
 			t.Errorf("CLI argv = %+v, want RunInteractive kubectl %v", got, want)
 		}
 	})
@@ -70,9 +71,9 @@ func TestCLIAndShellAreInteractive(t *testing.T) {
 		if err := c.Shell(context.Background(), config.Primary); err != nil {
 			t.Fatalf("Shell: %v", err)
 		}
-		got := lastCall(rr)
+		got := rr.Last()
 		want := []string{"exec", "-i", "-t", "dev-broker-pubsubplus-p-0", "-n", "solace", "--", "bash"}
-		if !viaAttach(got) || !eqArgs(argsOf(got), want) {
+		if !viaAttach(got) || !slices.Equal(got.Args(), want) {
 			t.Errorf("Shell argv = %+v, want RunInteractive kubectl %v", got, want)
 		}
 	})
@@ -91,7 +92,7 @@ func TestCopyFrom(t *testing.T) {
 			t.Fatalf("CopyFrom made %d calls, want 2", len(rr.Calls()))
 		}
 		want := []string{"cp", "-n", "solace", "dev-broker-pubsubplus-p-0:/usr/sw/jail/logs/a.log", "a.log"}
-		if got := rr.Calls()[0]; !viaRun(got) || !eqArgs(argsOf(got), want) {
+		if got := rr.Calls()[0]; !viaRun(got) || !slices.Equal(got.Args(), want) {
 			t.Errorf("CopyFrom call[0] = %+v, want Run kubectl %v", got, want)
 		}
 	})
@@ -123,9 +124,9 @@ func TestCopyInto(t *testing.T) {
 		if err := c.CopyInto(context.Background(), config.Backup, []string{"local.cli"}, "/usr/sw/jail"); err != nil {
 			t.Fatalf("CopyInto: %v", err)
 		}
-		got := lastCall(rr)
+		got := rr.Last()
 		want := []string{"cp", "-n", "solace", "local.cli", "dev-broker-pubsubplus-b-0:/usr/sw/jail"}
-		if !viaRun(got) || !eqArgs(argsOf(got), want) {
+		if !viaRun(got) || !slices.Equal(got.Args(), want) {
 			t.Errorf("CopyInto argv = %+v, want Run kubectl %v", got, want)
 		}
 	})
@@ -136,10 +137,10 @@ func TestCopyInto(t *testing.T) {
 		if err := c.CopyInto(context.Background(), config.Primary, []string{"local.cli"}, ""); err != nil {
 			t.Fatalf("CopyInto: %v", err)
 		}
-		got := lastCall(rr)
+		got := rr.Last()
 		want := []string{"cp", "-n", "solace", "local.cli", "dev-broker-pubsubplus-p-0:."}
-		if !eqArgs(argsOf(got), want) {
-			t.Errorf("CopyInto default-dir argv = %v, want %v", argsOf(got), want)
+		if !slices.Equal(got.Args(), want) {
+			t.Errorf("CopyInto default-dir argv = %v, want %v", got.Args(), want)
 		}
 	})
 	t.Run("empty file list is an error", func(t *testing.T) {
@@ -174,16 +175,16 @@ func TestRestartPod(t *testing.T) {
 		t.Fatalf("RestartPod made %d calls, want 3 (probe + delete + rollout status)", len(rr.Calls()))
 	}
 	wantProbe := []string{"auth", "can-i", "delete", "pods", "-n", "solace"}
-	if !eqArgs(argsOf(rr.Calls()[0]), wantProbe) {
-		t.Errorf("probe argv = %v, want %v", argsOf(rr.Calls()[0]), wantProbe)
+	if !slices.Equal((rr.Calls()[0]).Args(), wantProbe) {
+		t.Errorf("probe argv = %v, want %v", (rr.Calls()[0]).Args(), wantProbe)
 	}
 	wantDelete := []string{"delete", "pod", "dev-broker-pubsubplus-b-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-	if !eqArgs(argsOf(rr.Calls()[1]), wantDelete) {
-		t.Errorf("delete argv = %v, want %v", argsOf(rr.Calls()[1]), wantDelete)
+	if !slices.Equal((rr.Calls()[1]).Args(), wantDelete) {
+		t.Errorf("delete argv = %v, want %v", (rr.Calls()[1]).Args(), wantDelete)
 	}
 	wantWait := []string{"rollout", "status", "statefulset/dev-broker-pubsubplus-b", "-n", "solace", "--timeout=300s"}
-	if !eqArgs(argsOf(rr.Calls()[2]), wantWait) {
-		t.Errorf("rollout argv = %v, want %v", argsOf(rr.Calls()[2]), wantWait)
+	if !slices.Equal((rr.Calls()[2]).Args(), wantWait) {
+		t.Errorf("rollout argv = %v, want %v", (rr.Calls()[2]).Args(), wantWait)
 	}
 }
 
@@ -250,7 +251,7 @@ func TestRestartPodRefusedProbeDeletesNothing(t *testing.T) {
 			if err == nil {
 				t.Fatal("RestartPod must fail when the probe is not answered yes")
 			}
-			if len(tc.rr.Calls()) != 1 || !isCanI(argsOf(tc.rr.Calls()[0])) {
+			if len(tc.rr.Calls()) != 1 || !isCanI((tc.rr.Calls()[0]).Args()) {
 				t.Errorf("calls = %+v, want the probe alone: nothing may be deleted or waited for", tc.rr.Calls())
 			}
 		})
@@ -267,18 +268,18 @@ func TestRestartRolling(t *testing.T) {
 		if len(rr.Calls()) != 7 {
 			t.Fatalf("RestartRolling(HA) made %d calls, want 7 (one probe, then delete+wait x3)", len(rr.Calls()))
 		}
-		if !isCanI(argsOf(rr.Calls()[0])) {
-			t.Errorf("the first call = %v, want the one `delete pods` probe", argsOf(rr.Calls()[0]))
+		if !isCanI((rr.Calls()[0]).Args()) {
+			t.Errorf("the first call = %v, want the one `delete pods` probe", (rr.Calls()[0]).Args())
 		}
 		// Monitor first, primary last: the delete calls carry the pod names.
 		for i, want := range []string{"dev-broker-pubsubplus-m-0", "dev-broker-pubsubplus-b-0", "dev-broker-pubsubplus-p-0"} {
-			if got := argsOf(rr.Calls()[1+i*2])[2]; got != want {
+			if got := (rr.Calls()[1+i*2]).Args()[2]; got != want {
 				t.Errorf("delete %d targeted %q, want %q", i, got, want)
 			}
 		}
 		probes := 0
 		for _, c := range rr.Calls() {
-			if isCanI(argsOf(c)) {
+			if isCanI(c.Args()) {
 				probes++
 			}
 		}
@@ -332,7 +333,7 @@ func TestRestartRolling(t *testing.T) {
 		if err := newCluster(rr).RestartRolling(context.Background()); err == nil {
 			t.Fatal("RestartRolling must fail when the probe is refused")
 		}
-		if len(rr.Calls()) != 1 || !isCanI(argsOf(rr.Calls()[0])) {
+		if len(rr.Calls()) != 1 || !isCanI((rr.Calls()[0]).Args()) {
 			t.Errorf("calls = %+v, want the probe alone", rr.Calls())
 		}
 	})
@@ -351,14 +352,14 @@ func TestReplicasStart(t *testing.T) {
 		wantProbe := []string{"auth", "can-i", "patch", "statefulsets", "--subresource", "scale", "-n", "solace"}
 		wantScale := []string{"scale", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--replicas=1"}
 		wantRollout := []string{"rollout", "status", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--timeout=300s"}
-		if !eqArgs(argsOf(rr.Calls()[0]), wantProbe) {
-			t.Errorf("probe argv = %v, want %v", argsOf(rr.Calls()[0]), wantProbe)
+		if !slices.Equal((rr.Calls()[0]).Args(), wantProbe) {
+			t.Errorf("probe argv = %v, want %v", (rr.Calls()[0]).Args(), wantProbe)
 		}
-		if !eqArgs(argsOf(rr.Calls()[1]), wantScale) {
-			t.Errorf("scale argv = %v, want %v", argsOf(rr.Calls()[1]), wantScale)
+		if !slices.Equal((rr.Calls()[1]).Args(), wantScale) {
+			t.Errorf("scale argv = %v, want %v", (rr.Calls()[1]).Args(), wantScale)
 		}
-		if !eqArgs(argsOf(rr.Calls()[2]), wantRollout) {
-			t.Errorf("rollout argv = %v, want %v", argsOf(rr.Calls()[2]), wantRollout)
+		if !slices.Equal((rr.Calls()[2]).Args(), wantRollout) {
+			t.Errorf("rollout argv = %v, want %v", (rr.Calls()[2]).Args(), wantRollout)
 		}
 	})
 	t.Run("standalone scales only the primary", func(t *testing.T) {
@@ -418,7 +419,7 @@ func TestReplicasStart(t *testing.T) {
 		if err := newCluster(rr).ReplicasStart(context.Background()); err == nil {
 			t.Fatal("ReplicasStart must fail when the probe is refused")
 		}
-		if len(rr.Calls()) != 1 || !isCanI(argsOf(rr.Calls()[0])) {
+		if len(rr.Calls()) != 1 || !isCanI((rr.Calls()[0]).Args()) {
 			t.Errorf("calls = %+v, want the probe alone: nothing may be scaled or waited for", rr.Calls())
 		}
 	})
@@ -435,12 +436,12 @@ func TestReplicasStop(t *testing.T) {
 			t.Fatalf("ReplicasStop(HA) made %d calls, want 4 (one probe, then 3 scales)", len(rr.Calls()))
 		}
 		wantProbe := []string{"auth", "can-i", "patch", "statefulsets", "--subresource", "scale", "-n", "solace"}
-		if !eqArgs(argsOf(rr.Calls()[0]), wantProbe) {
-			t.Errorf("probe argv = %v, want %v", argsOf(rr.Calls()[0]), wantProbe)
+		if !slices.Equal((rr.Calls()[0]).Args(), wantProbe) {
+			t.Errorf("probe argv = %v, want %v", (rr.Calls()[0]).Args(), wantProbe)
 		}
 		want := []string{"scale", "statefulset/dev-broker-pubsubplus-p", "-n", "solace", "--replicas=0"}
-		if !eqArgs(argsOf(rr.Calls()[1]), want) {
-			t.Errorf("scale-down argv = %v, want %v", argsOf(rr.Calls()[1]), want)
+		if !slices.Equal((rr.Calls()[1]).Args(), want) {
+			t.Errorf("scale-down argv = %v, want %v", (rr.Calls()[1]).Args(), want)
 		}
 	})
 	t.Run("standalone scales only the primary", func(t *testing.T) {
@@ -471,7 +472,7 @@ func TestReplicasStop(t *testing.T) {
 		if err := newCluster(rr).ReplicasStop(context.Background()); err == nil {
 			t.Fatal("ReplicasStop must fail when the probe is refused")
 		}
-		if len(rr.Calls()) != 1 || !isCanI(argsOf(rr.Calls()[0])) {
+		if len(rr.Calls()) != 1 || !isCanI((rr.Calls()[0]).Args()) {
 			t.Errorf("calls = %+v, want the probe alone: nothing may be scaled", rr.Calls())
 		}
 	})

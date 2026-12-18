@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -365,7 +366,7 @@ func TestAmbiguousOperatorAbortsTheDeploy(t *testing.T) {
 		t.Error("an ambiguous install must stop the deploy, not reach a question")
 	}
 	calls := afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"})
-	if len(calls) != 1 || !eqArgs(argsOf(calls[0]), []string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
+	if len(calls) != 1 || !slices.Equal(calls[0].Args(), []string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
 		t.Errorf("calls after the probe = %+v, want only the one cluster-wide read", calls)
 	}
 }
@@ -458,7 +459,7 @@ func TestFindOperatorDeploymentFallsBackWhenTheClusterWideListFails(t *testing.T
 				t.Fatalf("made %d reads, want %d: %+v", len(rr.Calls()), len(want), rr.Calls())
 			}
 			for i, w := range want {
-				if !viaOutput(rr.Calls()[i]) || !eqArgs(argsOf(rr.Calls()[i]), w) {
+				if !viaOutput(rr.Calls()[i]) || !slices.Equal((rr.Calls()[i]).Args(), w) {
 					t.Errorf("read %d = %+v, want Output %v", i, rr.Calls()[i], w)
 				}
 			}
@@ -537,12 +538,12 @@ func TestOperatorReleaseUnderADeniedList(t *testing.T) {
 			if viaRunInput(call) {
 				t.Fatalf("the operator was DELETED while team-a still needs it: %+v", call)
 			}
-			if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
-				setEnv = argsOf(call)
+			if len(call.Args()) > 1 && call.Args()[0] == "set" && call.Args()[1] == "env" {
+				setEnv = call.Args()
 			}
 		}
 		want := []string{"set", "env", operatorDeployRef, "-n", "op-ns", "WATCH_NAMESPACE=team-a"}
-		if !eqArgs(setEnv, want) {
+		if !slices.Equal(setEnv, want) {
 			t.Errorf("set env argv = %v, want %v", setEnv, want)
 		}
 	})
@@ -605,7 +606,7 @@ func TestOperatorReleaseNarrowsInsteadOfRemoving(t *testing.T) {
 	}
 	var setEnv *runnertest.Call
 	for _, call := range rr.Calls() {
-		if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
+		if len(call.Args()) > 1 && call.Args()[0] == "set" && call.Args()[1] == "env" {
 			found := call
 			setEnv = &found
 		}
@@ -617,9 +618,9 @@ func TestOperatorReleaseNarrowsInsteadOfRemoving(t *testing.T) {
 		t.Fatalf("no `set env` call: the watch list should have been narrowed.\ncalls: %+v\n%s",
 			rr.Calls(), buf.String())
 	}
-	joined := strings.Join(argsOf(*setEnv), " ")
+	joined := strings.Join((*setEnv).Args(), " ")
 	if !strings.Contains(joined, "WATCH_NAMESPACE=team-a") || strings.Contains(joined, "solace") {
-		t.Errorf("set env argv = %v, want WATCH_NAMESPACE=team-a with our namespace dropped", argsOf(*setEnv))
+		t.Errorf("set env argv = %v, want WATCH_NAMESPACE=team-a with our namespace dropped", (*setEnv).Args())
 	}
 }
 
@@ -639,8 +640,8 @@ func TestSetWatchRefusesAnEmptyList(t *testing.T) {
 		}
 	}
 	for _, call := range rr.Calls() {
-		if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" {
-			t.Errorf("a refused setWatch still issued %v", argsOf(call))
+		if len(call.Args()) > 1 && call.Args()[0] == "set" {
+			t.Errorf("a refused setWatch still issued %v", call.Args())
 		}
 	}
 }
@@ -810,14 +811,14 @@ func TestOperatorReleaseDeletesTheOperatorWhenTheEnvFileCoversEveryNamespace(t *
 		}
 		var deletes []runnertest.Call
 		for _, call := range rr.Calls() {
-			if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
-				t.Errorf("the watch list was narrowed instead of the operator being removed: %v", argsOf(call))
+			if len(call.Args()) > 1 && call.Args()[0] == "set" && call.Args()[1] == "env" {
+				t.Errorf("the watch list was narrowed instead of the operator being removed: %v", call.Args())
 			}
 			if viaRunInput(call) {
 				deletes = append(deletes, call)
 			}
 		}
-		if len(deletes) != 1 || !eqArgs(argsOf(deletes[0]), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+		if len(deletes) != 1 || !slices.Equal(deletes[0].Args(), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 			t.Fatalf("RunInput calls = %+v, want exactly one `delete -f - --ignore-not-found --timeout=300s`", deletes)
 		}
 		if !strings.Contains(string(deletes[0].Stdin), "kind: Deployment") ||

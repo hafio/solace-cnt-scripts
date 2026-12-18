@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/spf13/cobra"
@@ -102,11 +103,11 @@ func TestGenPathNeverExecutes(t *testing.T) {
 	root.SetArgs([]string{"broker", "generate", "--platform", "kubernetes", "--env", writeRuntimeEnv(t, "curl")})
 	root.SetOut(nil)
 	root.SetErr(nil)
-	_ = captureStdout(t, func() { _ = root.Execute() })
+	_ = capturetest.Stdout(t, func() { _ = root.Execute() })
 	// Whatever the outcome, no runner was ever handed a command: App.load builds
 	// the Runner, and nothing under `generate` calls it.
-	if rr, ok := app.Runner.(*runnertest.Fake); ok && len(opCalls(rr)) > 0 {
-		t.Errorf("the gen path executed %d command(s): %+v", len(opCalls(rr)), opCalls(rr))
+	if rr, ok := app.Runner.(*runnertest.Fake); ok && len(rr.Calls()) > 0 {
+		t.Errorf("the gen path executed %d command(s): %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -122,7 +123,7 @@ func TestAnnounceKubeContext(t *testing.T) {
 		}
 		cfg.K8s.Context = "dev-cluster"
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
-		got := captureStderr(t, a.announceKubeContext)
+		got := capturetest.Stderr(t, a.announceKubeContext)
 		if a.kubeContext != "dev-cluster" || !strings.Contains(got, `kube-context: "dev-cluster"`) {
 			t.Errorf("kubeContext = %q, stderr = %q, want the configured context named", a.kubeContext, got)
 		}
@@ -142,7 +143,7 @@ func TestAnnounceKubeContext(t *testing.T) {
 			t.Fatalf("Load: %v", err)
 		}
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
-		got := captureStderr(t, a.announceKubeContext)
+		got := capturetest.Stderr(t, a.announceKubeContext)
 		if a.kubeContext != "prod-cluster" || !strings.Contains(got, `kube-context: "prod-cluster"`) {
 			t.Errorf("kubeContext = %q, stderr = %q, want the current context named", a.kubeContext, got)
 		}
@@ -153,7 +154,7 @@ func TestAnnounceKubeContext(t *testing.T) {
 			t.Fatalf("Load: %v", err)
 		}
 		a := &App{Cfg: cfg, Platform: config.Docker}
-		if got := captureStderr(t, a.announceKubeContext); got != "" || a.kubeContext != "" {
+		if got := capturetest.Stderr(t, a.announceKubeContext); got != "" || a.kubeContext != "" {
 			t.Errorf("kubeContext = %q, stderr = %q, want nothing on docker", a.kubeContext, got)
 		}
 	})

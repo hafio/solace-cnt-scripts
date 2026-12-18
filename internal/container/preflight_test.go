@@ -43,15 +43,15 @@ func TestPreflightRunsBeforeAnything(t *testing.T) {
 			m.Geteuid = func() int { return 0 }
 			_ = tc.call(m) // the operation's own outcome is asserted elsewhere
 
-			if len(capCalls(rr)) == 0 {
+			if len(rr.Calls()) == 0 {
 				t.Fatal("no calls recorded: the read-only `info` probe must run first")
 			}
-			first := capCalls(rr)[0]
-			if !viaOutput(first.call) || !eqArgs(first.args, []string{"info"}) {
+			first := rr.Calls()[0]
+			if !viaOutput(first) || !slices.Equal(first.Args(), []string{"info"}) {
 				t.Fatalf("first call = %+v, want the Output `info` probe", first)
 			}
-			if first.name != string(tc.p) {
-				t.Errorf("probe ran %q, want the configured runtime %q", first.name, tc.p)
+			if first.Name() != string(tc.p) {
+				t.Errorf("probe ran %q, want the configured runtime %q", first.Name(), tc.p)
 			}
 		})
 	}
@@ -82,8 +82,8 @@ func TestPreflightFailureStopsTheDeploy(t *testing.T) {
 		t.Errorf("error = %v, want it to carry the engine's own error", msg)
 	}
 	// Nothing else run: no compose, no probe, no secret.
-	if len(capCalls(rr)) != 1 {
-		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(capCalls(rr)), capCalls(rr))
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -108,8 +108,8 @@ func TestPreflightFailureStopsLifecycle(t *testing.T) {
 			if err := tc.call(m); err == nil {
 				t.Fatalf("%s must fail when the engine cannot be reached", tc.name)
 			}
-			if len(capCalls(rr)) != 1 {
-				t.Errorf("%d call(s) made after a failed preflight, want only the probe: %+v", len(capCalls(rr)), capCalls(rr))
+			if len(rr.Calls()) != 1 {
+				t.Errorf("%d call(s) made after a failed preflight, want only the probe: %+v", len(rr.Calls()), rr.Calls())
 			}
 		})
 	}
@@ -328,8 +328,8 @@ func TestAnEngineThatDoesNotAnswerRunsNothingElse(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "daemon is down") {
 				t.Fatalf("err = %v, want the engine's own error", err)
 			}
-			if len(capCalls(rr)) != 1 || !eqArgs(capCalls(rr)[0].args, []string{"info"}) {
-				t.Errorf("calls = %+v, want `info` alone", capCalls(rr))
+			if len(rr.Calls()) != 1 || !slices.Equal(rr.Calls()[0].Args(), []string{"info"}) {
+				t.Errorf("calls = %+v, want `info` alone", rr.Calls())
 			}
 			if m.EngineChecked {
 				t.Error("a refused check must not count as made")
@@ -345,8 +345,8 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 	ctx := context.Background()
 	infos := func(rr *runnertest.Fake) int {
 		n := 0
-		for _, c := range capCalls(rr) {
-			if eqArgs(c.args, []string{"info"}) {
+		for _, c := range rr.Calls() {
+			if slices.Equal(c.Args(), []string{"info"}) {
 				n++
 			}
 		}
@@ -361,7 +361,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if n := infos(rr); n != 1 {
-			t.Errorf("%d `info` calls, want 1:\n%+v", n, capCalls(rr))
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.Calls())
 		}
 	})
 	t.Run("a deploy checks once however many steps need it", func(t *testing.T) {
@@ -371,7 +371,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if n := infos(rr); n != 1 {
-			t.Errorf("%d `info` calls, want 1:\n%+v", n, capCalls(rr))
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.Calls())
 		}
 	})
 	t.Run("a check the caller already made is not made again", func(t *testing.T) {
@@ -381,7 +381,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if n := infos(rr); n != 0 {
-			t.Errorf("%d `info` calls, want none:\n%+v", n, capCalls(rr))
+			t.Errorf("%d `info` calls, want none:\n%+v", n, rr.Calls())
 		}
 	})
 	t.Run("a failed check is asked again", func(t *testing.T) {
@@ -395,7 +395,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Status after the daemon came up: %v", err)
 		}
 		if n := infos(rr); n != 2 {
-			t.Errorf("%d `info` calls, want 2 (one refused, one answered):\n%+v", n, capCalls(rr))
+			t.Errorf("%d `info` calls, want 2 (one refused, one answered):\n%+v", n, rr.Calls())
 		}
 	})
 }

@@ -3,6 +3,7 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -277,38 +278,21 @@ func afterPreflight(t *testing.T, rr *runnertest.Fake, verb, resource string) []
 	} else {
 		want = append(want, "-n", "solace")
 	}
-	if !viaOutput(first) || !eqArgs(argsOf(first), want) {
+	if !viaOutput(first) || !slices.Equal(first.Args(), want) {
 		t.Fatalf("first call = %+v, want the preflight probe Output %v", first, want)
 	}
 	return calls[1:]
 }
 
-// lastCall is the call rr recorded last, or the zero Call when it recorded none.
-func lastCall(rr *runnertest.Fake) runnertest.Call {
-	calls := rr.Calls()
-	if len(calls) == 0 {
-		return runnertest.Call{}
-	}
-	return calls[len(calls)-1]
-}
-
-// argsOf is a call's argv without the program: what the recorded calls used to call args.
-func argsOf(c runnertest.Call) []string {
-	if len(c.Argv) == 0 {
-		return nil
-	}
-	return c.Argv[1:]
-}
-
-// The five ways a call used to be named. A call is streamed when its stdout is the
-// process's own (Call.Streamed) and attached when it went through Attach; a call that
-// carries stdin is the Input form of its kind.
+// The five ways a call used to be named, as one line each over the Call's own methods. A call is
+// streamed when its stdout was the process's own (Call.Streamed) and attached when it went
+// through Attach; a call that carries stdin is the Input form of its kind. Env is not told apart.
 
 // viaOutput is a captured call with no stdin (Output).
-func viaOutput(c runnertest.Call) bool { return !c.Attach && !c.Streamed() && c.Stdin == nil }
+func viaOutput(c runnertest.Call) bool { return c.Captured() && c.Stdin == nil }
 
 // viaOutputInput is a captured call that carries stdin (OutputInput).
-func viaOutputInput(c runnertest.Call) bool { return !c.Attach && !c.Streamed() && c.Stdin != nil }
+func viaOutputInput(c runnertest.Call) bool { return c.Captured() && c.Stdin != nil }
 
 // viaRun is a streamed call with no stdin (Run).
 func viaRun(c runnertest.Call) bool { return c.Streamed() && c.Stdin == nil }
@@ -322,42 +306,17 @@ func viaAttach(c runnertest.Call) bool { return c.Attach }
 // wantCall is the shape a transport test expects of the call it made: how it ran (kind),
 // the whole argv and the stdin it carried.
 type wantCall struct {
-	kind  string // Run | RunInput | RunInteractive | Output | OutputInput
+	kind  string // Call.Kind: captured, captured+stdin, streamed, streamed+stdin or attached
 	argv  []string
 	stdin string
 }
 
 // shapeOf reads a recorded call as a wantCall.
-func shapeOf(c runnertest.Call) wantCall {
-	kind := "Run"
-	switch {
-	case viaAttach(c):
-		kind = "RunInteractive"
-	case viaOutputInput(c):
-		kind = "OutputInput"
-	case viaOutput(c):
-		kind = "Output"
-	case viaRunInput(c):
-		kind = "RunInput"
-	}
-	return wantCall{kind, c.Argv, string(c.Stdin)}
-}
+func shapeOf(c runnertest.Call) wantCall { return wantCall{c.Kind(), c.Argv, string(c.Stdin)} }
 
 // sameShape reports whether got is the call want describes.
 func sameShape(got, want wantCall) bool {
-	return got.kind == want.kind && eqArgs(got.argv, want.argv) && got.stdin == want.stdin
-}
-
-func eqArgs(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return got.kind == want.kind && slices.Equal(got.argv, want.argv) && got.stdin == want.stdin
 }
 
 // --- exec argv (Run / Output / OutputInput), no -c ever --------------------
@@ -376,23 +335,23 @@ func TestTransportExecArgs(t *testing.T) {
 		{
 			"Run primary",
 			func() { _ = tr.Run(ctx, config.Primary, "show", "version") },
-			wantCall{"Run", []string{"kubectl", "exec", "dev-broker-pubsubplus-p-0", "-n", "solace", "--", "show", "version"}, ""},
+			wantCall{"streamed", []string{"kubectl", "exec", "dev-broker-pubsubplus-p-0", "-n", "solace", "--", "show", "version"}, ""},
 		},
 		{
 			"Output backup",
 			func() { _, _ = tr.Output(ctx, config.Backup, "hostname") },
-			wantCall{"Output", []string{"kubectl", "exec", "dev-broker-pubsubplus-b-0", "-n", "solace", "--", "hostname"}, ""},
+			wantCall{"captured", []string{"kubectl", "exec", "dev-broker-pubsubplus-b-0", "-n", "solace", "--", "hostname"}, ""},
 		},
 		{
 			"OutputInput monitor adds -i and rides stdin",
 			func() { _, _ = tr.OutputInput(ctx, config.Monitor, []byte("user = \"a:b\"\n"), "curl", "-K", "-") },
-			wantCall{"OutputInput", []string{"kubectl", "exec", "-i", "dev-broker-pubsubplus-m-0", "-n", "solace", "--", "curl", "-K", "-"}, "user = \"a:b\"\n"},
+			wantCall{"captured+stdin", []string{"kubectl", "exec", "-i", "dev-broker-pubsubplus-m-0", "-n", "solace", "--", "curl", "-K", "-"}, "user = \"a:b\"\n"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.call()
-			got := shapeOf(lastCall(rr))
+			got := shapeOf(rr.Last())
 			if !sameShape(got, tc.want) {
 				t.Errorf("%s\n got: %+v\nwant: %+v", tc.name, got, tc.want)
 			}
@@ -417,9 +376,9 @@ func TestTransportUpload(t *testing.T) {
 	if err := tr.Upload(context.Background(), config.Primary, []byte(secret), dest); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	got := shapeOf(lastCall(rr))
+	got := shapeOf(rr.Last())
 	want := wantCall{
-		"RunInput",
+		"streamed+stdin",
 		[]string{"kubectl", "exec", "-i", "dev-broker-pubsubplus-p-0", "-n", "solace", "--", "sh", "-c", "cat > '" + dest + "'"},
 		secret,
 	}
@@ -439,7 +398,7 @@ func TestTransportUploadQuotesDest(t *testing.T) {
 	if err := tr.Upload(context.Background(), config.Primary, []byte("x"), "/tmp/a'b"); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	last := lastCall(rr)
+	last := rr.Last()
 	shArg := last.Argv[len(last.Argv)-1]
 	if shArg != `cat > '/tmp/a'\''b'` {
 		t.Errorf("dest quoting = %q", shArg)
@@ -457,18 +416,18 @@ func TestTransportCopy(t *testing.T) {
 	if err := tr.UploadFile(ctx, config.Primary, "local/in.cli", "/usr/sw/jail/cliscripts/.x.cli"); err != nil {
 		t.Fatalf("UploadFile: %v", err)
 	}
-	up := lastCall(rr)
+	up := rr.Last()
 	wantUp := []string{"cp", "-n", "solace", "local/in.cli", "dev-broker-pubsubplus-p-0:/usr/sw/jail/cliscripts/.x.cli"}
-	if !viaRun(up) || up.Argv[0] != "kubectl" || !eqArgs(argsOf(up), wantUp) {
+	if !viaRun(up) || up.Argv[0] != "kubectl" || !slices.Equal(up.Args(), wantUp) {
 		t.Errorf("UploadFile argv\n got: %+v\nwant cp %v", up, wantUp)
 	}
 
 	if err := tr.Download(ctx, config.Monitor, "/usr/sw/jail/logs/diag.tgz", "out/diag.tgz"); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	dn := lastCall(rr)
+	dn := rr.Last()
 	wantDn := []string{"cp", "-n", "solace", "dev-broker-pubsubplus-m-0:/usr/sw/jail/logs/diag.tgz", "out/diag.tgz"}
-	if !viaRun(dn) || dn.Argv[0] != "kubectl" || !eqArgs(argsOf(dn), wantDn) {
+	if !viaRun(dn) || dn.Argv[0] != "kubectl" || !slices.Equal(dn.Args(), wantDn) {
 		t.Errorf("Download argv\n got: %+v\nwant cp %v", dn, wantDn)
 	}
 }
@@ -523,30 +482,26 @@ func TestTransportEchoHidesUploadBody(t *testing.T) {
 func afterPreflights(t *testing.T, rr *runnertest.Fake, want ...rbac.Probe) []runnertest.Call {
 	t.Helper()
 	calls := rr.Calls()
-	got := map[string]bool{}
-	i := 0
-	for ; i < len(calls); i++ {
-		a := argsOf(calls[i])
-		if len(a) < 4 || a[0] != "auth" || a[1] != "can-i" {
-			break
-		}
-		got[a[2]+" "+a[3]] = true
-	}
-	if i == 0 {
+	rest := kubetest.After(calls)
+	probes := calls[:len(calls)-len(rest)]
+	if len(probes) == 0 {
 		t.Fatal("no leading `auth can-i` probe: every mutating operation must ask before it acts")
 	}
+	asked := kubetest.AskedBy(probes)
 	for _, p := range want {
-		// target, not resource: a named probe's argv carries `resource/name`.
+		// target names the probe in the message, as its argv carries it: `resource/name`.
 		target := p.Resource
 		if p.Name != "" {
 			target += "/" + p.Name
 		}
-		if !got[p.Verb+" "+target] {
+		if !slices.ContainsFunc(asked, func(a kubetest.Asked) bool {
+			return a.Verb == p.Verb && a.Resource == p.Resource && a.Name == p.Name
+		}) {
 			t.Errorf("no probe for %q %q -- an operation must ask about every kind it touches, or it passes "+
 				"the check and fails halfway through the work", p.Verb, target)
 		}
 	}
-	return calls[i:]
+	return rest
 }
 
 // withoutNamespaceStage drops the namespace planning a deploy does before its first write
@@ -557,7 +512,7 @@ func withoutNamespaceStage(calls []runnertest.Call, ns string) []runnertest.Call
 	read := []string{"get", "namespace", ns, "--ignore-not-found", "-o", "name"}
 	out := make([]runnertest.Call, 0, len(calls))
 	for _, c := range calls {
-		if eqArgs(argsOf(c), read) || (isCanI(argsOf(c)) && canIVerb(argsOf(c)) == "create" && canIResource(argsOf(c)) == "namespaces") {
+		if slices.Equal(c.Args(), read) || (isCanI(c.Args()) && canIVerb(c.Args()) == "create" && canIResource(c.Args()) == "namespaces") {
 			continue
 		}
 		out = append(out, c)
@@ -569,17 +524,10 @@ func withoutNamespaceStage(calls []runnertest.Call, ns string) []runnertest.Call
 // when it carried none. It exists because a probe asking about the wrong namespace is
 // silent: it answers, it just answers a question nobody asked.
 func probedNamespace(rr *runnertest.Fake, verb, resource string) (string, bool) {
-	for _, c := range rr.Calls() {
-		a := argsOf(c)
-		if len(a) < 4 || a[0] != "auth" || a[1] != "can-i" || a[2] != verb || a[3] != resource {
-			continue
+	for _, a := range kubetest.AskedBy(rr.Calls()) {
+		if a.Verb == verb && a.Resource == resource && a.Name == "" {
+			return a.Namespace, true
 		}
-		for j := 4; j+1 < len(a); j++ {
-			if a[j] == "-n" {
-				return a[j+1], true
-			}
-		}
-		return "", true
 	}
 	return "", false
 }

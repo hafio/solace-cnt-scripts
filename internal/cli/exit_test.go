@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/exitcode/exitcodetest"
 	"github.com/hafio/go-deploy-utility/runner"
@@ -161,7 +162,7 @@ func TestTheRootRefusesAWordThatIsNoCommand(t *testing.T) {
 
 	var help bytes.Buffer
 	var runErr error
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		root := newRootCmd(&App{})
 		root.SetArgs([]string{}) // not nil: cobra then reads the test binary's own arguments
 		root.SetOut(io.Discard)

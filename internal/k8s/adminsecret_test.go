@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,7 +72,7 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 				t.Errorf("password = %q, want the decoded value", got)
 			}
 			want := []string{"get", "secret", tc.reads, "-n", "solace", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
-			if len(r.Calls()) != 1 || r.Calls()[0].Argv[0] != "kubectl" || !eqArgs(argsOf(r.Calls()[0]), want) {
+			if len(r.Calls()) != 1 || r.Calls()[0].Argv[0] != "kubectl" || !slices.Equal((r.Calls()[0]).Args(), want) {
 				t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.Calls(), strings.Join(want, " "))
 			}
 		})
@@ -142,7 +143,7 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 		t.Errorf("the file names no existing Secret, so the hint must not send the reader there: %v", err)
 	}
 	want := []string{"get", "secret", "b-admin", "-n", "ns", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
-	if len(r.Calls()) != 1 || !eqArgs(argsOf(r.Calls()[0]), want) {
+	if len(r.Calls()) != 1 || !slices.Equal((r.Calls()[0]).Args(), want) {
 		t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.Calls(), strings.Join(want, " "))
 	}
 
@@ -249,7 +250,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 				t.Errorf("spec.adminCredentialsSecret=%s: the operator reuses its own Secret, so this must pass: %v", secret, err)
 			}
 			for _, c := range r.Calls() {
-				if !isCanI(argsOf(c)) && strings.Contains(strings.Join(argsOf(c), " "), "get pvc") {
+				if !isCanI(c.Args()) && strings.Contains(strings.Join(c.Args(), " "), "get pvc") {
 					t.Errorf("a running broker settles it; no PVC read should follow: %+v", r.Calls())
 				}
 			}
@@ -307,7 +308,7 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		// since the deploy's own apply is what needs the grant. The claims decide, so with
 		// nothing of this broker's data there is nothing to lose and it passes ...
 		r := fakeFrom(replies{
-			outErrQueue: []error{exitFailure{"exit status 1"}},
+			outErrQueue: []error{runnertest.Exit("exit status 1", 1)},
 			outQueue:    [][]byte{nil, []byte(`{"items":[]}`)},
 			stderrQueue: []string{forbiddenGet},
 		})
@@ -315,13 +316,13 @@ func TestAdminPasswordPreflight(t *testing.T) {
 			t.Fatalf("a refused CR read must fall through to the data check: %v", err)
 		}
 		for _, c := range r.Calls() {
-			if isCanI(argsOf(c)) {
-				t.Errorf("reads are not probed as requirements, but %v was asked", argsOf(c))
+			if isCanI(c.Args()) {
+				t.Errorf("reads are not probed as requirements, but %v was asked", c.Args())
 			}
 		}
 		// ... and with kept data it still refuses, naming why the CR was not read.
 		r = fakeFrom(replies{
-			outErrQueue: []error{exitFailure{"exit status 1"}},
+			outErrQueue: []error{runnertest.Exit("exit status 1", 1)},
 			outQueue:    [][]byte{nil, []byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)},
 			stderrQueue: []string{forbiddenGet},
 		})
@@ -338,24 +339,24 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		}
 		var reads [][]string
 		for _, c := range r.Calls() {
-			if isCanI(argsOf(c)) {
-				t.Errorf("a read is not a requirement, so it is not probed: %v", argsOf(c))
+			if isCanI(c.Args()) {
+				t.Errorf("a read is not a requirement, so it is not probed: %v", c.Args())
 				continue
 			}
-			reads = append(reads, argsOf(c))
+			reads = append(reads, c.Args())
 		}
 		want := [][]string{
 			{"get", brokerResource, "dev-broker", "-n", "solace", "--ignore-not-found", "-o", "json"},
 			{"get", "pvc", "data-dev-broker-pubsubplus-p-0", "data-dev-broker-pubsubplus-b-0",
 				"data-dev-broker-pubsubplus-m-0", "-n", "solace", "--ignore-not-found", "-o", "json"},
 		}
-		if len(reads) != len(want) || !eqArgs(reads[0], want[0]) || !eqArgs(reads[1], want[1]) {
+		if len(reads) != len(want) || !slices.Equal(reads[0], want[0]) || !slices.Equal(reads[1], want[1]) {
 			t.Errorf("reads = %v, want %v", reads, want)
 		}
 	})
 	t.Run("a refused claims read warns and lets the deploy proceed", func(t *testing.T) {
 		r := fakeFrom(replies{
-			outErrQueue: []error{nil, exitFailure{"exit status 1"}},
+			outErrQueue: []error{nil, runnertest.Exit("exit status 1", 1)},
 			outQueue:    [][]byte{[]byte(`{"items":[]}`), nil},
 			stderrQueue: []string{strings.Replace(forbiddenGet, "pubsubpluseventbrokers", "persistentvolumeclaims", -1)},
 		})

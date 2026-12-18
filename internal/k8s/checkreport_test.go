@@ -355,7 +355,7 @@ func TestStorageRows(t *testing.T) {
 			t.Fatalf("storageRows = %+v, want it to wrap \"resolving default StorageClass\"", rep.broker)
 		}
 		// The query, then the one permission question that tells a refusal from a fault.
-		if len(rr.Calls()) != 2 || !isCanI(argsOf(rr.Calls()[1])) {
+		if len(rr.Calls()) != 2 || !isCanI((rr.Calls()[1]).Args()) {
 			t.Errorf("storageRows should stop at the failing default-resolution query and its probe; got %+v", rr.Calls())
 		}
 	})
@@ -370,7 +370,7 @@ func TestStorageRows(t *testing.T) {
 			!strings.Contains(rep.broker[0].Value, `reading StorageClass "fast"`) {
 			t.Fatalf(`storageRows = %+v, want it to wrap reading StorageClass "fast"`, rep.broker)
 		}
-		if len(rr.Calls()) != 2 || !isCanI(argsOf(rr.Calls()[1])) {
+		if len(rr.Calls()) != 2 || !isCanI((rr.Calls()[1]).Args()) {
 			t.Errorf("storageRows should stop at the first failing column read and its probe; got %+v", rr.Calls())
 		}
 	})
@@ -391,7 +391,7 @@ func TestStorageRows(t *testing.T) {
 			!strings.Contains(rep.broker[0].Value, `reading StorageClass "fast"`) {
 			t.Fatalf(`storageRows = %+v, want it to wrap reading StorageClass "fast"`, rep.broker)
 		}
-		if len(rr.Calls()) != 3 || !isCanI(argsOf(rr.Calls()[2])) {
+		if len(rr.Calls()) != 3 || !isCanI((rr.Calls()[2]).Args()) {
 			t.Errorf("storageRows should have attempted both attribute reads, then the probe; got %+v", rr.Calls())
 		}
 	})
@@ -443,7 +443,7 @@ func TestStorageRows(t *testing.T) {
 			t.Fatalf("storageRows = %+v, want the multiple-defaults FAIL", rep.broker)
 		}
 		for _, call := range rr.Calls() {
-			if isCanI(argsOf(call)) {
+			if isCanI(call.Args()) {
 				t.Errorf("a verdict needs no permission question: %+v", call)
 			}
 		}
@@ -480,7 +480,7 @@ func TestOperatorValidateAsksNothingAboutTheBroker(t *testing.T) {
 	rr := fakeFrom(replies{})
 	_ = NewCluster(rr, loadK8s(t), nil, &bytes.Buffer{}).ValidateOperator(context.Background())
 	for _, call := range rr.Calls() {
-		argv := strings.Join(argsOf(call), " ")
+		argv := strings.Join(call.Args(), " ")
 		if strings.Contains(argv, brokerResource) || strings.HasPrefix(argv, "get sc") {
 			t.Errorf("operator validate made a broker-only check: %s", argv)
 		}
@@ -834,7 +834,7 @@ func TestValidateReadsDeploymentsOnce(t *testing.T) {
 
 	n := 0
 	for _, call := range r.Calls() {
-		argv := strings.Join(argsOf(call), " ")
+		argv := strings.Join(call.Args(), " ")
 		if strings.Contains(argv, "get deployment") && strings.Contains(argv, "--all-namespaces") {
 			n++
 		}
@@ -902,7 +902,7 @@ func TestValidateUnderADeniedClusterWideListReadsTheOperatorNamespace(t *testing
 			}
 			reads := 0
 			for _, call := range rr.Calls() {
-				if strings.HasPrefix(strings.Join(argsOf(call), " "), "get deployment ") {
+				if strings.HasPrefix(strings.Join(call.Args(), " "), "get deployment ") {
 					reads++
 				}
 			}

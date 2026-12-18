@@ -201,7 +201,7 @@ func TestCheckPodmanHostHealthyReportsEveryRow(t *testing.T) {
 		{"sh", []string{"-c", nearestWritableScript, "/opt/solace/data"}},
 	} {
 		if !hasCall(rr, want.name, want.args) {
-			t.Errorf("missing probe %s %v:\n%+v", want.name, want.args, capCalls(rr))
+			t.Errorf("missing probe %s %v:\n%+v", want.name, want.args, rr.Calls())
 		}
 	}
 }
@@ -219,15 +219,15 @@ func TestCheckPodmanHostIsReadOnly(t *testing.T) {
 	if err := m.checkPodmanHost(context.Background(), false); err == nil {
 		t.Fatal("linger off must be reported by the read-only caller")
 	}
-	for _, c := range capCalls(rr) {
-		if !viaOutput(c.call) {
-			t.Errorf("host-readiness probes must only capture output, got %+v %s %v", c.call, c.name, c.args)
+	for _, c := range rr.Calls() {
+		if !viaOutput(c) {
+			t.Errorf("host-readiness probes must only capture output, got %s %s %v", c.Kind(), c.Name(), c.Args())
 		}
-		if slices.Contains(c.args, "enable-linger") {
-			t.Errorf("validate must never enable linger: %s %v", c.name, c.args)
+		if slices.Contains(c.Args(), "enable-linger") {
+			t.Errorf("validate must never enable linger: %s %v", c.Name(), c.Args())
 		}
-		if c.name == "mkdir" || c.name == "chown" || slices.Contains(c.args, "unshare") {
-			t.Errorf("a read-only check must not mutate the host: %s %v", c.name, c.args)
+		if c.Name() == "mkdir" || c.Name() == "chown" || slices.Contains(c.Args(), "unshare") {
+			t.Errorf("a read-only check must not mutate the host: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -239,8 +239,8 @@ func TestCheckPodmanHostSkipsDockerAndPreview(t *testing.T) {
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("docker has no podman host block: %v", err)
 	}
-	if len(capCalls(rr)) != 0 {
-		t.Errorf("docker must probe nothing here:\n%+v", capCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("docker must probe nothing here:\n%+v", rr.Calls())
 	}
 
 	cfg := ctrCfg(config.Podman, "false")
@@ -269,8 +269,8 @@ func TestCheckPodmanHostRootfulStopsAtEUID(t *testing.T) {
 	if !strings.Contains(buf.String(), "euid: 0") {
 		t.Errorf("the euid row runs on rootful too:\n%s", buf)
 	}
-	if len(capCalls(rr)) != 0 {
-		t.Errorf("no rootless probe may run on rootful podman:\n%+v", capCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("no rootless probe may run on rootful podman:\n%+v", rr.Calls())
 	}
 }
 
@@ -296,8 +296,8 @@ func TestCheckPodmanHostEUIDMismatchProbesNothing(t *testing.T) {
 	if strings.Contains(out, "skipped (euid mismatch)") {
 		t.Errorf("the skip rows went with the CLI guard:\n%s", out)
 	}
-	if len(capCalls(rr)) != 0 {
-		t.Errorf("nothing may be probed once the euid is wrong:\n%+v", capCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("nothing may be probed once the euid is wrong:\n%+v", rr.Calls())
 	}
 }
 
@@ -448,10 +448,10 @@ func TestSystemdClientCarriesTheSessionWithoutPrepHost(t *testing.T) {
 		t.Fatalf("unitStart: %v", err)
 	}
 	if sessionVars(m)[xdgRuntimeDir] == "" {
-		t.Errorf("a systemd path with no PrepHost must still get a user session:\n%+v", capCalls(rr))
+		t.Errorf("a systemd path with no PrepHost must still get a user session:\n%+v", rr.Calls())
 	}
 	if !hasCall(rr, "systemctl", []string{"--user", "start", "sol-pod.service"}) {
-		t.Errorf("the unit must be started on the user manager:\n%+v", capCalls(rr))
+		t.Errorf("the unit must be started on the user manager:\n%+v", rr.Calls())
 	}
 }
 
@@ -772,7 +772,7 @@ func TestCheckDataDirAcceptsAnAlreadyChownedDir(t *testing.T) {
 		t.Fatalf("a directory already handed to the container must pass: %v", err)
 	}
 	if !hasCall(rr, "podman", []string{"unshare", "sh", "-c", `test -w "$0"`, "/opt/solace/data"}) {
-		t.Errorf("the row should ask inside the namespace:\n%+v", capCalls(rr))
+		t.Errorf("the row should ask inside the namespace:\n%+v", rr.Calls())
 	}
 	if !strings.Contains(buf.String(), "already owned by the container") {
 		t.Errorf("the row must say why it passed:\n%s", buf)
@@ -793,8 +793,8 @@ func TestNamespaceWritableIsRootlessPodmanOnly(t *testing.T) {
 			if m.namespaceWritable(context.Background(), "/opt/solace/data") {
 				t.Error("there is no namespace to be writable in")
 			}
-			if len(capCalls(rr)) != 0 {
-				t.Errorf("and nothing may be probed:\n%+v", capCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("and nothing may be probed:\n%+v", rr.Calls())
 			}
 		})
 	}
@@ -844,15 +844,15 @@ func TestPrepHostRefusesBeforeTouchingTheHost(t *testing.T) {
 	if err := m.PrepHost(context.Background()); err == nil {
 		t.Fatal("PrepHost must refuse when the host is not ready")
 	}
-	for _, c := range capCalls(rr) {
+	for _, c := range rr.Calls() {
 		// `podman unshare sh -c 'test -w ...'` is the data-dir row's own read-only
 		// probe, so it is expected here; what must not have run is anything that
 		// CHANGES the host.
-		if slices.Contains(c.args, "test -w \"$0\"") {
+		if slices.Contains(c.Args(), "test -w \"$0\"") {
 			continue
 		}
-		if c.name == "mkdir" || c.name == "chown" || c.name == "chmod" || slices.Contains(c.args, "unshare") {
-			t.Errorf("nothing may be created once prep has refused: %s %v", c.name, c.args)
+		if c.Name() == "mkdir" || c.Name() == "chown" || c.Name() == "chmod" || slices.Contains(c.Args(), "unshare") {
+			t.Errorf("nothing may be created once prep has refused: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -874,11 +874,11 @@ func TestPrepHostEnablesLinger(t *testing.T) {
 		t.Fatalf("prep must enable linger rather than refusing: %v", err)
 	}
 	if !hasCall(rr, "loginctl", []string{"enable-linger"}) {
-		t.Errorf("prep should enable linger:\n%+v", capCalls(rr))
+		t.Errorf("prep should enable linger:\n%+v", rr.Calls())
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "loginctl" && slices.Contains(c.args, "enable-linger") && len(c.args) != 1 {
-			t.Errorf("enable-linger must take no username -- naming one is the variant that needs admin auth: %v", c.args)
+	for _, c := range rr.Calls() {
+		if c.Name() == "loginctl" && slices.Contains(c.Args(), "enable-linger") && len(c.Args()) != 1 {
+			t.Errorf("enable-linger must take no username -- naming one is the variant that needs admin auth: %v", c.Args())
 		}
 	}
 	if !strings.Contains(buf.String(), "linger: enabled for uid 1000 (was no)") {
@@ -886,7 +886,7 @@ func TestPrepHostEnablesLinger(t *testing.T) {
 	}
 	// And prep carries on: the repair is not a reason to stop.
 	if !hasCall(rr, "mkdir", []string{"-p", "/opt/solace/data"}) {
-		t.Errorf("prep should continue after enabling linger:\n%+v", capCalls(rr))
+		t.Errorf("prep should continue after enabling linger:\n%+v", rr.Calls())
 	}
 }
 
@@ -898,9 +898,9 @@ func TestPrepHostSkipsLingerWhenAlreadyEnabled(t *testing.T) {
 	if err := m.PrepHost(context.Background()); err != nil {
 		t.Fatalf("PrepHost: %v", err)
 	}
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, "enable-linger") {
-			t.Errorf("linger was already on, so nothing should have been enabled: %v", c.args)
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "enable-linger") {
+			t.Errorf("linger was already on, so nothing should have been enabled: %v", c.Args())
 		}
 	}
 }
@@ -934,9 +934,9 @@ func TestPrepHostLingerEnableFailureIsActionable(t *testing.T) {
 		t.Errorf("the failing row must be reported:\n%s", buf)
 	}
 	// Nothing may be created once the repair itself failed.
-	for _, c := range capCalls(rr) {
-		if c.name == "mkdir" || slices.Contains(c.args, "unshare") {
-			t.Errorf("prep must stop when it cannot make the host ready: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if c.Name() == "mkdir" || slices.Contains(c.Args(), "unshare") {
+			t.Errorf("prep must stop when it cannot make the host ready: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -964,7 +964,7 @@ func TestValidateReportsLingerAndPrepFixesIt(t *testing.T) {
 		}
 		enabled := hasCall(rr, "loginctl", []string{"enable-linger"})
 		if enabled != tc.fix {
-			t.Errorf("%s: enable-linger issued = %v, want %v:\n%+v", tc.name, enabled, tc.fix, capCalls(rr))
+			t.Errorf("%s: enable-linger issued = %v, want %v:\n%+v", tc.name, enabled, tc.fix, rr.Calls())
 		}
 	}
 }

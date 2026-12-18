@@ -3,21 +3,16 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/output"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
 
 // errFake is a stand-in cluster error shared by the check/prep tests.
-var errFake error = exitFailure{"connection refused"}
-
-// exitFailure is a command that ran and exited 1, which is what the runner reports for a
-// kubectl that fails; an error without an exit status reads as a command that never started.
-type exitFailure struct{ msg string }
-
-func (e exitFailure) Error() string { return e.msg }
-func (exitFailure) ExitCode() int   { return 1 }
+var errFake error = runnertest.Exit("connection refused", 1)
 
 func TestReachable(t *testing.T) {
 	t.Run("reachable", func(t *testing.T) {
@@ -26,8 +21,8 @@ func TestReachable(t *testing.T) {
 		if err := c.Reachable(context.Background()); err != nil {
 			t.Fatalf("Reachable: %v", err)
 		}
-		got := lastCall(rr)
-		if !viaOutput(got) || !eqArgs(argsOf(got), []string{"version", "-o", "json"}) {
+		got := rr.Last()
+		if !viaOutput(got) || !slices.Equal(got.Args(), []string{"version", "-o", "json"}) {
 			t.Errorf("Reachable argv = %+v, want Output kubectl [version -o json]", got)
 		}
 	})
@@ -93,7 +88,7 @@ func TestResolveStorageClass(t *testing.T) {
 		if err != nil || got != "standard" {
 			t.Fatalf("resolveStorageClass = (%q,%v), want (standard,nil)", got, err)
 		}
-		if a := argsOf(lastCall(rr)); a[0] != "get" || a[1] != "sc" || a[2] != "-o" || !strings.HasPrefix(a[3], "jsonpath=") {
+		if a := (rr.Last()).Args(); a[0] != "get" || a[1] != "sc" || a[2] != "-o" || !strings.HasPrefix(a[3], "jsonpath=") {
 			t.Errorf("default-resolution argv = %v", a)
 		}
 	})

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,7 +33,7 @@ func TestDeployBrokerApply(t *testing.T) {
 		t.Fatalf("DeployBroker made %d calls after the probe, want 1 apply", len(calls))
 	}
 	got := calls[0]
-	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
+	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 		t.Fatalf("DeployBroker argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
 	if !strings.Contains(string(got.Stdin), "dev-broker") {
@@ -98,8 +99,8 @@ func TestDeleteBrokerNoPurge(t *testing.T) {
 	if calls := afterPreflight(t, rr, "delete", brokerResource); len(calls) != 1 {
 		t.Fatalf("DeleteBroker(purge=false) made %d calls after the probe, want 1 (CR delete, no PVCs)", len(calls))
 	}
-	got := lastCall(rr)
-	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+	got := rr.Last()
+	if !viaRunInput(got) || !slices.Equal(got.Args(), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 		t.Errorf("DeleteBroker argv = %+v, want RunInput kubectl [delete -f - --ignore-not-found --timeout=300s]", got)
 	}
 }
@@ -125,7 +126,7 @@ func TestDeleteBrokerPurgeHA(t *testing.T) {
 	for i, pvc := range wantPVCs {
 		got := calls[i+1]
 		want := []string{"delete", "pvc", pvc, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-		if !viaRun(got) || !eqArgs(argsOf(got), want) {
+		if !viaRun(got) || !slices.Equal(got.Args(), want) {
 			t.Errorf("PVC delete[%d] = %+v, want Run kubectl %v", i, got, want)
 		}
 	}
@@ -147,8 +148,8 @@ func TestDeleteBrokerPurgeStandalone(t *testing.T) {
 	}
 	got := calls[1]
 	want := []string{"delete", "pvc", "data-dev-broker-pubsubplus-p-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-	if !eqArgs(argsOf(got), want) {
-		t.Errorf("PVC delete = %v, want %v", argsOf(got), want)
+	if !slices.Equal(got.Args(), want) {
+		t.Errorf("PVC delete = %v, want %v", got.Args(), want)
 	}
 }
 
@@ -341,7 +342,7 @@ func TestPreflightDeployAsksForEveryWriteUpFront(t *testing.T) {
 				t.Errorf("err = %v, want the refused create named", err)
 			}
 			for _, call := range rr.Calls() {
-				if !isCanI(argsOf(call)) {
+				if !isCanI(call.Args()) {
 					t.Errorf("a preflight issues probes only, got %+v", call)
 				}
 			}
@@ -399,7 +400,7 @@ func TestPreflightRemovalAsksForEveryDeleteUpFront(t *testing.T) {
 				t.Errorf("err = %v, want the refused delete named", err)
 			}
 			for _, call := range rr.Calls() {
-				if !isCanI(argsOf(call)) {
+				if !isCanI(call.Args()) {
 					t.Errorf("a preflight issues probes only, got %+v", call)
 				}
 			}
@@ -497,7 +498,7 @@ const forbiddenGet = `Error from server (Forbidden): pubsubpluseventbrokers.pubs
 func TestConfirmBrokerAppliedWarnsWhenTheReadBackIsRefused(t *testing.T) {
 	cfg := loadK8s(t)
 	log, buf := logBuf()
-	rr := fakeFrom(replies{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet})
+	rr := fakeFrom(replies{outErr: runnertest.Exit("exit status 1", 1), stderr: forbiddenGet})
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.ConfirmBrokerApplied(context.Background()); err != nil {
 		t.Fatalf("a refused read-back must warn, not fail the deploy: %v", err)
@@ -555,7 +556,7 @@ func TestDeleteDataKeepsEveryCustomMountedClaim(t *testing.T) {
 		t.Fatalf("DeleteBroker(purge): %v", err)
 	}
 	for _, call := range rr.Calls() {
-		for _, a := range argsOf(call) {
+		for _, a := range call.Args() {
 			if a == "pvc" {
 				t.Fatalf("no PVC may be deleted when every node is custom-mounted: %+v", call)
 			}
@@ -588,9 +589,9 @@ func TestDeleteDataDeletesOnlyTheProvisionedClaims(t *testing.T) {
 	}
 	var deleted []string
 	for _, call := range rr.Calls() {
-		for i, a := range argsOf(call) {
-			if a == "pvc" && i+1 < len(argsOf(call)) {
-				deleted = append(deleted, argsOf(call)[i+1])
+		for i, a := range call.Args() {
+			if a == "pvc" && i+1 < len(call.Args()) {
+				deleted = append(deleted, call.Args()[i+1])
 			}
 		}
 	}
@@ -627,7 +628,7 @@ func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
 	}
 	for _, call := range rr.Calls() {
 		if viaRunInput(call) {
-			t.Errorf("nothing may be applied or deleted: %s %v", call.Argv[0], argsOf(call))
+			t.Errorf("nothing may be applied or deleted: %s %v", call.Argv[0], call.Args())
 		}
 	}
 }

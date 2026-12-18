@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/filetest"
+
 	"solace/internal/config"
 )
 
@@ -433,9 +435,9 @@ func TestServerCert(t *testing.T) {
 	key := filepath.Join(dir, "tls.key")
 	crt := filepath.Join(dir, "tls.crt")
 	ca := filepath.Join(dir, "ca.pem")
-	writeFile(t, key, "KEY\n")
-	writeFile(t, crt, "CERT\n")
-	writeFile(t, ca, "CA\n")
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
+	filetest.WriteFile(t, ca, "CA\n", 0o600)
 
 	cfg := &config.Config{TLS: config.TLS{Cert: crt, CertKey: key, CAs: []string{ca}}}
 	ft := &fakeTransport{}
@@ -1174,13 +1176,6 @@ func TestDiagnostics(t *testing.T) {
 }
 
 // --- test helpers ----------------------------------------------------------
-
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-}
 
 func ranContains(ft *fakeTransport, argv ...string) bool {
 	for _, r := range ft.runs {

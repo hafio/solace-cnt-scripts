@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/goldentest"
 
 	"solace/internal/config"
@@ -78,9 +79,9 @@ func TestSecretGoldens(t *testing.T) {
 				crt := filepath.Join(dir, "tls.crt")
 				ca := filepath.Join(dir, "ca.crt")
 				key := filepath.Join(dir, "tls.key")
-				writeFile(t, crt, "CERTDATA\n")
-				writeFile(t, ca, "CADATA\n")
-				writeFile(t, key, "KEYDATA\n")
+				filetest.WriteFile(t, crt, "CERTDATA\n", 0o600)
+				filetest.WriteFile(t, ca, "CADATA\n", 0o600)
+				filetest.WriteFile(t, key, "KEYDATA\n", 0o600)
 				cfg.TLS.Cert = crt
 				cfg.TLS.CAs = []string{ca}
 				cfg.TLS.CertKey = key
@@ -239,8 +240,8 @@ func TestTLSSecretErrors(t *testing.T) {
 		dir := t.TempDir()
 		crt := filepath.Join(dir, "tls.crt")
 		key := filepath.Join(dir, "tls.key")
-		writeFile(t, crt, "C\n")
-		writeFile(t, key, "K\n")
+		filetest.WriteFile(t, crt, "C\n", 0o600)
+		filetest.WriteFile(t, key, "K\n", 0o600)
 		cfg.TLS.Cert = crt
 		cfg.TLS.CertKey = key
 		cfg.TLS.CAs = []string{filepath.Join(dir, "missing-ca.crt")}
@@ -252,7 +253,7 @@ func TestTLSSecretErrors(t *testing.T) {
 		cfg := loadK8s(t)
 		dir := t.TempDir()
 		crt := filepath.Join(dir, "tls.crt")
-		writeFile(t, crt, "C\n")
+		filetest.WriteFile(t, crt, "C\n", 0o600)
 		cfg.TLS.Cert = crt
 		cfg.TLS.CertKey = filepath.Join(dir, "missing.key")
 		cfg.TLS.CAs = nil
@@ -334,13 +335,6 @@ func TestOperatorRegcredIsKeyedByTheImageRegistry(t *testing.T) {
 }
 
 // --- test helpers ----------------------------------------------------------
-
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-}
 
 // decodeDataValue finds `  "<key>": "<base64>"` in a rendered secret (the module quotes every
 // data key and value) and returns the decoded plaintext. Fails the test if the key is absent or not valid base64.
@@ -652,9 +646,9 @@ func TestTLSSecretStartsEachCAOnANewLine(t *testing.T) {
 	dir := t.TempDir()
 	crt, key, ca := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt")
 	const keyBody = "-----BEGIN PRIVATE KEY-----\nc3R1Yg==\n-----END PRIVATE KEY-----"
-	writeFile(t, crt, "-----BEGIN CERTIFICATE-----\nc3R1Yg==\n-----END CERTIFICATE-----")
-	writeFile(t, key, keyBody)
-	writeFile(t, ca, "-----BEGIN CERTIFICATE-----\nc3R1Yg==\n-----END CERTIFICATE-----")
+	filetest.WriteFile(t, crt, "-----BEGIN CERTIFICATE-----\nc3R1Yg==\n-----END CERTIFICATE-----", 0o600)
+	filetest.WriteFile(t, key, keyBody, 0o600)
+	filetest.WriteFile(t, ca, "-----BEGIN CERTIFICATE-----\nc3R1Yg==\n-----END CERTIFICATE-----", 0o600)
 	cfg := haCfg()
 	cfg.TLS.Cert, cfg.TLS.CertKey, cfg.TLS.CAs = crt, key, []string{ca}
 
@@ -686,9 +680,9 @@ func TestTLSSecretStartsEachCAOnANewLine(t *testing.T) {
 func TestTLSSecretCarriesItsDigest(t *testing.T) {
 	dir := t.TempDir()
 	crt, key, ca := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt")
-	writeFile(t, crt, "CERT\n")
-	writeFile(t, key, "KEY\n")
-	writeFile(t, ca, "CA\n")
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
+	filetest.WriteFile(t, ca, "CA\n", 0o600)
 	cfg := haCfg()
 	cfg.TLS.Cert, cfg.TLS.CertKey = crt, key
 

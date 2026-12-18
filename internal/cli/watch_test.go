@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
@@ -98,8 +99,8 @@ func TestWatchChecksTheEngineOncePerRefresh(t *testing.T) {
 // outage come and go, not restart the watch by hand.
 func TestWatchKeepsGoingAfterAFailedRefresh(t *testing.T) {
 	ps := 0
-	rr := opFake(ops{fail: func(c opCall) error {
-		if len(c.args) > 0 && c.args[0] == "ps" {
+	rr := opFake(ops{fail: func(c runnertest.Call) error {
+		if len(c.Args()) > 0 && c.Args()[0] == "ps" {
 			ps++
 			if ps == 1 {
 				return errors.New("engine unreachable")
@@ -109,7 +110,7 @@ func TestWatchKeepsGoingAfterAFailedRefresh(t *testing.T) {
 	}})
 	sleep, _ := watchtest.StopAfter(2, nil)
 	var err error
-	errOut := captureStderr(t, func() {
+	errOut := capturetest.Stderr(t, func() {
 		_, err = runRootWith(t, []string{"broker", "status", "--all", "--watch", "--interval", "2s",
 			"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
 			a.NewRunner = func(*App) runner.Runner { return rr }
@@ -138,8 +139,8 @@ func TestWatchEndsQuietlyWhenInterrupted(t *testing.T) {
 	cancel()
 	runs := 0
 	var err error
-	errOut := captureStderr(t, func() {
-		captureStdout(t, func() {
+	errOut := capturetest.Stderr(t, func() {
+		capturetest.Stdout(t, func() {
 			err = watchLoop(ctx, &App{Terminal: func() bool { return false }}, "broker status", time.Second,
 				func() error { runs++; return errors.New("signal: interrupt") })
 		})
@@ -164,8 +165,8 @@ func TestWatchDrawsTheRefreshAsOneFrame(t *testing.T) {
 	a := &App{Runner: fake, Terminal: func() bool { return true }, Sleep: sleep}
 	var err error
 	var out string
-	errOut := captureStderr(t, func() {
-		out = captureStdout(t, func() {
+	errOut := capturetest.Stderr(t, func() {
+		out = capturetest.Stdout(t, func() {
 			err = watchLoop(context.Background(), a, "operator status", time.Second, func() error {
 				fmt.Fprintln(a.stdout(), "report line")
 				a.lineSink()("[warn] a refused read")
@@ -203,7 +204,7 @@ func TestWatchDrawsNothingForARefreshCutShort(t *testing.T) {
 	defer cancel()
 	a := &App{Terminal: func() bool { return true }}
 	var err error
-	out := captureStdout(t, func() {
+	out := capturetest.Stdout(t, func() {
 		err = watchLoop(ctx, a, "broker status", time.Second, func() error {
 			fmt.Fprintln(a.stdout(), "half a report")
 			cancel()
@@ -220,7 +221,7 @@ func TestWatchDrawsNothingForARefreshCutShort(t *testing.T) {
 // stdout does -- is never sent escape bytes.
 func TestWatchNeverRedrawsIntoAPipe(t *testing.T) {
 	var redraw bool
-	captureStdout(t, func() { redraw = (&App{}).canRedraw() })
+	capturetest.Stdout(t, func() { redraw = (&App{}).canRedraw() })
 	if redraw {
 		t.Error("canRedraw() = true with stdout a pipe; escape bytes would land in the pipe")
 	}

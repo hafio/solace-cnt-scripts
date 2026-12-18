@@ -100,7 +100,7 @@ func TestPrepHostChecksNrOpenOnEveryTarget(t *testing.T) {
 			}
 			name, args := nrOpenProbe()
 			if !hasCall(rr, name, args) {
-				t.Errorf("prep should read the kernel nofile ceiling:\n%+v", capCalls(rr))
+				t.Errorf("prep should read the kernel nofile ceiling:\n%+v", rr.Calls())
 			}
 			if !strings.Contains(buf.String(), "nr_open: 1048576") {
 				t.Errorf("prep should report the ceiling it found:\n%s", buf)
@@ -129,7 +129,7 @@ func TestPrepHostNrOpenTooLowRefusesAsNonRoot(t *testing.T) {
 		t.Errorf("the refusal must not point at pam_limits: %v", err)
 	}
 	if hasCall(rr, "sysctl", []string{"-w", "fs.nr_open=1048576"}) {
-		t.Errorf("a non-root caller must not try to sysctl:\n%+v", capCalls(rr))
+		t.Errorf("a non-root caller must not try to sysctl:\n%+v", rr.Calls())
 	}
 	if _, statErr := os.Stat(m.SysctlDropIn); statErr == nil {
 		t.Error("a non-root caller must not write the drop-in")
@@ -144,7 +144,7 @@ func TestPrepHostNrOpenRaisedAsRoot(t *testing.T) {
 		t.Fatalf("root can fix this, so prep must continue: %v", err)
 	}
 	if !hasCall(rr, "sysctl", []string{"-w", "fs.nr_open=1048576"}) {
-		t.Errorf("root should raise the ceiling:\n%+v", capCalls(rr))
+		t.Errorf("root should raise the ceiling:\n%+v", rr.Calls())
 	}
 	body, err := os.ReadFile(m.SysctlDropIn)
 	if err != nil {
@@ -296,7 +296,7 @@ func TestValidateNeverWritesTheSysctlDropIn(t *testing.T) {
 		t.Fatal("Check must still report the shortfall")
 	}
 	if hasCall(rr, "sysctl", []string{"-w", "fs.nr_open=1048576"}) {
-		t.Errorf("validate must not repair anything:\n%+v", capCalls(rr))
+		t.Errorf("validate must not repair anything:\n%+v", rr.Calls())
 	}
 	if _, err := os.Stat(m.SysctlDropIn); err == nil {
 		t.Error("validate must not write the drop-in")
@@ -344,7 +344,7 @@ func TestCheckLimitsRootlessRefusesAShortUserManager(t *testing.T) {
 	// Never repaired, whatever fix says: the drop-in needs root, and a rootless
 	// deploy running as root is already refused.
 	if hasCall(rr, "systemctl", []string{"daemon-reload"}) {
-		t.Errorf("this row must only ever hand over instructions:\n%+v", capCalls(rr))
+		t.Errorf("this row must only ever hand over instructions:\n%+v", rr.Calls())
 	}
 }
 
@@ -468,9 +468,9 @@ func TestCheckLimitsPrivilegedSkipsTheUserManager(t *testing.T) {
 			if err := m.checkLimits(context.Background(), false); err != nil {
 				t.Fatalf("checkLimits: %v", err)
 			}
-			for _, c := range capCalls(rr) {
-				if c.name == "systemctl" && slices.Contains(c.args, "LimitMEMLOCK") {
-					t.Errorf("a privileged engine has no user manager to ask about:\n%+v", capCalls(rr))
+			for _, c := range rr.Calls() {
+				if c.Name() == "systemctl" && slices.Contains(c.Args(), "LimitMEMLOCK") {
+					t.Errorf("a privileged engine has no user manager to ask about:\n%+v", rr.Calls())
 				}
 			}
 		})
@@ -508,9 +508,9 @@ func TestCheckLimitsRootlessSessionNoFile(t *testing.T) {
 	}
 	// Never repaired: the drop-in needs root, and a rootless deploy as root is
 	// already refused, so nothing may touch that path.
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, pamLimitsDropIn) {
-			t.Errorf("this row only ever hands over instructions: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), pamLimitsDropIn) {
+			t.Errorf("this row only ever hands over instructions: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -540,9 +540,9 @@ func TestCheckLimitsRootlessSessionCore(t *testing.T) {
 	if !strings.Contains(buf.String(), "session core: 0 (need infinity)") {
 		t.Errorf("the row must report what it found:\n%s", buf)
 	}
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, pamLimitsDropIn) {
-			t.Errorf("this row only ever hands over instructions: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), pamLimitsDropIn) {
+			t.Errorf("this row only ever hands over instructions: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -730,7 +730,7 @@ func TestCheckLimitsSessionRowsAreRootlessOnly(t *testing.T) {
 				t.Fatalf("checkLimits: %v", err)
 			}
 			if hasCall(rr, "sh", []string{"-c", "ulimit -Hn"}) || slices.Contains(h.readFile, "/proc/self/limits") {
-				t.Errorf("a privileged daemon is not bounded by this shell:\n%+v", capCalls(rr))
+				t.Errorf("a privileged daemon is not bounded by this shell:\n%+v", rr.Calls())
 			}
 		})
 	}
@@ -749,8 +749,8 @@ func TestCheckLimitsSkipsWithoutPosixRlimits(t *testing.T) {
 	if !strings.Contains(buf.String(), "no POSIX rlimits") {
 		t.Errorf("the skip must be said out loud:\n%s", buf)
 	}
-	if len(capCalls(rr)) != 0 {
-		t.Errorf("nothing may be probed:\n%+v", capCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("nothing may be probed:\n%+v", rr.Calls())
 	}
 }
 

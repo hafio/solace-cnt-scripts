@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,9 +72,9 @@ func TestApplyOnStdin(t *testing.T) {
 	if err := c.apply(context.Background(), manifest); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	if !viaRunInput(got) || got.Argv[0] != "kubectl" ||
-		!eqArgs(argsOf(got), []string{"apply", "-f", "-"}) || string(got.Stdin) != string(manifest) {
+		!slices.Equal(got.Args(), []string{"apply", "-f", "-"}) || string(got.Stdin) != string(manifest) {
 		t.Errorf("apply\n got: %+v\nwant RunInput kubectl [apply -f -] with manifest on stdin", got)
 	}
 }
@@ -88,9 +89,9 @@ func TestDeleteManifest(t *testing.T) {
 	if err := c.deleteManifest(context.Background(), manifest, false); err != nil {
 		t.Fatalf("deleteManifest: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	if !viaRunInput(got) || got.Argv[0] != "kubectl" ||
-		!eqArgs(argsOf(got), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) ||
+		!slices.Equal(got.Args(), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) ||
 		string(got.Stdin) != string(manifest) {
 		t.Errorf("deleteManifest\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found --timeout=300s]", got)
 	}
@@ -126,8 +127,8 @@ func TestKubeBuildsTheClientFromTheKeys(t *testing.T) {
 	if _, err := kc.Run(context.Background(), []string{"get", "nodes"}, kube.RunOptions{}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	got := lastCall(rr)
-	if got.Argv[0] != "oc" || !eqArgs(argsOf(got), []string{"--kubeconfig=/k/c", "--context=dev", "get", "nodes"}) {
+	got := rr.Last()
+	if got.Argv[0] != "oc" || !slices.Equal(got.Args(), []string{"--kubeconfig=/k/c", "--context=dev", "get", "nodes"}) {
 		t.Errorf("client command = %+v, want oc with --kubeconfig=/k/c --context=dev", got)
 	}
 
@@ -147,7 +148,7 @@ func TestServerCertChangedReadsMetadataOnly(t *testing.T) {
 	c := newCluster(rr)
 	_, _ = c.ServerCertChanged(context.Background())
 	for _, call := range rr.Calls() {
-		if strings.Contains(strings.Join(argsOf(call), " "), ".data") {
+		if strings.Contains(strings.Join(call.Args(), " "), ".data") {
 			t.Errorf("a Secret read must not name .data: %+v", call)
 		}
 	}

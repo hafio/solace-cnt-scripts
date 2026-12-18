@@ -3,6 +3,7 @@ package container
 import (
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -120,8 +121,8 @@ func TestCtrExecutorRefusesAClientKeyTheModuleRefuses(t *testing.T) {
 			if strings.Contains(err.Error(), "two words") {
 				t.Errorf("error = %v, must not show the value", err)
 			}
-			if len(capCalls(rr)) != 0 {
-				t.Errorf("%d call(s) reached the runner before the refusal: %+v", len(capCalls(rr)), capCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("%d call(s) reached the runner before the refusal: %+v", len(rr.Calls()), rr.Calls())
 			}
 		})
 	}
@@ -153,17 +154,17 @@ func TestManagerCheckProbesInfoThenCompose(t *testing.T) {
 	if err := m.checkCompose(context.Background()); err != nil {
 		t.Fatalf("checkCompose: %v", err)
 	}
-	if len(capCalls(rr)) != 2 {
-		t.Fatalf("calls = %+v, want the engine check then the compose check", capCalls(rr))
+	if len(rr.Calls()) != 2 {
+		t.Fatalf("calls = %+v, want the engine check then the compose check", rr.Calls())
 	}
-	if !eqArgs(capCalls(rr)[0].args, withContext("info")) {
-		t.Errorf("the engine check should be `info` with the context:\n%+v", capCalls(rr))
+	if !slices.Equal(rr.Calls()[0].Args(), withContext("info")) {
+		t.Errorf("the engine check should be `info` with the context:\n%+v", rr.Calls())
 	}
-	if !eqArgs(capCalls(rr)[1].args, withContext("compose", "version")) {
-		t.Errorf("checkCompose should probe compose with the context:\n%+v", capCalls(rr))
+	if !slices.Equal(rr.Calls()[1].Args(), withContext("compose", "version")) {
+		t.Errorf("checkCompose should probe compose with the context:\n%+v", rr.Calls())
 	}
 	if hasCall(rr, "docker", withContext("version")) {
-		t.Errorf("the runtime's `version` is no longer asked:\n%+v", capCalls(rr))
+		t.Errorf("the runtime's `version` is no longer asked:\n%+v", rr.Calls())
 	}
 }
 
@@ -210,15 +211,15 @@ func TestManagerHonoursRuntime(t *testing.T) {
 			if err := tc.call(m); err != nil {
 				t.Fatalf("call: %v", err)
 			}
-			got := lastCall(rr)
-			if !tc.via(got.call) {
-				t.Errorf("%s: the call = %+v is not of the kind the row wants", tc.name, got.call)
+			got := rr.Last()
+			if !tc.via(got) {
+				t.Errorf("%s: the call = %s is not of the kind the row wants", tc.name, got.Kind())
 			}
-			if got.name != "docker" {
-				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.name)
+			if got.Name() != "docker" {
+				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.Name())
 			}
-			if !eqArgs(got.args, tc.wantArgs) {
-				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
+			if !slices.Equal(got.Args(), tc.wantArgs) {
+				t.Errorf("args = %v, want %v", got.Args(), tc.wantArgs)
 			}
 		})
 	}
@@ -265,19 +266,19 @@ func TestCtrTransportHonoursRuntime(t *testing.T) {
 			if err := tc.call(tr); err != nil {
 				t.Fatalf("call: %v", err)
 			}
-			got := lastCall(rr)
-			if !tc.via(got.call) {
-				t.Errorf("%s: the call = %+v is not of the kind the row wants", tc.name, got.call)
+			got := rr.Last()
+			if !tc.via(got) {
+				t.Errorf("%s: the call = %s is not of the kind the row wants", tc.name, got.Kind())
 			}
-			if got.name != "docker" {
-				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.name)
+			if got.Name() != "docker" {
+				t.Errorf("argv[0] = %q, want docker (docker.cli unset)", got.Name())
 			}
-			args := got.args
+			args := got.Args()
 			if tc.name == "upload rides stdin" && len(args) > len(tc.wantArgs) {
 				args = args[:len(tc.wantArgs)] // the script after -c is the module's
 			}
-			if !eqArgs(args, tc.wantArgs) {
-				t.Errorf("args = %v, want %v", got.args, tc.wantArgs)
+			if !slices.Equal(args, tc.wantArgs) {
+				t.Errorf("args = %v, want %v", got.Args(), tc.wantArgs)
 			}
 		})
 	}
@@ -292,16 +293,16 @@ func TestCtrRuntimeDefaultArgvUnchanged(t *testing.T) {
 		if err := m.Logs(context.Background(), runner.LogOptions{}); err != nil {
 			t.Fatalf("%s Logs: %v", p, err)
 		}
-		got := lastCall(rr)
-		if got.name != string(p) {
-			t.Errorf("argv[0] = %q, want %q", got.name, p)
+		got := rr.Last()
+		if got.Name() != string(p) {
+			t.Errorf("argv[0] = %q, want %q", got.Name(), p)
 		}
 		wantName := "solace"
 		if p == config.Podman {
 			wantName = "sol-pod"
 		}
-		if !eqArgs(got.args, []string{"logs", wantName}) {
-			t.Errorf("%s args = %v, want [logs %s] with no prefix", p, got.args, wantName)
+		if !slices.Equal(got.Args(), []string{"logs", wantName}) {
+			t.Errorf("%s args = %v, want [logs %s] with no prefix", p, got.Args(), wantName)
 		}
 	}
 }

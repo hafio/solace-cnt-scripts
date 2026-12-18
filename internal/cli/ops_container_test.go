@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
@@ -30,8 +31,8 @@ var ctrBrokerCommands = [][]string{
 }
 
 // isEngineInfo is the engine check: `<runtime> info`.
-func isEngineInfo(c opCall) bool {
-	return (c.name == "docker" || c.name == "podman") && len(c.args) == 1 && c.args[0] == "info"
+func isEngineInfo(c runnertest.Call) bool {
+	return (c.Name() == "docker" || c.Name() == "podman") && len(c.Args()) == 1 && c.Args()[0] == "info"
 }
 
 // readRecorder is a prompt source that notes how many calls the runner had seen when the
@@ -43,7 +44,7 @@ type readRecorder struct {
 }
 
 func (r readRecorder) Read(p []byte) (int, error) {
-	*r.seen = append(*r.seen, len(opCalls(r.rr)))
+	*r.seen = append(*r.seen, len(r.rr.Calls()))
 	return r.Reader.Read(p)
 }
 
@@ -57,7 +58,7 @@ func TestContainerBrokerCommandsCheckTheEngineOnceFirst(t *testing.T) {
 			t.Run(string(platform)+" "+strings.Join(args[1:], " "), func(t *testing.T) {
 				rr := opFake(ops{})
 				var asked []int
-				captureStderr(t, func() {
+				capturetest.Stderr(t, func() {
 					// The command's own outcome is not the point (this runner answers nothing, so
 					// some end in an error of their own): what ran, and in what order, is.
 					_, _ = runRootWith(t, append(append([]string{}, args...), "--platform", string(platform),
@@ -69,17 +70,17 @@ func TestContainerBrokerCommandsCheckTheEngineOnceFirst(t *testing.T) {
 					})
 				})
 				infos := 0
-				for _, c := range opCalls(rr) {
+				for _, c := range rr.Calls() {
 					if isEngineInfo(c) {
 						infos++
 					}
 				}
-				if infos != 1 || !isEngineInfo(opCalls(rr)[0]) {
-					t.Errorf("want one `info`, as the first call:\n%s", dumpCalls(rr))
+				if infos != 1 || !isEngineInfo(rr.Calls()[0]) {
+					t.Errorf("want one `info`, as the first call:\n%s", rr.Dump())
 				}
 				for _, n := range asked {
 					if n < 1 {
-						t.Errorf("the question was read before the engine check:\n%s", dumpCalls(rr))
+						t.Errorf("the question was read before the engine check:\n%s", rr.Dump())
 					}
 				}
 			})
@@ -121,7 +122,7 @@ func TestAContainerBrokerCommandStopsWhenTheEngineDoesNotAnswer(t *testing.T) {
 	for _, c := range commands {
 		args := c.args
 		t.Run(strings.Join(args[1:3], " "), func(t *testing.T) {
-			rr := opFake(ops{fail: func(c opCall) error {
+			rr := opFake(ops{fail: func(c runnertest.Call) error {
 				if isEngineInfo(c) {
 					return down
 				}
@@ -129,7 +130,7 @@ func TestAContainerBrokerCommandStopsWhenTheEngineDoesNotAnswer(t *testing.T) {
 			}})
 			reads := 0
 			var err error
-			captureStderr(t, func() {
+			capturetest.Stderr(t, func() {
 				_, err = runRootWith(t, append(append([]string{}, args...), "--platform", "docker",
 					"--env", c.env), func(a *App) {
 					a.NewRunner = func(*App) runner.Runner { return rr }
@@ -143,9 +144,9 @@ func TestAContainerBrokerCommandStopsWhenTheEngineDoesNotAnswer(t *testing.T) {
 			if code := exitcode.Code(err); code != exitcode.Failure {
 				t.Errorf("exit code = %d, want %d", code, exitcode.Failure)
 			}
-			if len(opCalls(rr)) != 1 || reads != 0 {
+			if len(rr.Calls()) != 1 || reads != 0 {
 				t.Errorf("a refused engine check must be the only call and ask nothing (prompt reads %d):\n%s",
-					reads, dumpCalls(rr))
+					reads, rr.Dump())
 			}
 		})
 	}

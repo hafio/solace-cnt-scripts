@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
@@ -140,8 +141,8 @@ func TestMateSEMPPasswordUsesTheLiteral(t *testing.T) {
 	if got != "dr-admin-pw" {
 		t.Errorf("password = %q, want the site's declared value", got)
 	}
-	if len(opCalls(r)) != 0 {
-		t.Errorf("a literal password needs no command, but %d ran: %+v", len(opCalls(r)), opCalls(r))
+	if len(r.Calls()) != 0 {
+		t.Errorf("a literal password needs no command, but %d ran: %+v", len(r.Calls()), r.Calls())
 	}
 }
 
@@ -165,7 +166,7 @@ func TestMateSEMPPasswordIsTheMatesNotThisBrokers(t *testing.T) {
 // admin Secret.
 func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 	// "s3cret\n" -- base64 as a Secret stores it, trailing newline and all.
-	r := opFake(ops{output: func(opCall) []byte { return []byte("czNjcmV0Cg==\n") }})
+	r := opFake(ops{output: func(runnertest.Call) []byte { return []byte("czNjcmV0Cg==\n") }})
 	a := replApp(t, r)
 
 	site := siteNamed(t, a, "v:dr1")
@@ -180,10 +181,10 @@ func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 	if got != "s3cret" {
 		t.Errorf("password = %q, want the decoded Secret value", got)
 	}
-	if len(opCalls(r)) != 1 {
-		t.Fatalf("made %d calls, want exactly one secret read: %+v", len(opCalls(r)), opCalls(r))
+	if len(r.Calls()) != 1 {
+		t.Fatalf("made %d calls, want exactly one secret read: %+v", len(r.Calls()), r.Calls())
 	}
-	argv := strings.Join(opCalls(r)[0].args, " ")
+	argv := strings.Join(r.Calls()[0].Args(), " ")
 	if !strings.Contains(argv, "dr-creds") || !strings.Contains(argv, "solace-dr") {
 		t.Errorf("read %q, want the MATE's Secret", argv)
 	}
@@ -225,7 +226,7 @@ func TestConfirmReplicationConfigNamesTheBiggerHammer(t *testing.T) {
 
 	var ok bool
 	var err error
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		ok, err = confirmReplicationConfig(a, self, mate)
 	})
 	if err != nil || !ok {
@@ -270,7 +271,7 @@ func TestConfirmReplicationConfigIsStrictAndRefusalStopsTheApply(t *testing.T) {
 
 			var ok bool
 			var err error
-			captureStderr(t, func() { ok, err = confirmReplicationConfig(a, self, mate) })
+			capturetest.Stderr(t, func() { ok, err = confirmReplicationConfig(a, self, mate) })
 			if ok != tc.wantOK {
 				t.Fatalf("confirmReplicationConfig = %v, want %v", ok, tc.wantOK)
 			}
@@ -279,8 +280,8 @@ func TestConfirmReplicationConfigIsStrictAndRefusalStopsTheApply(t *testing.T) {
 			}
 			// A gate that answers the question must not itself have reached the broker,
 			// whichever way it answered: it runs before ConfigureReplication is called.
-			if len(opCalls(rr)) != 0 {
-				t.Errorf("the confirmation reached the broker before it was answered:\n%s", dumpCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("the confirmation reached the broker before it was answered:\n%s", rr.Dump())
 			}
 		})
 	}
@@ -297,7 +298,7 @@ func TestReportReplicationConfigMateSkippedSaysNothingWasWritten(t *testing.T) {
 		Enabled:     []string{"ORDERS"},
 		Status:      "status text",
 	}
-	stdout := captureStdout(t, func() { reportReplicationConfig(res) })
+	stdout := capturetest.Stdout(t, func() { reportReplicationConfig(res) })
 	if strings.Contains(stdout, "mate addresses applied") {
 		t.Errorf("stdout = %q, must not claim the mate was applied when phase 1 was skipped", stdout)
 	}
@@ -319,7 +320,7 @@ func TestReportReplicationConfigMateAppliedNamesWhatPhase1Stopped(t *testing.T) 
 		StoppedForMate: []string{"default", "vpn-01"},
 		Status:         "status text",
 	}
-	stdout := captureStdout(t, func() { reportReplicationConfig(res) })
+	stdout := capturetest.Stdout(t, func() { reportReplicationConfig(res) })
 	if !strings.Contains(stdout, "mate addresses applied") {
 		t.Errorf("stdout = %q, want the applied row when phase 1 ran", stdout)
 	}
@@ -343,8 +344,8 @@ func TestResolveSitesRefusesAFileWithNoReplication(t *testing.T) {
 	if _, _, err := resolveSites(a, k8sOps(a), config.Primary); err == nil {
 		t.Fatal("an env file with no replication: section has no DR pair to act on")
 	}
-	if len(opCalls(r)) != 0 {
-		t.Errorf("nothing should be asked of the broker first, but %d call(s) ran: %+v", len(opCalls(r)), opCalls(r))
+	if len(r.Calls()) != 0 {
+		t.Errorf("nothing should be asked of the broker first, but %d call(s) ran: %+v", len(r.Calls()), r.Calls())
 	}
 }
 
@@ -595,26 +596,26 @@ func replNewRig(t *testing.T, localRole, mateRole broker.ReplRole) *replRig {
 // which is the one thing about a call that does not depend on how it was dressed in
 // kubectl. The names are internal/broker's own constants, spelled out because they are
 // unexported there.
-func (g *replRig) answer(c opCall) []byte {
+func (g *replRig) answer(c runnertest.Call) []byte {
 	switch {
-	case viaOutput(c.call):
+	case viaOutput(c):
 		switch {
-		case opArgvMatch(c, ".repl-router-name.cli"):
+		case c.Has(".repl-router-name.cli"):
 			return []byte("!   Router: \"" + g.router + "\"\n")
-		case opArgvMatch(c, ".repl-show-replication.cli"), opArgvMatch(c, ".repl-status.cli"):
+		case c.Has(".repl-show-replication.cli"), c.Has(".repl-status.cli"):
 			return []byte(replBanner + replShowMate(g.mateVRN, g.mateAddr))
-		case opArgvMatch(c, ".repl-show-vpn.cli"):
+		case c.Has(".repl-show-vpn.cli"):
 			return []byte(replBanner + replVPNTable(g.local))
-		case opArgvMatch(c, ".repl-show-redundancy.cli"):
+		case c.Has(".repl-show-redundancy.cli"):
 			return []byte(replBanner + g.redundancy)
-		case opArgvMatch(c, ".repl-set-role.cli"):
+		case c.Has(".repl-set-role.cli"):
 			if g.rejectSetRole {
 				return []byte(replBanner + "Error: the broker refused this line\n")
 			}
 			return []byte(replBanner + "sg1> \n")
 		}
-	case viaOutputInput(c.call):
-		if opArgvMatch(c, "repl-configure-mate") || opArgvMatch(c, "repl-configure-vpns") {
+	case viaOutputInput(c):
+		if c.Has("repl-configure-mate") || c.Has("repl-configure-vpns") {
 			return []byte(replBanner + "sg1> \n")
 		}
 	}
@@ -626,12 +627,12 @@ func (g *replRig) answer(c opCall) []byte {
 // script's body rides the upload that precedes the CLI run, so that is where a write is
 // seen: it is recorded, and unless the broker is set to refuse it, applied to what the
 // local broker reports next.
-func (g *replRig) observe(c opCall) error {
-	if !viaRunInput(c.call) || !opArgvMatch(c, ".repl-set-role.cli") {
+func (g *replRig) observe(c runnertest.Call) error {
+	if !viaRunInput(c) || !c.Has(".repl-set-role.cli") {
 		return nil
 	}
 	var vpn, role string
-	for _, line := range strings.Split(c.stdin, "\n") {
+	for _, line := range strings.Split(string(c.Stdin), "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "message-vpn "):
@@ -661,8 +662,8 @@ func (g *replRig) mateFor(_ *App, _ *broker.Ops, site config.ReplSite) (broker.M
 // perform runs the switch as `broker perform data-replication` does, capturing both streams.
 func (g *replRig) perform(t *testing.T) (stdout, stderr string, err error) {
 	t.Helper()
-	stdout = captureStdout(t, func() {
-		stderr = captureStderr(t, func() {
+	stdout = capturetest.Stdout(t, func() {
+		stderr = capturetest.Stderr(t, func() {
 			err = opPerformReplication(g.app, k8sOps(g.app), config.Primary, g.mateFor)
 		})
 	})
@@ -672,8 +673,8 @@ func (g *replRig) perform(t *testing.T) (stdout, stderr string, err error) {
 // configure runs the local convergence as `broker configure data-replication` does.
 func (g *replRig) configure(t *testing.T) (stdout, stderr string, err error) {
 	t.Helper()
-	stdout = captureStdout(t, func() {
-		stderr = captureStderr(t, func() {
+	stdout = capturetest.Stdout(t, func() {
+		stderr = capturetest.Stderr(t, func() {
 			err = opConfigureReplication(g.app, k8sOps(g.app), config.Primary)
 		})
 	})
@@ -694,7 +695,7 @@ func (g *replRig) wantNoWrites(t *testing.T) {
 		}
 	}
 	if hasCall(g.rr, ".repl-set-role.cli") {
-		t.Errorf("the local broker was sent a role script although the run refused:\n%s", dumpCalls(g.rr))
+		t.Errorf("the local broker was sent a role script although the run refused:\n%s", g.rr.Dump())
 	}
 }
 
@@ -702,12 +703,12 @@ func (g *replRig) wantNoWrites(t *testing.T) {
 // router name: the run stopped before it read any replication state, let alone wrote some.
 func (g *replRig) wantOnlyTheNameRead(t *testing.T) {
 	t.Helper()
-	if len(opCalls(g.rr)) == 0 {
+	if len(g.rr.Calls()) == 0 {
 		t.Error("the broker was never asked its router name")
 	}
-	for _, c := range opCalls(g.rr) {
-		if !opArgvMatch(c, ".repl-router-name.cli") {
-			t.Errorf("the run went on to touch the broker after the router-name read:\n%s", dumpCalls(g.rr))
+	for _, c := range g.rr.Calls() {
+		if !c.Has(".repl-router-name.cli") {
+			t.Errorf("the run went on to touch the broker after the router-name read:\n%s", g.rr.Dump())
 			return
 		}
 	}
@@ -716,9 +717,9 @@ func (g *replRig) wantOnlyTheNameRead(t *testing.T) {
 // body is the script a RunCLI call carried on stdin, found by the script name its skeleton
 // names, or "" when no such call was made.
 func (g *replRig) body(script string) string {
-	for _, c := range opCalls(g.rr) {
-		if viaOutputInput(c.call) && opArgvMatch(c, script) {
-			return c.stdin
+	for _, c := range g.rr.Calls() {
+		if viaOutputInput(c) && c.Has(script) {
+			return string(c.Stdin)
 		}
 	}
 	return ""
@@ -739,8 +740,8 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 	} {
 		t.Run(tc.router, func(t *testing.T) {
 			rr := opFake(ops{})
-			rr.Script = ops{output: func(c opCall) []byte {
-				if opArgvMatch(c, ".repl-router-name.cli") {
+			rr.Script = ops{output: func(c runnertest.Call) []byte {
+				if c.Has(".repl-router-name.cli") {
 					return []byte("!   Router: \"" + tc.router + "\"\n")
 				}
 				return nil
@@ -749,7 +750,7 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 
 			var self, mate config.ReplSite
 			var err error
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				self, mate, err = resolveSites(a, k8sOps(a), config.Backup)
 			})
 			if err != nil {
@@ -762,13 +763,13 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 			if want := fmt.Sprintf("this broker reports router name %q", tc.router); !strings.Contains(stderr, want) {
 				t.Errorf("stderr = %q, want the name the broker reported to be narrated: %q", stderr, want)
 			}
-			if len(opCalls(rr)) == 0 {
+			if len(rr.Calls()) == 0 {
 				t.Fatal("the broker was never asked its router name")
 			}
-			for _, c := range opCalls(rr) {
-				argv := strings.Join(c.args, " ")
+			for _, c := range rr.Calls() {
+				argv := strings.Join(c.Args(), " ")
 				if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
-					t.Errorf("call %s %s went to the wrong node: the role was backup", c.name, argv)
+					t.Errorf("call %s %s went to the wrong node: the role was backup", c.Name(), argv)
 				}
 			}
 		})
@@ -785,7 +786,7 @@ func TestResolveSitesRefusesAnUnreadableOrUnknownRouterName(t *testing.T) {
 		a := replApp(t, rr)
 
 		var err error
-		captureStderr(t, func() {
+		capturetest.Stderr(t, func() {
 			_, _, err = resolveSites(a, k8sOps(a), config.Primary)
 		})
 		if err == nil {
@@ -798,8 +799,8 @@ func TestResolveSitesRefusesAnUnreadableOrUnknownRouterName(t *testing.T) {
 
 	t.Run("a name that matches no site", func(t *testing.T) {
 		rr := opFake(ops{})
-		rr.Script = ops{output: func(c opCall) []byte {
-			if opArgvMatch(c, ".repl-router-name.cli") {
+		rr.Script = ops{output: func(c runnertest.Call) []byte {
+			if c.Has(".repl-router-name.cli") {
 				return []byte("!   Router: \"elsewhere\"\n")
 			}
 			return nil
@@ -807,7 +808,7 @@ func TestResolveSitesRefusesAnUnreadableOrUnknownRouterName(t *testing.T) {
 		a := replApp(t, rr)
 
 		var err error
-		captureStderr(t, func() {
+		capturetest.Stderr(t, func() {
 			_, _, err = resolveSites(a, k8sOps(a), config.Primary)
 		})
 		if err == nil {
@@ -1033,7 +1034,7 @@ func TestOpPerformReplicationRefusesBeforeTheFirstWrite(t *testing.T) {
 			t.Errorf("the confirmation was asked %d time(s) after the preflight had refused", g.asked)
 		}
 		if len(g.mate.readVPNs) != 0 || hasCall(g.rr, ".repl-show-vpn.cli") {
-			t.Errorf("VPN state was read after the preflight had refused:\n%s", dumpCalls(g.rr))
+			t.Errorf("VPN state was read after the preflight had refused:\n%s", g.rr.Dump())
 		}
 	}
 
@@ -1123,7 +1124,7 @@ func TestOpPerformReplicationStopsWhenTheSwitchFailsPartway(t *testing.T) {
 			t.Fatalf("err = %v, want the demotion's own error", err)
 		}
 		if hasCall(g.rr, ".repl-set-role.cli") {
-			t.Errorf("this broker was promoted after the demotion failed:\n%s", dumpCalls(g.rr))
+			t.Errorf("this broker was promoted after the demotion failed:\n%s", g.rr.Dump())
 		}
 		if len(g.events) != 0 {
 			t.Errorf("role writes = %v, want none: the one attempted write was refused", g.events)
@@ -1146,7 +1147,7 @@ func TestOpPerformReplicationStopsWhenTheSwitchFailsPartway(t *testing.T) {
 			t.Fatalf("err = %v, want a refusal to promote against state that moved", err)
 		}
 		if hasCall(g.rr, ".repl-set-role.cli") {
-			t.Errorf("this broker was promoted against stale state:\n%s", dumpCalls(g.rr))
+			t.Errorf("this broker was promoted against stale state:\n%s", g.rr.Dump())
 		}
 	})
 
@@ -1202,21 +1203,21 @@ func TestOpPerformReplicationAddressesTheNodeTheRoleNames(t *testing.T) {
 	g := replNewRig(t, broker.RoleStandby, broker.RoleActive)
 
 	var err error
-	captureStdout(t, func() {
-		captureStderr(t, func() {
+	capturetest.Stdout(t, func() {
+		capturetest.Stderr(t, func() {
 			err = opPerformReplication(g.app, k8sOps(g.app), config.Backup, g.mateFor)
 		})
 	})
 	if err != nil {
 		t.Fatalf("opPerformReplication: %v", err)
 	}
-	if len(opCalls(g.rr)) == 0 {
+	if len(g.rr.Calls()) == 0 {
 		t.Fatal("the local broker was never touched")
 	}
-	for _, c := range opCalls(g.rr) {
-		argv := strings.Join(c.args, " ")
+	for _, c := range g.rr.Calls() {
+		argv := strings.Join(c.Args(), " ")
 		if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
-			t.Errorf("call %s %s did not go to the node the role names", c.name, argv)
+			t.Errorf("call %s %s did not go to the node the role names", c.Name(), argv)
 		}
 	}
 }
@@ -1240,7 +1241,7 @@ func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
 		chans, _, _ := pair(broker.RoleActive, broker.RoleStandby)
 
 		var err error
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			err = verifyReplicationSwitch(a, chans, broker.SwitchPlan{}, vpns)
 		})
 		if err != nil {
@@ -1257,7 +1258,7 @@ func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
 		chans, _, _ := pair(broker.RoleStandby, broker.RoleActive)
 
 		var err error
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			err = verifyReplicationSwitch(a, chans, broker.SwitchPlan{}, vpns)
 		})
 		if err == nil {
@@ -1278,7 +1279,7 @@ func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
 		delete(d.state, "ORDERS")
 
 		var err error
-		captureStdout(t, func() {
+		capturetest.Stdout(t, func() {
 			err = verifyReplicationSwitch(a, chans, broker.SwitchPlan{}, vpns)
 		})
 		if err == nil || !strings.Contains(err.Error(), "ORDERS at v:dr1") {
@@ -1294,7 +1295,7 @@ func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
 		d.onRead = func(int) error { return errors.New("connection reset by peer") }
 
 		var err error
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			err = verifyReplicationSwitch(a, chans, broker.SwitchPlan{}, vpns)
 		})
 		if err == nil || !strings.Contains(err.Error(), "connection reset by peer") {
@@ -1310,7 +1311,7 @@ func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
 		d.errs = map[string]error{"Status": errors.New("show replication timed out")}
 
 		var err error
-		captureStdout(t, func() {
+		capturetest.Stdout(t, func() {
 			err = verifyReplicationSwitch(a, chans, broker.SwitchPlan{}, vpns)
 		})
 		if err == nil || !strings.Contains(err.Error(), "show replication timed out") {
@@ -1331,7 +1332,7 @@ func TestReportReplicationStatusPrintsEachSiteInNameOrderAndStopsAtTheFirstFailu
 		chans := map[string]broker.MateChannel{"v:sg1": sg, "v:dr1": dr}
 
 		var err error
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			err = reportReplicationStatus(chans)
 		})
 		if err != nil {
@@ -1354,7 +1355,7 @@ func TestReportReplicationStatusPrintsEachSiteInNameOrderAndStopsAtTheFirstFailu
 		chans := map[string]broker.MateChannel{"v:sg1": sg, "v:dr1": dr}
 
 		var err error
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			err = reportReplicationStatus(chans)
 		})
 		if !errors.Is(err, errDown) {
@@ -1401,7 +1402,7 @@ func TestConfirmReplicationSwitchNamesEveryMoveAndIsStrict(t *testing.T) {
 
 			var ok bool
 			var err error
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				ok, err = confirmReplicationSwitch(a, plan)
 			})
 			if ok != tc.want {
@@ -1419,8 +1420,8 @@ func TestConfirmReplicationSwitchNamesEveryMoveAndIsStrict(t *testing.T) {
 			if !strings.Contains(stderr, "2 message-VPN(s): ORDERS, PAYMENTS") {
 				t.Errorf("stderr = %q, want the count and the sorted list in the question", stderr)
 			}
-			if len(opCalls(rr)) != 0 {
-				t.Errorf("the gate reached the broker before it was answered:\n%s", dumpCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("the gate reached the broker before it was answered:\n%s", rr.Dump())
 			}
 		})
 	}
@@ -1451,8 +1452,8 @@ func TestMateChannelRefusesASEMPSiteWithNoPassword(t *testing.T) {
 			t.Errorf("error %q does not mention %q, so it does not say how to fix the file", err, want)
 		}
 	}
-	if len(opCalls(r)) != 0 {
-		t.Errorf("refusing a site needs no command, but %d ran: %+v", len(opCalls(r)), opCalls(r))
+	if len(r.Calls()) != 0 {
+		t.Errorf("refusing a site needs no command, but %d ran: %+v", len(r.Calls()), r.Calls())
 	}
 }
 
@@ -1472,7 +1473,7 @@ func TestReportReplicationConfigNamesWhatWasClearedAndShutDown(t *testing.T) {
 		Status:      "status text",
 	}
 
-	stdout := captureStdout(t, func() { reportReplicationConfig(res) })
+	stdout := capturetest.Stdout(t, func() { reportReplicationConfig(res) })
 	for _, want := range []string{
 		"mate addresses cleared",
 		strings.Join(removed, "; "),
@@ -1544,7 +1545,7 @@ func TestOpConfigureReplicationAppliesTheRoleTheBrokersSiteDerives(t *testing.T)
 				t.Error("the mate already matches the file, so phase 1 must not run: it stops replication everywhere")
 			}
 			if g.mateCalls != 0 || len(g.mate.calls) != 0 || hasCall(g.rr, "curl") {
-				t.Errorf("configure reached for the mate, which it must never do:\n%s", dumpCalls(g.rr))
+				t.Errorf("configure reached for the mate, which it must never do:\n%s", g.rr.Dump())
 			}
 			for _, want := range []string{"already matched the env file", "Replication Mate:"} {
 				if !strings.Contains(stdout, want) {
@@ -1682,7 +1683,7 @@ func TestOpConfigureReplicationFailureReportsNothingApplied(t *testing.T) {
 		t.Errorf("stdout = %q, want no report after a failure", stdout)
 	}
 	if hasCall(g.rr, "repl-configure") {
-		t.Errorf("a configuration script was sent although the apply was refused:\n%s", dumpCalls(g.rr))
+		t.Errorf("a configuration script was sent although the apply was refused:\n%s", g.rr.Dump())
 	}
 	if g.asked != 1 {
 		t.Errorf("the question was asked %d time(s), want once", g.asked)
@@ -1711,8 +1712,8 @@ func TestOpK8sReplicationOpsReadThePodFromTheFlag(t *testing.T) {
 				if err == nil || !exitcode.IsUsage(err) || !strings.Contains(err.Error(), "bogus") {
 					t.Fatalf("err = %v, want a usage error naming the bad pod", err)
 				}
-				if len(opCalls(g.rr)) != 0 {
-					t.Errorf("a bad --pod reached the cluster:\n%s", dumpCalls(g.rr))
+				if len(g.rr.Calls()) != 0 {
+					t.Errorf("a bad --pod reached the cluster:\n%s", g.rr.Dump())
 				}
 			})
 
@@ -1724,19 +1725,19 @@ func TestOpK8sReplicationOpsReadThePodFromTheFlag(t *testing.T) {
 				g.router = "nowhere"
 
 				var err error
-				captureStderr(t, func() {
+				capturetest.Stderr(t, func() {
 					err = op.run(g.app)
 				})
 				if err == nil {
 					t.Fatal("a broker the file does not describe must be refused")
 				}
-				if len(opCalls(g.rr)) == 0 {
+				if len(g.rr.Calls()) == 0 {
 					t.Fatal("the broker was never asked its router name")
 				}
-				for _, c := range opCalls(g.rr) {
-					argv := strings.Join(c.args, " ")
+				for _, c := range g.rr.Calls() {
+					argv := strings.Join(c.Args(), " ")
 					if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
-						t.Errorf("call %s %s did not go to the backup pod --pod named", c.name, argv)
+						t.Errorf("call %s %s did not go to the backup pod --pod named", c.Name(), argv)
 					}
 				}
 			})
@@ -1765,8 +1766,8 @@ func TestOpCtrReplicationOpsRunOnTheContainerEngine(t *testing.T) {
 	} {
 		t.Run(op.name, func(t *testing.T) {
 			rr := opFake(ops{})
-			rr.Script = ops{output: func(c opCall) []byte {
-				if opArgvMatch(c, ".repl-router-name.cli") {
+			rr.Script = ops{output: func(c runnertest.Call) []byte {
+				if c.Has(".repl-router-name.cli") {
 					return []byte("!   Router: \"nowhere\"\n")
 				}
 				return nil
@@ -1774,18 +1775,18 @@ func TestOpCtrReplicationOpsRunOnTheContainerEngine(t *testing.T) {
 			a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
 
 			var err error
-			captureStderr(t, func() {
+			capturetest.Stderr(t, func() {
 				err = op.run(a)
 			})
 			if err == nil || !strings.Contains(err.Error(), `"nowhere"`) {
 				t.Fatalf("err = %v, want the unknown router name refused by name", err)
 			}
-			if len(opCalls(rr)) == 0 {
+			if len(rr.Calls()) == 0 {
 				t.Fatal("the broker was never asked its router name")
 			}
-			if opCalls(rr)[0].name != "docker" || hasCall(rr, "kubectl") {
+			if rr.Calls()[0].Name() != "docker" || hasCall(rr, "kubectl") {
 				t.Errorf("the router name was read through %q, want the container engine only:\n%s",
-					opCalls(rr)[0].name, dumpCalls(rr))
+					rr.Calls()[0].Name(), rr.Dump())
 			}
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
@@ -23,7 +24,7 @@ import (
 func runCtrStderr(t *testing.T, configure func(*App), args ...string) (errOut, out string, err error) {
 	t.Helper()
 	path := writeCtrStandaloneEnv(t)
-	errOut = captureStderr(t, func() {
+	errOut = capturetest.Stderr(t, func() {
 		out, err = runRootWith(t, append(args, "--env", path), func(a *App) {
 			echoRunner(a)
 			if configure != nil {
@@ -98,7 +99,7 @@ func TestADeclinedErrorEndsAnyKindOfCommand(t *testing.T) {
 	for _, path := range [][]string{{"broker", "deploy"}, {"validate"}, {"broker", "logs"}, {"broker", "perform", "import-config"}} {
 		c := findCmd(t, root, path...)
 		var err error
-		errOut := captureStderr(t, func() {
+		errOut := capturetest.Stderr(t, func() {
 			err = (&App{Platform: config.Docker}).closeCommand(c, errors.Join(errors.New("ctx"), engine.ErrDeclined))
 		})
 		if err != nil || !strings.Contains(errOut, "[info] cancelled; nothing was changed") {
@@ -123,13 +124,13 @@ func TestEachKindOfEndingClosesAsDeclared(t *testing.T) {
 	probe.Fail("x")
 
 	a := &App{Platform: config.Docker, tally: &tally}
-	out := captureStdout(t, func() { _ = a.closeCommand(validate, nil) })
+	out := capturetest.Stdout(t, func() { _ = a.closeCommand(validate, nil) })
 	if !strings.Contains(out, "--- summary") || !strings.Contains(out, "[ ok ] validate: 0 ok, 0 warn, 0 skip, 0 fail") {
 		t.Errorf("a summarized command printed %q, want the summary of its tally", out)
 	}
 	a.tally = &failed
 	var err error
-	out = captureStdout(t, func() { err = a.closeCommand(validate, nil) })
+	out = capturetest.Stdout(t, func() { err = a.closeCommand(validate, nil) })
 	if !output.Printed(err) || !strings.Contains(out, "[fail] validate: 0 ok, 0 warn, 0 skip, 1 fail") {
 		t.Errorf("a failed list: err = %v, stdout = %q, want the Printed error and the fail line", err, out)
 	}
@@ -137,23 +138,23 @@ func TestEachKindOfEndingClosesAsDeclared(t *testing.T) {
 		t.Errorf("a Printed error came back %v, want it untouched", err)
 	}
 	a.watch = true
-	if out := captureStdout(t, func() { _ = a.closeCommand(validate, nil) }); out != "" {
+	if out := capturetest.Stdout(t, func() { _ = a.closeCommand(validate, nil) }); out != "" {
 		t.Errorf("under --watch the command printed %q, want nothing: every frame drew its own summary", out)
 	}
 	a.watch = false
 
-	if errOut := captureStderr(t, func() { err = a.closeCommand(imp, nil) }); err != nil || errOut != "" {
+	if errOut := capturetest.Stderr(t, func() { err = a.closeCommand(imp, nil) }); err != nil || errOut != "" {
 		t.Errorf("a self-closed command: err %v, stderr %q, want neither", err, errOut)
 	}
 	boom := errors.New("boom")
-	if errOut := captureStderr(t, func() { err = a.closeCommand(logs, boom) }); err != boom || errOut != "" {
+	if errOut := capturetest.Stderr(t, func() { err = a.closeCommand(logs, boom) }); err != boom || errOut != "" {
 		t.Errorf("a stream: err %v, stderr %q, want its error untouched and no line", err, errOut)
 	}
-	if errOut := captureStderr(t, func() { err = a.closeCommand(gen, nil) }); err != nil || errOut != "" {
+	if errOut := capturetest.Stderr(t, func() { err = a.closeCommand(gen, nil) }); err != nil || errOut != "" {
 		t.Errorf("an artifact on stdout: err %v, stderr %q, want no closing line", err, errOut)
 	}
 	a.out = "x.yaml"
-	if errOut := captureStderr(t, func() { _ = a.closeCommand(gen, nil) }); !strings.Contains(errOut, "[ ok ] generate docker") {
+	if errOut := capturetest.Stderr(t, func() { _ = a.closeCommand(gen, nil) }); !strings.Contains(errOut, "[ ok ] generate docker") {
 		t.Errorf("an artifact written to a file: stderr %q, want the closing line", errOut)
 	}
 }
@@ -234,7 +235,7 @@ func TestThePlatformMenuIsTheSharedChoose(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var p config.Platform
 			var err error
-			errOut := captureStderr(t, func() {
+			errOut := capturetest.Stderr(t, func() {
 				a := &App{EnvName: sampleEnv}
 				opsK8sAnswer(tc.reply)(a)
 				p, err = resolvePlatform(a)

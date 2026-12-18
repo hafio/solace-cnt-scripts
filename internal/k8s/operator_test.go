@@ -287,13 +287,13 @@ func TestOperatorApply(t *testing.T) {
 	// (installed version) and the watch reconcile (installed WATCH_NAMESPACE, so the
 	// applied value can be the union rather than this env file's list alone) use it.
 	// Each used to issue its own.
-	if read := calls[0]; !viaOutput(read) || !eqArgs(argsOf(read),
+	if read := calls[0]; !viaOutput(read) || !slices.Equal(read.Args(),
 		[]string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
 		t.Errorf("read = %+v, want the cluster-wide deployment read", read)
 	}
 	ns, regcred, bundle := calls[1], calls[2], calls[3]
 	for i, call := range []runnertest.Call{ns, regcred, bundle} {
-		if !viaRunInput(call) || call.Argv[0] != "kubectl" || !eqArgs(argsOf(call), []string{"apply", "-f", "-"}) {
+		if !viaRunInput(call) || call.Argv[0] != "kubectl" || !slices.Equal(call.Args(), []string{"apply", "-f", "-"}) {
 			t.Errorf("apply call %d = %+v, want RunInput kubectl [apply -f -]", i+1, call)
 		}
 	}
@@ -361,7 +361,7 @@ func TestOperatorApplyNoCredentialsSkipsRegcred(t *testing.T) {
 	// The preflight itself must not ask about a permission this run never needs --
 	// operatorProbes only appends the "secrets" probe when withRegcred is true.
 	for _, call := range rr.Calls() {
-		if len(argsOf(call)) >= 4 && argsOf(call)[0] == "auth" && argsOf(call)[1] == "can-i" && argsOf(call)[3] == "secrets" {
+		if len(call.Args()) >= 4 && call.Args()[0] == "auth" && call.Args()[1] == "can-i" && call.Args()[3] == "secrets" {
 			t.Errorf("no credentials configured, so the regcred permission must never be probed: %+v", call)
 		}
 	}
@@ -445,12 +445,12 @@ func TestOperatorApplyProceedsWhenTheClusterWideListIsDenied(t *testing.T) {
 					"bundle):\n%+v", len(calls), len(want)+3, len(want), calls)
 			}
 			for i, w := range want {
-				if !viaOutput(calls[i]) || !eqArgs(argsOf(calls[i]), w) {
+				if !viaOutput(calls[i]) || !slices.Equal(calls[i].Args(), w) {
 					t.Errorf("call %d = %+v, want Output %v", i, calls[i], w)
 				}
 			}
 			for _, call := range calls[len(want):] {
-				if !viaRunInput(call) || !eqArgs(argsOf(call), []string{"apply", "-f", "-"}) {
+				if !viaRunInput(call) || !slices.Equal(call.Args(), []string{"apply", "-f", "-"}) {
 					t.Errorf("after the reads, want only the three applies, got %+v", call)
 				}
 			}
@@ -583,7 +583,7 @@ func TestOperatorDeleteOmitsRegcredWithoutCredentials(t *testing.T) {
 				t.Errorf("no credentials configured, so the delete stream must not mention regcred:\n%s", string(calls[0].Stdin))
 			}
 			for _, call := range rr.Calls() {
-				if len(argsOf(call)) >= 4 && argsOf(call)[0] == "auth" && argsOf(call)[1] == "can-i" && argsOf(call)[3] == "secrets" {
+				if len(call.Args()) >= 4 && call.Args()[0] == "auth" && call.Args()[1] == "can-i" && call.Args()[3] == "secrets" {
 					t.Errorf("no credentials configured, so the regcred permission must never be probed: %+v", call)
 				}
 			}
@@ -610,7 +610,7 @@ func TestOperatorDelete(t *testing.T) {
 	}
 	got := calls[0]
 	if !viaRunInput(got) || got.Argv[0] != "kubectl" ||
-		!eqArgs(argsOf(got), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+		!slices.Equal(got.Args(), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 		t.Errorf("OperatorDelete\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found]", got)
 	}
 	if !strings.Contains(string(got.Stdin), "kind: Deployment") {
@@ -644,13 +644,13 @@ func TestOperatorDeleteWithCRDs(t *testing.T) {
 	first, rest, list, crds := calls[0], calls[1], calls[2], calls[3]
 	for _, call := range []runnertest.Call{rest, crds} {
 		if !viaRunInput(call) || call.Argv[0] != "kubectl" ||
-			!eqArgs(argsOf(call), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+			!slices.Equal(call.Args(), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 			t.Errorf("delete call = %+v, want RunInput kubectl [delete -f - --ignore-not-found]", call)
 		}
 	}
 	wantList := []string{"get", "pubsubpluseventbrokers", "--all-namespaces", "-o", "json"}
 	for _, l := range []runnertest.Call{first, list} {
-		if !viaOutput(l) || !eqArgs(argsOf(l), wantList) {
+		if !viaOutput(l) || !slices.Equal(l.Args(), wantList) {
 			t.Errorf("broker CR listing call = %+v, want Output kubectl %v", l, wantList)
 		}
 	}
@@ -700,7 +700,7 @@ func TestOperatorDeleteRefusesCRDWhenBrokersExist(t *testing.T) {
 			"deleted once the CRD layer is refused", calls)
 	}
 	for _, call := range calls {
-		if strings.Contains(strings.Join(argsOf(call), " "), "CustomResourceDefinition") {
+		if strings.Contains(strings.Join(call.Args(), " "), "CustomResourceDefinition") {
 			t.Errorf("no call may touch the CRDs while broker CRs still exist: %+v", call)
 		}
 	}
@@ -786,7 +786,7 @@ func TestOperatorDeleteProbesCRDsOnlyWhenDeletingThem(t *testing.T) {
 func TestOperatorDeleteRefusesAnUnreadableBrokerListBeforeAnyDelete(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := fakeFrom(replies{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet})
+	rr := fakeFrom(replies{outErr: runnertest.Exit("exit status 1", 1), stderr: forbiddenGet})
 	err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), true)
 	for _, want := range []string{"refusing to delete the operator CRDs", "Nothing was deleted: the operator is still installed"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -871,9 +871,9 @@ func TestOperatorApplyPlansItsNamespace(t *testing.T) {
 			readAt, probeAt, applies, nsApplied := -1, -1, 0, false
 			for i, call := range rr.Calls() {
 				switch {
-				case eqArgs(argsOf(call), read):
+				case slices.Equal(call.Args(), read):
 					readAt = i
-				case isCanI(argsOf(call)) && canIResource(argsOf(call)) == "namespaces":
+				case isCanI(call.Args()) && canIResource(call.Args()) == "namespaces":
 					probeAt = i
 				case viaRunInput(call):
 					applies++
@@ -908,9 +908,9 @@ func TestOperatorLogsArgs(t *testing.T) {
 	if err := c.OperatorLogs(context.Background(), runner.LogOptions{Follow: true, Tail: 10}); err != nil {
 		t.Fatalf("OperatorLogs: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	want := []string{"logs", "deployment/pubsubplus-eventbroker-operator", "-n", "op-ns", "-f", "--tail", "10"}
-	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), want) {
 		t.Errorf("OperatorLogs\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -936,19 +936,19 @@ func TestOperatorStatus(t *testing.T) {
 			t.Fatalf("OperatorStatus made %d calls, want 3 (deployment, pod names, pods)", len(rr.Calls()))
 		}
 		wantDeploy := []string{"get", "deployment", "pubsubplus-eventbroker-operator", "-n", "op-ns", "-o", "wide"}
-		if got := rr.Calls()[0]; !eqArgs(argsOf(got), wantDeploy) {
+		if got := rr.Calls()[0]; !slices.Equal(got.Args(), wantDeploy) {
 			t.Errorf("deployment get argv = %+v, want %v", got, wantDeploy)
 		}
 		wantNames := []string{"get", "pods", "-n", "op-ns", "-o", "name"}
-		if got := rr.Calls()[1]; !eqArgs(argsOf(got), wantNames) {
+		if got := rr.Calls()[1]; !slices.Equal(got.Args(), wantNames) {
 			t.Errorf("pod names argv = %+v, want %v", got, wantNames)
 		}
 		wantPods := []string{"get", "pods", "-n", "op-ns", "-o", "wide", "pubsubplus-eventbroker-operator-7d9f8c6b5-abcde"}
-		if got := rr.Calls()[2]; !eqArgs(argsOf(got), wantPods) {
+		if got := rr.Calls()[2]; !slices.Equal(got.Args(), wantPods) {
 			t.Errorf("pods get argv = %+v, want %v", got, wantPods)
 		}
 		for _, call := range rr.Calls() {
-			if strings.Contains(strings.Join(argsOf(call), " "), "control-plane") {
+			if strings.Contains(strings.Join(call.Args(), " "), "control-plane") {
 				t.Errorf("no call may select by label: %+v", call)
 			}
 		}
@@ -1002,9 +1002,9 @@ func TestOperatorDescribe(t *testing.T) {
 	if err := c.OperatorDescribe(context.Background()); err != nil {
 		t.Fatalf("OperatorDescribe: %v", err)
 	}
-	got := lastCall(rr)
+	got := rr.Last()
 	want := []string{"describe", "deployment/pubsubplus-eventbroker-operator", "-n", "op-ns"}
-	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), want) {
 		t.Errorf("OperatorDescribe\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -1088,7 +1088,7 @@ func TestOperatorRestart(t *testing.T) {
 	}
 	got := calls[0]
 	want := []string{"rollout", "restart", "deployment/" + operatorDeployment, "-n", "op-ns"}
-	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), want) {
 		t.Errorf("OperatorRestart\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -1140,7 +1140,7 @@ func TestOperatorDeleteKeepsTheNamespaceAndRemovesTheRegcred(t *testing.T) {
 
 	var sawRegcred, sawNamespaceDelete bool
 	for _, call := range rr.Calls() {
-		if strings.Contains(strings.Join(argsOf(call), " "), "delete namespace") {
+		if strings.Contains(strings.Join(call.Args(), " "), "delete namespace") {
 			sawNamespaceDelete = true
 		}
 		// The namespace must not reach kubectl on stdin either, which is how it used
@@ -1745,7 +1745,7 @@ func TestOperatorDeleteNamesTheDeleteThatFailed(t *testing.T) {
 				if viaRunInput(call) {
 					deletes++
 				}
-				if strings.Contains(strings.Join(argsOf(call), " "), "get pubsubpluseventbrokers") {
+				if strings.Contains(strings.Join(call.Args(), " "), "get pubsubpluseventbrokers") {
 					listed = true
 				}
 			}
@@ -1839,7 +1839,7 @@ func TestOperatorScale(t *testing.T) {
 					tc.replicas, len(calls), len(tc.want), calls)
 			}
 			for i, want := range tc.want {
-				if !viaRun(calls[i]) || calls[i].Argv[0] != "kubectl" || !eqArgs(argsOf(calls[i]), want) {
+				if !viaRun(calls[i]) || calls[i].Argv[0] != "kubectl" || !slices.Equal(calls[i].Args(), want) {
 					t.Errorf("call %d = %+v, want Run kubectl %v", i, calls[i], want)
 				}
 			}

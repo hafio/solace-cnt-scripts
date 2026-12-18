@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/filetest"
+
 	"solace/internal/config"
 )
 
@@ -290,8 +292,8 @@ func TestServerCertCAReadError(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "tls.key")
 	crt := filepath.Join(dir, "tls.crt")
-	writeFile(t, key, "KEY\n")
-	writeFile(t, crt, "CERT\n")
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
 	cfg := &config.Config{TLS: config.TLS{Cert: crt, CertKey: key, CAs: []string{"/no/such/ca.pem"}}}
 	o, _ := newTestOps(t, cfg, &fakeTransport{})
 	if err := o.ServerCert(context.Background(), "2026-07-31", config.Primary); err == nil {
@@ -541,8 +543,8 @@ func TestServerCertUploadError(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "tls.key")
 	crt := filepath.Join(dir, "tls.crt")
-	writeFile(t, key, "KEY\n")
-	writeFile(t, crt, "CERT\n")
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
 	cfg := &config.Config{TLS: config.TLS{Cert: crt, CertKey: key}}
 	ut := &uploadErrTransport{fakeTransport: &fakeTransport{}, err: errors.New("upload boom")}
 	o := &Ops{T: ut, Cfg: cfg, Out: &bytes.Buffer{}, PollInterval: 0}
@@ -561,8 +563,8 @@ func TestServerCertRunCLIError(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "tls.key")
 	crt := filepath.Join(dir, "tls.crt")
-	writeFile(t, key, "KEY\n")
-	writeFile(t, crt, "CERT\n")
+	filetest.WriteFile(t, key, "KEY\n", 0o600)
+	filetest.WriteFile(t, crt, "CERT\n", 0o600)
 	cfg := &config.Config{TLS: config.TLS{Cert: crt, CertKey: key}}
 	ft := &fakeTransport{responder: func(_ config.Role, argv []string, _ []byte) ([]byte, error) {
 		if matchCLI(argv, "apply-server-certs") {
@@ -1042,7 +1044,7 @@ func TestShowRDPairPrimaryError(t *testing.T) {
 // that doesn't exist.
 func TestDiagnosticsMkdirError(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "blocker")
-	writeFile(t, blocker, "not a directory\n")
+	filetest.WriteFile(t, blocker, "not a directory\n", 0o600)
 	destDir := filepath.Join(blocker, "sub") // a path component is a regular file
 	o, _ := newTestOps(t, &config.Config{}, &fakeTransport{})
 	err := o.Diagnostics(context.Background(), destDir, "ts", DiagnosticsOptions{Days: 1}, config.Primary)

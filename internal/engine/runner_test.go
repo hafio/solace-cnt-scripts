@@ -8,46 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
-
-// captureStdout swaps os.Stdout for a pipe while fn runs and returns whatever fn wrote to
-// it. os.Stdout is always restored. Not safe with t.Parallel.
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stdout = w
-	defer func() { os.Stdout = old }()
-
-	done := make(chan []byte, 1)
-	errc := make(chan error, 1)
-	go func() {
-		b, e := io.ReadAll(r)
-		errc <- e
-		done <- b
-	}()
-
-	fn()
-
-	os.Stdout = old
-	if err := w.Close(); err != nil {
-		t.Fatalf("close pipe writer: %v", err)
-	}
-	if e := <-errc; e != nil {
-		t.Fatalf("read pipe: %v", e)
-	}
-	out := <-done
-	if err := r.Close(); err != nil {
-		t.Fatalf("close pipe reader: %v", err)
-	}
-	return string(out)
-}
 
 // TestOnlyEnvRunnerCarriesRunEnv pins the narrowing, which is a security boundary rather
 // than a tidiness one.
@@ -159,7 +124,7 @@ func TestRunStreamsToThisProcess(t *testing.T) {
 	c := runner.Cmd{Argv: []string{"kubectl", "apply", "-f", "-"}, Stdin: []byte("kind: Namespace")}
 
 	var err error
-	got := captureStdout(t, func() { err = Run(t.Context(), fake, c) })
+	got := capturetest.Stdout(t, func() { err = Run(t.Context(), fake, c) })
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -229,7 +194,7 @@ func TestRedirectSendsTheChildsStreamsToItsWriters(t *testing.T) {
 
 	var runErr, outErr error
 	var out []byte
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		runErr = Run(t.Context(), r, c)
 		out, outErr = Output(t.Context(), r, c)
 	})

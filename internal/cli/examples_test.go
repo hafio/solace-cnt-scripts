@@ -9,6 +9,8 @@ import (
 
 	"solace/internal/config"
 	"solace/internal/examples"
+
+	"github.com/hafio/go-deploy-utility/capturetest"
 )
 
 // TestExamplesBareEmitsTheFullSchema: with no --platform, `examples` writes the complete
@@ -82,7 +84,7 @@ func TestExamplesAcceptsAPlatformAbbreviation(t *testing.T) {
 func TestExamplesWritesOutFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dev.yaml")
 	var out string
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		var err error
 		out, err = runRoot(t, []string{"examples", "--platform", "docker", "-o", path})
 		if err != nil {

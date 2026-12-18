@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ func TestPreflightRefusalIsARefusedError(t *testing.T) {
 	}{
 		{"namespaced refusal", fakeFrom(replies{canI: "no"}), rbac.Probe{Verb: "create", Resource: "secrets"},
 			true, []string{`not allowed to create secrets in namespace "solace"`, "a role binding granting"}, "cluster role binding"},
-		{"reasoned refusal with kubectl's exit status", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}),
+		{"reasoned refusal with kubectl's exit status", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: runnertest.Exit("exit status 1", 1)}),
 			rbac.Probe{Verb: "create", Resource: "secrets"}, true, []string{"not allowed to create secrets"}, "log in or select"},
 		{"cluster-scoped refusal", fakeFrom(replies{canI: "no"}), rbac.Probe{Verb: "delete", Resource: "namespaces"},
 			true, []string{"not allowed to delete namespaces in the cluster", "a cluster role binding granting"}, ""},
@@ -82,7 +83,7 @@ func TestCanIAnswersWithoutFailing(t *testing.T) {
 		{"yes", fakeFrom(replies{}), true, true},
 		{"warned yes", fakeFrom(replies{canI: "Warning: a\nyes"}), true, true},
 		{"no", fakeFrom(replies{canI: "no"}), false, true},
-		{"reasoned no", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}), false, true},
+		{"reasoned no", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: runnertest.Exit("exit status 1", 1)}), false, true},
 		{"error with no verdict", fakeFrom(replies{canIErr: errFake}), false, false},
 		{"unreadable", fakeFrom(replies{canI: "maybe"}), false, false},
 	} {
@@ -95,7 +96,7 @@ func TestCanIAnswersWithoutFailing(t *testing.T) {
 			}
 			// It asks the same question Preflight asks, so the two cannot drift apart.
 			want := canIArgs(t, c, p)
-			if len(tc.rr.Calls()) != 1 || !eqArgs(argsOf(tc.rr.Calls()[0]), want) {
+			if len(tc.rr.Calls()) != 1 || !slices.Equal((tc.rr.Calls()[0]).Args(), want) {
 				t.Errorf("calls = %+v, want exactly the probe %v", tc.rr.Calls(), want)
 			}
 		})
@@ -245,7 +246,7 @@ func TestPreflightNamesTheObjectOfANamedProbe(t *testing.T) {
 		t.Fatal("a refused named probe must fail")
 	}
 	want := []string{"auth", "can-i", "bind", "clusterroles/some-role", "--all-namespaces"}
-	if len(rr.Calls()) != 1 || !eqArgs(argsOf(rr.Calls()[0]), want) {
+	if len(rr.Calls()) != 1 || !slices.Equal((rr.Calls()[0]).Args(), want) {
 		t.Errorf("calls = %+v, want exactly the probe %v", rr.Calls(), want)
 	}
 	for _, w := range []string{"not allowed to bind clusterroles/some-role in the cluster",

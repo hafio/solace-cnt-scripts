@@ -194,15 +194,15 @@ func TestDeployDockerPassesTheBundleAsEnvNotArgv(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	var sawBundle bool
-	for _, c := range capCalls(rr) {
-		for _, e := range c.env {
+	for _, c := range rr.Calls() {
+		for _, e := range c.Env {
 			if strings.Contains(e, want) {
 				sawBundle = true
 			}
 		}
-		for _, a := range c.args {
+		for _, a := range c.Args() {
 			if strings.Contains(a, "PRIVATE KEY") {
-				t.Errorf("the bundle reached an argv: %v", c.args)
+				t.Errorf("the bundle reached an argv: %v", c.Args())
 			}
 		}
 	}
@@ -212,13 +212,13 @@ func TestDeployDockerPassesTheBundleAsEnvNotArgv(t *testing.T) {
 	up := composeUp(t, rr)
 	// Nothing of it is on stdin beside the compose file, which is the property the
 	// secret channel buys on docker.
-	if strings.Contains(up.stdin, "PRIVATE KEY") {
+	if strings.Contains(string(up.Stdin), "PRIVATE KEY") {
 		t.Error("the compose file must reference the secret, not carry the key")
 	}
 	// The digest covers the bundle, so a renewed certificate changes it: that is the
 	// whole of docker's certificate change detection now.
-	if !slices.Contains(up.env, render.DeployDigestEnvVar+"="+deployDigest(t, cfg)) {
-		t.Errorf("the deploy digest must cover the certificate and be in the child's environment:\n%v", maskedKeys(up.env))
+	if !slices.Contains(up.Env, render.DeployDigestEnvVar+"="+deployDigest(t, cfg)) {
+		t.Errorf("the deploy digest must cover the certificate and be in the child's environment:\n%v", maskedKeys(up.Env))
 	}
 	renewed := ctrCfg(config.Docker, "false")
 	certFixture(t, renewed)
@@ -278,9 +278,9 @@ func TestDeployDockerFailsBeforeAskingOrRunningAnything(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err == nil {
 		t.Fatal("Deploy must fail on an unreadable certificate")
 	}
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, "compose") || slices.Contains(c.args, "ps") {
-			t.Errorf("nothing may be probed or run once the certificate cannot be read: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "compose") || slices.Contains(c.Args(), "ps") {
+			t.Errorf("nothing may be probed or run once the certificate cannot be read: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -298,19 +298,19 @@ func TestDeployDockerReReadsTheCertificate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "gone.crt") {
 		t.Fatalf("err = %v, want a failure naming the unreadable file", err)
 	}
-	if len(capCalls(rr)) != 0 {
-		t.Errorf("nothing may run once the certificate cannot be read: %+v", capCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("nothing may run once the certificate cannot be read: %+v", rr.Calls())
 	}
 }
 
 // certCreate returns the captured `secret create` call for the certificate secret.
-func certCreate(rr *runnertest.Fake, name string) (capCall, bool) {
-	for _, c := range capCalls(rr) {
-		if viaRunInput(c.call) && slices.Contains(c.args, "create") && slices.Contains(c.args, name) {
+func certCreate(rr *runnertest.Fake, name string) (runnertest.Call, bool) {
+	for _, c := range rr.Calls() {
+		if viaRunInput(c) && slices.Contains(c.Args(), "create") && slices.Contains(c.Args(), name) {
 			return c, true
 		}
 	}
-	return capCall{}, false
+	return runnertest.Call{}, false
 }
 
 // TestDeployPodmanLoadsTheBundleIntoTheStore covers podman's whole delivery: the
@@ -330,29 +330,29 @@ func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 	const name = "sol-pod-tls-servercertificate"
 	c, ok := certCreate(rr, name)
 	if !ok {
-		t.Fatalf("no `secret create` for %s:\n%+v", name, capCalls(rr))
+		t.Fatalf("no `secret create` for %s:\n%+v", name, rr.Calls())
 	}
-	if c.stdin != want {
-		t.Errorf("the secret's stdin = %q, want the key then the certificate", c.stdin)
+	if string(c.Stdin) != want {
+		t.Errorf("the secret's stdin = %q, want the key then the certificate", string(c.Stdin))
 	}
 	wantArgs := secretCreateArgs(name, false)
-	if !eqArgs(c.args, wantArgs) {
-		t.Errorf("create argv = %v, want %v", c.args, wantArgs)
+	if !slices.Equal(c.Args(), wantArgs) {
+		t.Errorf("create argv = %v, want %v", c.Args(), wantArgs)
 	}
 	// Below 4.7 (no version answer here) nothing is read back, so nothing is compared:
 	// the rm that makes the pair idempotent comes before the create.
 	rm := callIndex(rr, "podman", []string{"secret", "rm", "--ignore", name})
 	create := callIndex(rr, "podman", wantArgs)
 	if rm < 0 || create < rm {
-		t.Errorf("want the rm (%d) before the create (%d):\n%+v", rm, create, capCalls(rr))
+		t.Errorf("want the rm (%d) before the create (%d):\n%+v", rm, create, rr.Calls())
 	}
 	if hasCall(rr, "podman", secretDataArgs(name)) {
-		t.Errorf("a podman below 4.7 has no --showsecret, so it must not be asked:\n%+v", capCalls(rr))
+		t.Errorf("a podman below 4.7 has no --showsecret, so it must not be asked:\n%+v", rr.Calls())
 	}
-	for _, call := range capCalls(rr) {
-		for _, a := range call.args {
+	for _, call := range rr.Calls() {
+		for _, a := range call.Args() {
 			if strings.Contains(a, "PRIVATE KEY") {
-				t.Errorf("the bundle reached an argv: %v", call.args)
+				t.Errorf("the bundle reached an argv: %v", call.Args())
 			}
 		}
 	}
@@ -390,18 +390,18 @@ func TestDeployPodmanReplacesTheBundleOnPodman47(t *testing.T) {
 	const name = "sol-pod-tls-servercertificate"
 	c, ok := certCreate(rr, name)
 	if !ok {
-		t.Fatalf("no `secret create` for %s:\n%+v", name, capCalls(rr))
+		t.Fatalf("no `secret create` for %s:\n%+v", name, rr.Calls())
 	}
 	wantArgs := secretCreateArgs(name, true)
-	if !eqArgs(c.args, wantArgs) {
-		t.Errorf("create argv = %v, want %v", c.args, wantArgs)
+	if !slices.Equal(c.Args(), wantArgs) {
+		t.Errorf("create argv = %v, want %v", c.Args(), wantArgs)
 	}
-	if c.stdin != want {
-		t.Errorf("the secret's stdin = %q, want the key then the certificate", c.stdin)
+	if string(c.Stdin) != want {
+		t.Errorf("the secret's stdin = %q, want the key then the certificate", string(c.Stdin))
 	}
 	for _, other := range []string{name, "sol-pod-admin-password"} {
 		if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", other}) {
-			t.Errorf("--replace makes the rm unnecessary, but %s was removed:\n%+v", other, capCalls(rr))
+			t.Errorf("--replace makes the rm unnecessary, but %s was removed:\n%+v", other, rr.Calls())
 		}
 	}
 }
@@ -424,13 +424,13 @@ func TestDeployPodmanFailsBeforeWritingAnythingOnABadCert(t *testing.T) {
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
 		t.Error("no quadlet unit may be written when the certificate cannot be read")
 	}
-	for _, c := range capCalls(rr) {
-		joined := strings.Join(c.args, " ")
-		if c.name == "systemctl" || strings.Contains(joined, "systemctl") || strings.Contains(joined, "start") {
-			t.Errorf("nothing should have been started: %v", c.args)
+	for _, c := range rr.Calls() {
+		joined := strings.Join(c.Args(), " ")
+		if c.Name() == "systemctl" || strings.Contains(joined, "systemctl") || strings.Contains(joined, "start") {
+			t.Errorf("nothing should have been started: %v", c.Args())
 		}
 		if strings.Contains(joined, "secret create") || strings.Contains(joined, "secret rm") {
-			t.Errorf("the store must not be touched before the certificate is read: %v", c.args)
+			t.Errorf("the store must not be touched before the certificate is read: %v", c.Args())
 		}
 	}
 }
@@ -482,16 +482,16 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			}
 			restarted := hasCall(rr, "systemctl", withUser(cfg, "restart", cfg.Podman.Name+".service"))
 			if asked != tc.wantAsked || restarted != tc.wantAsked {
-				t.Errorf("asked=%t restarted=%t, want both %t:\n%+v", asked, restarted, tc.wantAsked, capCalls(rr))
+				t.Errorf("asked=%t restarted=%t, want both %t:\n%+v", asked, restarted, tc.wantAsked, rr.Calls())
 			}
 			_, created := certCreate(rr, certName)
 			if created != tc.wantAsked {
-				t.Errorf("overwrote the certificate secret = %t, want %t:\n%+v", created, tc.wantAsked, capCalls(rr))
+				t.Errorf("overwrote the certificate secret = %t, want %t:\n%+v", created, tc.wantAsked, rr.Calls())
 			}
 			// The password's stored value matched, so it is left in the store whatever the
 			// certificate did.
 			if wroteSecret(rr, "sol-pod-admin-password") {
-				t.Errorf("an unchanged credential must not be reloaded:\n%+v", capCalls(rr))
+				t.Errorf("an unchanged credential must not be reloaded:\n%+v", rr.Calls())
 			}
 		})
 	}
@@ -539,11 +539,11 @@ func TestDockerCertRenewalDrivesTheRecreate(t *testing.T) {
 				t.Fatalf("Deploy: %v", err)
 			}
 			if asked != tc.wantAsked {
-				t.Errorf("asked=%t, want %t:\n%+v", asked, tc.wantAsked, capCalls(rr))
+				t.Errorf("asked=%t, want %t:\n%+v", asked, tc.wantAsked, rr.Calls())
 			}
 			// Either way compose is left to decide: a plain `up -d`.
-			if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-				t.Errorf("up argv = %v, want a plain `up -d`", up.args)
+			if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+				t.Errorf("up argv = %v, want a plain `up -d`", up.Args())
 			}
 		})
 	}
@@ -574,15 +574,15 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 				t.Fatalf("UpdateServerCertSecret: %v", err)
 			}
 			if _, created := certCreate(rr, name); created != tc.wantWrite {
-				t.Errorf("certificate secret written = %t, want %t:\n%+v", created, tc.wantWrite, capCalls(rr))
+				t.Errorf("certificate secret written = %t, want %t:\n%+v", created, tc.wantWrite, rr.Calls())
 			}
-			for _, c := range capCalls(rr) {
-				joined := strings.Join(c.args, " ")
+			for _, c := range rr.Calls() {
+				joined := strings.Join(c.Args(), " ")
 				if strings.Contains(joined, "admin-password") {
-					t.Errorf("only the certificate secret may be touched: %v", c.args)
+					t.Errorf("only the certificate secret may be touched: %v", c.Args())
 				}
 				if strings.Contains(joined, "restart") || strings.Contains(joined, "start ") {
-					t.Errorf("a hot-swap must never restart the broker: %v", c.args)
+					t.Errorf("a hot-swap must never restart the broker: %v", c.Args())
 				}
 			}
 		})
@@ -594,8 +594,8 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 		if err := m.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		if len(capCalls(rr)) != 0 {
-			t.Errorf("docker has nothing to update, got %+v", capCalls(rr))
+		if len(rr.Calls()) != 0 {
+			t.Errorf("docker has nothing to update, got %+v", rr.Calls())
 		}
 		if !strings.Contains(buf.String(), "docker keeps no secret store") {
 			t.Errorf("docker should say where its copy lives:\n%s", buf.String())
@@ -603,8 +603,8 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 	})
 	t.Run("no certificate configured", func(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-		if err := m.UpdateServerCertSecret(context.Background()); err != nil || len(capCalls(rr)) != 0 {
-			t.Errorf("err=%v calls=%+v, want nothing done", err, capCalls(rr))
+		if err := m.UpdateServerCertSecret(context.Background()); err != nil || len(rr.Calls()) != 0 {
+			t.Errorf("err=%v calls=%+v, want nothing done", err, rr.Calls())
 		}
 	})
 	// Both failures stop before the store is touched, so the running broker and the
@@ -629,9 +629,9 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want a failure naming %q", err, tc.want)
 			}
-			for _, c := range capCalls(rr) {
-				if slices.Contains(c.args, "secret") {
-					t.Errorf("the store must not be touched after a failure: %v", c.args)
+			for _, c := range rr.Calls() {
+				if slices.Contains(c.Args(), "secret") {
+					t.Errorf("the store must not be touched after a failure: %v", c.Args())
 				}
 			}
 		})
@@ -660,7 +660,7 @@ func TestCertSecretRemovalFailureIsFatal(t *testing.T) {
 		}
 	}
 	if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-admin-password"}) {
-		t.Errorf("the other secrets must still be removed:\n%+v", capCalls(rr))
+		t.Errorf("the other secrets must still be removed:\n%+v", rr.Calls())
 	}
 }
 
@@ -827,7 +827,7 @@ func TestDeployPodmanRemovesTheSecretsThePreviousUnitDropped(t *testing.T) {
 	create := callIndex(rr, "podman", secretCreateArgs("sol-pod-admin-password", true))
 	start := callIndex(rr, "systemctl", withUser(cfg, "start", "sol-pod.service"))
 	if rm < 0 || create < 0 || start < 0 || !(create < rm && rm < start) {
-		t.Errorf("want create (%d) < stale rm (%d) < start (%d):\n%+v", create, rm, start, capCalls(rr))
+		t.Errorf("want create (%d) < stale rm (%d) < start (%d):\n%+v", create, rm, start, rr.Calls())
 	}
 	if !strings.Contains(buf.String(), "removed stale podman secrets") ||
 		!strings.Contains(buf.String(), "sol-pod-old-secret") {
@@ -852,10 +852,10 @@ func TestDeployPodmanRemovesNoSecretOnAFirstDeployOrAnUnchangedSet(t *testing.T)
 			if err := m.Deploy(context.Background(), config.Primary); err != nil {
 				t.Fatalf("Deploy: %v", err)
 			}
-			for _, c := range capCalls(rr) {
-				if c.name == "podman" && slices.Contains(c.args, "rm") && slices.Contains(c.args, "secret") &&
-					slices.Contains(c.args, "--ignore") && !slices.Contains(c.args, "sol-pod-admin-password") {
-					t.Errorf("no stale secret to remove, yet ran %v", c.args)
+			for _, c := range rr.Calls() {
+				if c.Name() == "podman" && slices.Contains(c.Args(), "rm") && slices.Contains(c.Args(), "secret") &&
+					slices.Contains(c.Args(), "--ignore") && !slices.Contains(c.Args(), "sol-pod-admin-password") {
+					t.Errorf("no stale secret to remove, yet ran %v", c.Args())
 				}
 			}
 			if strings.Contains(buf.String(), "removed stale") {
@@ -879,6 +879,6 @@ func TestDeployPodmanFailsWhenTheStaleSecretCannotBeRemoved(t *testing.T) {
 		t.Fatalf("want an error naming the step and the secret, got %v", err)
 	}
 	if hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
-		t.Errorf("nothing should be started after the failure:\n%+v", capCalls(rr))
+		t.Errorf("nothing should be started after the failure:\n%+v", rr.Calls())
 	}
 }

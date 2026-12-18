@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
@@ -31,23 +33,23 @@ import (
 // empty answer runner.Echo
 // gives, which is what makes an uncanned step fail exactly the way an unanswered
 // real probe would (runCapture's "the broker returned no output" refusal).
-func exportconfigTransportOutput(rr *runnertest.Fake, targetVPNs []string) func(opCall) []byte {
-	return func(c opCall) []byte {
+func exportconfigTransportOutput(rr *runnertest.Fake, targetVPNs []string) func(runnertest.Call) []byte {
+	return func(c runnertest.Call) []byte {
 		switch {
-		case opArgvMatch(c, ".plan-vpns.cli"):
+		case c.Has(".plan-vpns.cli"):
 			// The banner LEADS this transcript because a real `cli -Apes` echoes it
 			// ahead of any output, and the target's broker type is now read off this
 			// very response rather than from a probe of its own. A fixture without
 			// one reads back as an unknown type and the import is refused before it
 			// starts.
 			return append([]byte(exportconfigBannerOutput), exportconfigVPNListOutput(targetVPNs...)...)
-		case opArgvMatch(c, ".export-teardown.cli"):
+		case c.Has(".export-teardown.cli"):
 			return []byte(exportconfigTeardownScript)
-		case opArgvMatch(c, ".verify-export.cli"):
+		case c.Has(".verify-export.cli"):
 			return []byte(exportconfigVerifyCapture)
-		case opArgvMatch(c, ".export-config.cli"):
+		case c.Has(".export-config.cli"):
 			return []byte(exportconfigNoVPNArtifact)
-		case opArgvMatch(c, exportconfigDriverName):
+		case c.Has(exportconfigDriverName):
 			return exportconfigDriverOutput(rr)
 		}
 		return nil
@@ -71,8 +73,8 @@ func newExportconfigRunner(targetVPNs []string) *runnertest.Fake {
 func newExportconfigRunnerRejectingChunk(targetVPNs []string) *runnertest.Fake {
 	rr := opFake(ops{})
 	inner := exportconfigTransportOutput(rr, targetVPNs)
-	rr.Script = ops{output: func(c opCall) []byte {
-		if opArgvMatch(c, exportconfigDriverName) {
+	rr.Script = ops{output: func(c runnertest.Call) []byte {
+		if c.Has(exportconfigDriverName) {
 			// What the real driver prints when `stop-on-error` stopped chunk 0: the
 			// echoed tail, the FAIL marker, and NO completion marker, because it
 			// exits there.
@@ -108,9 +110,10 @@ const (
 // on the behaviour.
 func exportconfigDriverOutput(rr *runnertest.Fake) []byte {
 	var body string
-	for i := len(opCalls(rr)) - 1; i >= 0; i-- {
-		if opCalls(rr)[i].stdin != "" && strings.Contains(opCalls(rr)[i].stdin, "# ---- chunk ") {
-			body = opCalls(rr)[i].stdin
+	calls := rr.Calls()
+	for i := len(calls) - 1; i >= 0; i-- {
+		if len(calls[i].Stdin) > 0 && strings.Contains(string(calls[i].Stdin), "# ---- chunk ") {
+			body = string(calls[i].Stdin)
 			break
 		}
 	}
@@ -261,7 +264,7 @@ func runImportConfirmation(t *testing.T, path, artifact string, targetVPNs []str
 	args := append([]string{"broker", "perform", "import-config", artifact, "--env", path, "--platform", "docker"}, extraArgs...)
 	var out string
 	var err error
-	stderrText := captureStderr(t, func() {
+	stderrText := capturetest.Stderr(t, func() {
 		out, err = runRootWith(t, args, func(a *App) {
 			a.NewRunner = func(*App) runner.Runner { return rr }
 			if configure != nil {
@@ -287,8 +290,8 @@ func TestExportConfigScopeConflictIsUsageError(t *testing.T) {
 		t.Fatalf("export-config --vpn x --broker-only err = %v (exit %d), want a usage error (exit %d)",
 			err, exitcode.Code(err), exitcode.Usage)
 	}
-	if len(opCalls(rr)) != 0 {
-		t.Errorf("the flag conflict still reached the transport:\n%s", dumpCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("the flag conflict still reached the transport:\n%s", rr.Dump())
 	}
 }
 
@@ -370,8 +373,8 @@ func TestExportImportPodFlagPlatformScope(t *testing.T) {
 			if err == nil || exitcode.Code(err) != exitcode.Usage || !strings.Contains(err.Error(), "--pod is not supported on") {
 				t.Fatalf("%s err = %v (exit %d), want a --pod usage refusal (exit %d)", tc.name, err, exitcode.Code(err), exitcode.Usage)
 			}
-			if len(opCalls(rr)) != 0 {
-				t.Errorf("%s: --pod was refused but the transport still saw %d call(s):\n%s", tc.name, len(opCalls(rr)), dumpCalls(rr))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("%s: --pod was refused but the transport still saw %d call(s):\n%s", tc.name, len(rr.Calls()), rr.Dump())
 			}
 		})
 	}
@@ -409,7 +412,7 @@ func TestExportConfigWithoutOutWritesOnlyArtifactToStdout(t *testing.T) {
 
 	var out string
 	var err error
-	stderrText := captureStderr(t, func() {
+	stderrText := capturetest.Stderr(t, func() {
 		out, err = runRootWith(t, []string{"broker", "perform", "export-config", "--env", path, "--platform", "kubernetes"},
 			func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
 	})
@@ -425,22 +428,6 @@ func TestExportConfigWithoutOutWritesOnlyArtifactToStdout(t *testing.T) {
 	if !strings.Contains(stderrText, " :: ") {
 		t.Errorf("export-config narration did not reach stderr: %q", stderrText)
 	}
-}
-
-// umaskMode is the mode a shell redirect would give a new file here: a file made with
-// 0666 and left to the umask. It is how a test pins "the mode follows the umask" without
-// changing the umask, which is process-wide and would reach every parallel test.
-func umaskMode(t *testing.T) os.FileMode {
-	t.Helper()
-	ref := filepath.Join(t.TempDir(), "reference")
-	if err := os.WriteFile(ref, nil, 0o666); err != nil {
-		t.Fatalf("create the reference file: %v", err)
-	}
-	info, err := os.Stat(ref)
-	if err != nil {
-		t.Fatalf("stat %s: %v", ref, err)
-	}
-	return info.Mode().Perm()
 }
 
 // TestExportConfigWithOutWritesFileAndReportsOnStdout is --out's own shape:
@@ -475,7 +462,7 @@ func TestExportConfigWithOutWritesFileAndReportsOnStdout(t *testing.T) {
 		if statErr != nil {
 			t.Fatalf("stat %s: %v", outFile, statErr)
 		}
-		if perm, want := info.Mode().Perm(), umaskMode(t); perm != want {
+		if perm, want := info.Mode().Perm(), filetest.UmaskMode(t); perm != want {
 			t.Errorf("export-config --out file mode = %04o, want %04o (the umask's)", perm, want)
 		}
 	}
@@ -497,7 +484,7 @@ func TestExportConfigOutOverwriteGate(t *testing.T) {
 
 	t.Run("refuses without confirmation and leaves the file alone", func(t *testing.T) {
 		var err error
-		_ = captureStderr(t, func() {
+		_ = capturetest.Stderr(t, func() {
 			_, err = runRootWith(t, []string{"broker", "perform", "export-config", "--out", outFile, "--env", path, "--platform", "kubernetes"},
 				func(a *App) {
 					a.Interactive = func() bool { return false }
@@ -525,7 +512,7 @@ func TestExportConfigOutOverwriteGate(t *testing.T) {
 			t.Fatalf("reseed existing --out file: %v", err)
 		}
 		var err error
-		stderrText := captureStderr(t, func() {
+		stderrText := capturetest.Stderr(t, func() {
 			_, err = runRootWith(t, []string{"broker", "perform", "export-config", "--out", outFile, "--env", path, "--platform", "kubernetes"},
 				func(a *App) {
 					a.Interactive = func() bool { return true }
@@ -566,7 +553,7 @@ func TestExportConfigOutOverwriteGate(t *testing.T) {
 		if statErr != nil {
 			t.Fatalf("stat %s: %v", outFile, statErr)
 		}
-		if perm, want := info.Mode().Perm(), umaskMode(t); perm != want {
+		if perm, want := info.Mode().Perm(), filetest.UmaskMode(t); perm != want {
 			t.Errorf("mode = %04o, want %04o (the umask's) -- the overwrite kept the old file's mode", perm, want)
 		}
 	})
@@ -603,8 +590,8 @@ func TestImportConfigMissingFileIsUsageError(t *testing.T) {
 		t.Fatalf("import-config <missing file> err = %v (exit %d), want a usage error naming the read failure",
 			err, exitcode.Code(err))
 	}
-	if len(opCalls(rr)) != 0 {
-		t.Errorf("a missing artifact still reached the transport:\n%s", dumpCalls(rr))
+	if len(rr.Calls()) != 0 {
+		t.Errorf("a missing artifact still reached the transport:\n%s", rr.Dump())
 	}
 }
 
@@ -641,7 +628,7 @@ func TestImportConfigFailedApplySkipsVerification(t *testing.T) {
 
 	var out string
 	var err error
-	stderrText := captureStderr(t, func() {
+	stderrText := capturetest.Stderr(t, func() {
 		out, err = runRootWith(t, []string{"broker", "perform", "import-config", artifact,
 			"--no-prompt", "--env", path, "--platform", "docker"},
 			func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
@@ -651,7 +638,7 @@ func TestImportConfigFailedApplySkipsVerification(t *testing.T) {
 		t.Fatal("a rejected chunk must fail the command")
 	}
 	if hasCall(rr, ".verify-export.cli") {
-		t.Errorf("the verification re-export ran after a FAILED apply:\n%s", dumpCalls(rr))
+		t.Errorf("the verification re-export ran after a FAILED apply:\n%s", rr.Dump())
 	}
 	// The failure has to be attributable and actionable: which chunk, and what the
 	// broker said about it.
@@ -683,8 +670,8 @@ func TestExportConfigRejectsABadVPNNameAsUsage(t *testing.T) {
 		if code := exitcode.Code(err); code != exitcode.Usage {
 			t.Errorf("--vpn %q exit code = %d, want %d (usage)", bad, code, exitcode.Usage)
 		}
-		if len(opCalls(rr)) != 0 {
-			t.Errorf("--vpn %q reached the broker before being rejected:\n%s", bad, dumpCalls(rr))
+		if len(rr.Calls()) != 0 {
+			t.Errorf("--vpn %q reached the broker before being rejected:\n%s", bad, rr.Dump())
 		}
 	}
 }
@@ -699,7 +686,7 @@ func TestImportConfigConfirmationMatrix(t *testing.T) {
 			a.PromptIn = strings.NewReader("y\n")
 		})
 		if !hasCall(rr, ".verify-export.cli") {
-			t.Errorf("a lenient 'y' over a new VPN did not proceed:\n%s", dumpCalls(rr))
+			t.Errorf("a lenient 'y' over a new VPN did not proceed:\n%s", rr.Dump())
 		}
 	})
 
@@ -712,7 +699,7 @@ func TestImportConfigConfirmationMatrix(t *testing.T) {
 			t.Fatalf("a declined import must not be an error: %v", err)
 		}
 		if hasCall(rr, ".export-teardown.cli") || hasCall(rr, ".verify-export.cli") {
-			t.Errorf("a lenient 'y' must NOT tear down an existing VPN:\n%s", dumpCalls(rr))
+			t.Errorf("a lenient 'y' must NOT tear down an existing VPN:\n%s", rr.Dump())
 		}
 	})
 
@@ -722,21 +709,21 @@ func TestImportConfigConfirmationMatrix(t *testing.T) {
 			a.PromptIn = strings.NewReader("yes\n")
 		})
 		if !hasCall(rr, ".export-teardown.cli") {
-			t.Errorf("an exact 'yes' did not tear down the conflicting VPN:\n%s", dumpCalls(rr))
+			t.Errorf("an exact 'yes' did not tear down the conflicting VPN:\n%s", rr.Dump())
 		}
 	})
 
 	t.Run("--no-prompt proceeds without a conflict", func(t *testing.T) {
 		_, _, _, rr := runImportConfirmation(t, path, artifact, nil, []string{"--no-prompt"}, nil)
 		if !hasCall(rr, ".verify-export.cli") {
-			t.Errorf("--no-prompt did not proceed:\n%s", dumpCalls(rr))
+			t.Errorf("--no-prompt did not proceed:\n%s", rr.Dump())
 		}
 	})
 
 	t.Run("--no-prompt proceeds over a conflict", func(t *testing.T) {
 		_, _, _, rr := runImportConfirmation(t, path, artifact, []string{"fake-import-vpn"}, []string{"--no-prompt"}, nil)
 		if !hasCall(rr, ".export-teardown.cli") {
-			t.Errorf("--no-prompt did not tear down the conflicting VPN:\n%s", dumpCalls(rr))
+			t.Errorf("--no-prompt did not tear down the conflicting VPN:\n%s", rr.Dump())
 		}
 	})
 
@@ -748,7 +735,7 @@ func TestImportConfigConfirmationMatrix(t *testing.T) {
 			t.Fatalf("an unanswerable prompt must fail naming --no-prompt, got %v", err)
 		}
 		if hasCall(rr, ".export-teardown.cli") || hasCall(rr, ".verify-export.cli") {
-			t.Errorf("an unanswerable prompt must not touch the broker:\n%s", dumpCalls(rr))
+			t.Errorf("an unanswerable prompt must not touch the broker:\n%s", rr.Dump())
 		}
 	})
 }
@@ -787,7 +774,7 @@ func TestExportImportSecretsNeverEchoed(t *testing.T) {
 	artifact := writeExportconfigArtifact(t, exportconfigOneVPNArtifact)
 
 	var exportOut string
-	exportErr := captureStderr(t, func() {
+	exportErr := capturetest.Stderr(t, func() {
 		exportOut, _ = runRootWith(t, []string{"broker", "perform", "export-config", "--env", path, "--platform", "kubernetes"}, echoRunner)
 	})
 	if strings.Contains(exportOut, smokeAdminPass) || strings.Contains(exportErr, smokeAdminPass) {
@@ -795,7 +782,7 @@ func TestExportImportSecretsNeverEchoed(t *testing.T) {
 	}
 
 	var importOut string
-	importErr := captureStderr(t, func() {
+	importErr := capturetest.Stderr(t, func() {
 		importOut, _ = runRootWith(t, []string{"broker", "perform", "import-config", artifact, "--env", path, "--platform", "kubernetes"}, echoRunner)
 	})
 	for _, secret := range []string{smokeAdminPass, exportconfigFixtureSecret} {

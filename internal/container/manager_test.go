@@ -16,6 +16,8 @@ import (
 
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/filetest"
+	"github.com/hafio/go-deploy-utility/podman/podmantest"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
@@ -28,7 +30,7 @@ import (
 // These tests exercise the container host Manager over two runners: runner.Echo
 // (dry-run) to assert the echoed command sequence portably (no euid/file/DNS side
 // effects), and the scripted capFake from transport_test.go to inspect exact
-// argv and the real file-write paths that dry-run skips. capFake/capCall/eqArgs
+// argv and the real file-write paths that dry-run skips. capFake/wantCall
 // live in transport_test.go (same package).
 
 // ctrCfg builds a container config for platform p with a full node table. TLS is
@@ -100,7 +102,7 @@ func newCapMgr(cfg *config.Config, p config.Platform) (*Manager, *runnertest.Fak
 	rr := capFake()
 	m := NewManager(rr, cfg, p, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, buf)
 	m.Resolve = func(string) bool { return true }
-	m.ProgramResolver = fakeProgramResolver
+	m.ProgramResolver = podmantest.Resolver(programLinks())
 	// Never the real host: ensureUserSession reads XDG_RUNTIME_DIR, the runtime directory
 	// and the account through the Manager's Host. fakeEnv (rootless_test.go) is a Host a
 	// test can seed and inspect.
@@ -111,8 +113,8 @@ func newCapMgr(cfg *config.Config, p config.Platform) (*Manager, *runnertest.Fak
 // callIndex is hasCall's answer with the position, for the cases where the ORDER
 // of two calls is the property under test. -1 when the call is absent.
 func callIndex(rr *runnertest.Fake, name string, args []string) int {
-	for i, c := range capCalls(rr) {
-		if c.name == name && eqArgs(c.args, args) {
+	for i, c := range rr.Calls() {
+		if isCall(c, name, args) {
 			return i
 		}
 	}
@@ -121,29 +123,12 @@ func callIndex(rr *runnertest.Fake, name string, args []string) int {
 
 // hasCall reports whether rr captured a Run/RunInput call to name with exactly args.
 func hasCall(rr *runnertest.Fake, name string, args []string) bool {
-	for _, c := range capCalls(rr) {
-		if c.name == name && eqArgs(c.args, args) {
-			return true
-		}
-	}
-	return false
+	return callIndex(rr, name, args) >= 0
 }
 
-// assertMode checks the permission bits of a file the manager wrote. Skipped on
-// Windows, whose filesystem carries no POSIX mode -- the check matters on the
-// hosts that actually run a broker.
-func assertMode(t *testing.T, path string, want os.FileMode) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat %s: %v", path, err)
-	}
-	if got := info.Mode().Perm(); got != want {
-		t.Errorf("%s mode = %#o, want %#o", path, got, want)
-	}
+// isCall reports whether c ran name with exactly args.
+func isCall(c runnertest.Call, name string, args []string) bool {
+	return c.HasPrefix(append([]string{name}, args...)...) && len(c.Argv) == len(args)+1
 }
 
 // withUser prepends the systemctl --user token when the config is rootless.
@@ -200,15 +185,15 @@ func deployDigest(t *testing.T, cfg *config.Config) string {
 }
 
 // composeUp is the captured `compose ... up` call, failing the test when there is none.
-func composeUp(t *testing.T, rr *runnertest.Fake) capCall {
+func composeUp(t *testing.T, rr *runnertest.Fake) runnertest.Call {
 	t.Helper()
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, "up") {
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "up") {
 			return c
 		}
 	}
-	t.Fatalf("no `compose up` was run:\n%+v", capCalls(rr))
-	return capCall{}
+	t.Fatalf("no `compose up` was run:\n%+v", rr.Calls())
+	return runnertest.Call{}
 }
 
 // composeUpArgs is the argv of a compose deploy: the file on stdin, the project the env file
@@ -218,15 +203,18 @@ func composeUpArgs(extra ...string) []string {
 	return append([]string{"compose", "-f", "-", "-p", config.DefaultProjectName, "--project-directory", ".", "up", "-d"}, extra...)
 }
 
-// unitExecStart is systemd's answer to `show -p ExecStart` for the quadlet unit: the program
-// its generator wrote is /usr/bin/podman.
-const unitExecStart = "ExecStart={ path=/usr/bin/podman ; argv[]=/usr/bin/podman run --name sol-pod ; ignore_errors=no }"
-
-// fakeProgramResolver is the podman.Resolver of the tests: every program resolves to the
-// /usr/bin file of its base name, so `podman` and /usr/bin/podman are the same file and
-// nothing on the host is read.
-func fakeProgramResolver(program string) (string, error) {
-	return "/usr/bin/" + filepath.Base(program), nil
+// programLinks is what the tests' podman.Resolver does: every program a test sets as the podman
+// CLI resolves to the /usr/bin file of its base name, so `podman`, `podman-link` and
+// /opt/other/podman are the same file as /usr/bin/podman, and nothing on the host is read. A
+// program not listed (/usr/bin/podman itself) resolves to itself.
+func programLinks() map[string]string {
+	return map[string]string{
+		"podman":            "/usr/bin/podman",
+		"podman-link":       "/usr/bin/podman",
+		"/opt/other/podman": "/usr/bin/podman",
+		"docker":            "/usr/bin/docker",
+		"two words":         "/usr/bin/two words",
+	}
 }
 
 // podmanHost makes a capFake answer a podman deploy's probes: `systemctl is-active`
@@ -304,8 +292,8 @@ func secretDataArgs(name string) []string {
 
 // wroteSecret reports whether any `secret create` for name was run.
 func wroteSecret(rr *runnertest.Fake, name string) bool {
-	for _, c := range capCalls(rr) {
-		if c.name == "podman" && slices.Contains(c.args, "create") && slices.Contains(c.args, name) {
+	for _, c := range rr.Calls() {
+		if c.Name() == "podman" && slices.Contains(c.Args(), "create") && slices.Contains(c.Args(), name) {
 			return true
 		}
 	}
@@ -455,7 +443,7 @@ func TestManagerPrepHostRootlessUsesUnshareChown(t *testing.T) {
 		t.Fatalf("PrepHost: %v", err)
 	}
 	if !hasCall(rr, "podman", []string{"unshare", "chown", "1000:0", "/opt/solace/data"}) {
-		t.Errorf("rootless PrepHost should chown via `podman unshare`:\n%+v", capCalls(rr))
+		t.Errorf("rootless PrepHost should chown via `podman unshare`:\n%+v", rr.Calls())
 	}
 	// Both in the namespace, chmod first: on a re-deploy the directory already
 	// belongs to a subuid, so a host-side chmod would be refused outright.
@@ -464,13 +452,13 @@ func TestManagerPrepHostRootlessUsesUnshareChown(t *testing.T) {
 	// A bare host-side chmod is the bug this replaced: on a re-deploy the directory
 	// already belongs to the subuid and the caller is refused outright.
 	if hasCall(rr, "chmod", []string{"775", "/opt/solace/data"}) {
-		t.Errorf("the data-dir chmod must run in the namespace, not on the host:\n%+v", capCalls(rr))
+		t.Errorf("the data-dir chmod must run in the namespace, not on the host:\n%+v", rr.Calls())
 	}
 	if chmod < 0 {
-		t.Errorf("rootless PrepHost should make the data dir group-writable:\n%+v", capCalls(rr))
+		t.Errorf("rootless PrepHost should make the data dir group-writable:\n%+v", rr.Calls())
 	} else if chmod > chown {
 		t.Errorf("chmod 775 must come before the chown, got chmod at %d and chown at %d:\n%+v",
-			chmod, chown, capCalls(rr))
+			chmod, chown, rr.Calls())
 	}
 }
 
@@ -530,17 +518,17 @@ func TestManagerDeployDockerFeedsComposeOnStdin(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	up := composeUp(t, rr)
-	if up.name != "docker" || !eqArgs(up.args, composeUpArgs()) {
-		t.Errorf("compose argv = %s %v, want docker %v", up.name, up.args, composeUpArgs())
+	if up.Name() != "docker" || !slices.Equal(up.Args(), composeUpArgs()) {
+		t.Errorf("compose argv = %s %v, want docker %v", up.Name(), up.Args(), composeUpArgs())
 	}
-	if want := string(mustCompose(t, cfg, cfg.ResolveNode(config.Primary))); up.stdin != want {
-		t.Errorf("compose stdin is not the rendered compose file:\n%s", up.stdin)
+	if want := string(mustCompose(t, cfg, cfg.ResolveNode(config.Primary))); string(up.Stdin) != want {
+		t.Errorf("compose stdin is not the rendered compose file:\n%s", string(up.Stdin))
 	}
-	if !viaRunEnv(up.call) {
-		t.Errorf("compose must run with an environment so the values never reach an argv, got %+v", up.call)
+	if !viaRunEnv(up) {
+		t.Errorf("compose must run with an environment so the values never reach an argv, got %+v", up)
 	}
-	if want := render.DeployDigestEnvVar + "=" + deployDigest(t, cfg); !containsStr(up.env, want) {
-		t.Errorf("the child environment must carry the deploy digest %s, got %v", want, maskedKeys(up.env))
+	if want := render.DeployDigestEnvVar + "=" + deployDigest(t, cfg); !containsStr(up.Env, want) {
+		t.Errorf("the child environment must carry the deploy digest %s, got %v", want, maskedKeys(up.Env))
 	}
 }
 
@@ -556,7 +544,7 @@ func TestManagerDockerComposeCommandOverride(t *testing.T) {
 	}
 	want := composeUpArgs()[1:] // docker-compose is its own program: no leading `compose`
 	if !hasCall(rr, "docker-compose", want) {
-		t.Errorf("Deploy should use the configured compose command %v:\n%+v", want, capCalls(rr))
+		t.Errorf("Deploy should use the configured compose command %v:\n%+v", want, rr.Calls())
 	}
 }
 
@@ -599,7 +587,7 @@ func TestManagerDescribe(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if !hasCall(rr, "docker", []string{"container", "inspect", "solace"}) {
-			t.Errorf("Describe should inspect the container:\n%+v", capCalls(rr))
+			t.Errorf("Describe should inspect the container:\n%+v", rr.Calls())
 		}
 	})
 	t.Run("podman also shows the unit", func(t *testing.T) {
@@ -609,10 +597,10 @@ func TestManagerDescribe(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if !hasCall(rr, "systemctl", withUser(cfg, "cat", "sol-pod.service")) {
-			t.Errorf("podman Describe should show the installed unit:\n%+v", capCalls(rr))
+			t.Errorf("podman Describe should show the installed unit:\n%+v", rr.Calls())
 		}
 		if !hasCall(rr, "podman", []string{"container", "inspect", "sol-pod"}) {
-			t.Errorf("podman Describe should inspect the container:\n%+v", capCalls(rr))
+			t.Errorf("podman Describe should inspect the container:\n%+v", rr.Calls())
 		}
 	})
 	t.Run("a missing unit is tolerated", func(t *testing.T) {
@@ -636,7 +624,7 @@ func TestManagerCopy(t *testing.T) {
 			t.Fatalf("CopyFrom: %v", err)
 		}
 		if !hasCall(rr, "docker", []string{"cp", "solace:/var/lib/solace/jail/logs/debug.log", "debug.log"}) {
-			t.Errorf("CopyFrom should cp out of the container:\n%+v", capCalls(rr))
+			t.Errorf("CopyFrom should cp out of the container:\n%+v", rr.Calls())
 		}
 		if !strings.Contains(buf.String(), "[ ok ]") {
 			t.Errorf("CopyFrom should report each file:\n%s", buf.String())
@@ -648,7 +636,7 @@ func TestManagerCopy(t *testing.T) {
 			t.Fatalf("CopyInto: %v", err)
 		}
 		if !hasCall(rr, "podman", []string{"cp", "setup.cli", "sol-pod:/tmp"}) {
-			t.Errorf("CopyInto should cp into the container:\n%+v", capCalls(rr))
+			t.Errorf("CopyInto should cp into the container:\n%+v", rr.Calls())
 		}
 	})
 	t.Run("no files is an error", func(t *testing.T) {
@@ -692,12 +680,12 @@ func TestManagerPrepHostRegistryLogin(t *testing.T) {
 	}
 	want := []string{"login", "--username", "repo-user", "--password-stdin", "registry.example.com"}
 	if !hasCall(rr, "docker", want) {
-		t.Errorf("PrepHost should log in to the registry:\n%+v", capCalls(rr))
+		t.Errorf("PrepHost should log in to the registry:\n%+v", rr.Calls())
 	}
-	for _, c := range capCalls(rr) {
-		for _, a := range c.args {
+	for _, c := range rr.Calls() {
+		for _, a := range c.Args() {
 			if strings.Contains(a, "repo-pass") {
-				t.Errorf("the registry password must not reach an argv: %s %v", c.name, c.args)
+				t.Errorf("the registry password must not reach an argv: %s %v", c.Name(), c.Args())
 			}
 		}
 	}
@@ -709,9 +697,9 @@ func TestManagerPrepHostNoLoginWithoutCreds(t *testing.T) {
 	if err := m.PrepHost(context.Background()); err != nil {
 		t.Fatalf("PrepHost: %v", err)
 	}
-	for _, c := range capCalls(rr) {
-		if len(c.args) > 0 && c.args[0] == "login" {
-			t.Errorf("no credentials means no login attempt:\n%+v", capCalls(rr))
+	for _, c := range rr.Calls() {
+		if len(c.Args()) > 0 && c.Args()[0] == "login" {
+			t.Errorf("no credentials means no login attempt:\n%+v", rr.Calls())
 		}
 	}
 }
@@ -754,13 +742,13 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 		if err := m.Deploy(context.Background(), config.Primary); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
-		for _, c := range capCalls(rr) {
-			if c.name == "systemctl" && (slices.Contains(c.args, "restart") || slices.Contains(c.args, "start") ||
-				slices.Contains(c.args, "daemon-reload")) {
-				t.Errorf("an unchanged deploy must not reload, start or bounce the broker: %s %v", c.name, c.args)
+		for _, c := range rr.Calls() {
+			if c.Name() == "systemctl" && (slices.Contains(c.Args(), "restart") || slices.Contains(c.Args(), "start") ||
+				slices.Contains(c.Args(), "daemon-reload")) {
+				t.Errorf("an unchanged deploy must not reload, start or bounce the broker: %s %v", c.Name(), c.Args())
 			}
-			if c.name == "podman" && (slices.Contains(c.args, "create") || slices.Contains(c.args, "rm")) {
-				t.Errorf("an unchanged secret must not be rewritten: %s %v", c.name, c.args)
+			if c.Name() == "podman" && (slices.Contains(c.Args(), "create") || slices.Contains(c.Args(), "rm")) {
+				t.Errorf("an unchanged secret must not be rewritten: %s %v", c.Name(), c.Args())
 			}
 		}
 		if after, _ := os.Stat(unit); !after.ModTime().Equal(before.ModTime()) {
@@ -780,8 +768,8 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 			t.Fatalf("Deploy: %v", err)
 		}
 		// Compose decides, so `up -d` still runs -- and never with --force-recreate.
-		if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-			t.Errorf("an unchanged running container is left to a plain `up -d`, got %v", up.args)
+		if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+			t.Errorf("an unchanged running container is left to a plain `up -d`, got %v", up.Args())
 		}
 		if !strings.Contains(buf.String(), "unchanged, left running") {
 			t.Errorf("Deploy should say it left the container alone:\n%s", buf.String())
@@ -793,21 +781,21 @@ func TestManagerRedeployUnchangedIsNoOp(t *testing.T) {
 // host preparation and the writes of a deploy do -- or "" when there is none. The reads the
 // compare makes (ps, inspect, secret inspect, is-active, the rootless session) are not here.
 func hostChange(rr *runnertest.Fake) string {
-	for _, c := range capCalls(rr) {
-		line := c.name + " " + strings.Join(c.args, " ")
+	for _, c := range rr.Calls() {
+		line := c.Name() + " " + strings.Join(c.Args(), " ")
 		switch {
-		case c.name == "mkdir", c.name == "chmod", c.name == "chown":
+		case c.Name() == "mkdir", c.Name() == "chmod", c.Name() == "chown":
 			return line
-		case slices.Contains(c.args, "unshare") && (slices.Contains(c.args, "chmod") || slices.Contains(c.args, "chown")):
+		case slices.Contains(c.Args(), "unshare") && (slices.Contains(c.Args(), "chmod") || slices.Contains(c.Args(), "chown")):
 			return line
-		case slices.Contains(c.args, "enable-linger"), slices.Contains(c.args, "login"):
+		case slices.Contains(c.Args(), "enable-linger"), slices.Contains(c.Args(), "login"):
 			return line
-		case c.name == "podman" && (slices.Contains(c.args, "create") || slices.Contains(c.args, "rm")):
+		case c.Name() == "podman" && (slices.Contains(c.Args(), "create") || slices.Contains(c.Args(), "rm")):
 			return line
-		case slices.Contains(c.args, "up"), slices.Contains(c.args, "down"):
+		case slices.Contains(c.Args(), "up"), slices.Contains(c.Args(), "down"):
 			return line
-		case c.name == "systemctl" && (slices.Contains(c.args, "daemon-reload") ||
-			slices.Contains(c.args, "start") || slices.Contains(c.args, "restart")):
+		case c.Name() == "systemctl" && (slices.Contains(c.Args(), "daemon-reload") ||
+			slices.Contains(c.Args(), "start") || slices.Contains(c.Args(), "restart")):
 			return line
 		}
 	}
@@ -861,10 +849,10 @@ func TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite(t *testing.T
 			if strings.Contains(err.Error(), "repo-pass") {
 				t.Errorf("the registry password must not reach an error: %v", err)
 			}
-			for _, c := range capCalls(rr) {
+			for _, c := range rr.Calls() {
 				for _, word := range []string{"up", "create", "daemon-reload", "start", "restart"} {
-					if slices.Contains(c.args, word) {
-						t.Errorf("a failed preparation must stop the deploy before its first write: %s %v", c.name, c.args)
+					if slices.Contains(c.Args(), word) {
+						t.Errorf("a failed preparation must stop the deploy before its first write: %s %v", c.Name(), c.Args())
 					}
 				}
 			}
@@ -960,7 +948,7 @@ func TestADeclinedRedeployLeavesTheHostAsItWas(t *testing.T) {
 						t.Fatalf("Deploy err = %v, want %v", err, tc.want)
 					}
 					if line := hostChange(rr); line != "" {
-						t.Errorf("a refused redeploy changed the host: %s\n%+v", line, capCalls(rr))
+						t.Errorf("a refused redeploy changed the host: %s\n%+v", line, rr.Calls())
 					}
 					if unit != "" {
 						if after, _ := os.ReadFile(unit); !bytes.Equal(before, after) {
@@ -987,7 +975,7 @@ func TestADeclinedRedeployLeavesTheHostAsItWas(t *testing.T) {
 				t.Errorf("the host was changed before the question: %s", changedBeforeAsk)
 			}
 			if !hasCall(rr, "mkdir", []string{"-p", "/opt/solace/data"}) {
-				t.Errorf("after a yes the host is prepared (mkdir -p of the data dir):\n%+v", capCalls(rr))
+				t.Errorf("after a yes the host is prepared (mkdir -p of the data dir):\n%+v", rr.Calls())
 			}
 		})
 	}
@@ -1026,12 +1014,12 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		if got, _ := os.ReadFile(unit); !bytes.Equal(got, old) {
 			t.Error("a declined deploy must leave the unit on disk as it was")
 		}
-		for _, c := range capCalls(rr) {
-			if c.name == "systemctl" && (slices.Contains(c.args, "restart") || slices.Contains(c.args, "daemon-reload")) {
-				t.Errorf("a declined deploy must not reload or restart: %s %v", c.name, c.args)
+		for _, c := range rr.Calls() {
+			if c.Name() == "systemctl" && (slices.Contains(c.Args(), "restart") || slices.Contains(c.Args(), "daemon-reload")) {
+				t.Errorf("a declined deploy must not reload or restart: %s %v", c.Name(), c.Args())
 			}
-			if c.name == "podman" && (slices.Contains(c.args, "create") || slices.Contains(c.args, "rm")) {
-				t.Errorf("a declined deploy must not touch the secret store: %s %v", c.name, c.args)
+			if c.Name() == "podman" && (slices.Contains(c.Args(), "create") || slices.Contains(c.Args(), "rm")) {
+				t.Errorf("a declined deploy must not touch the secret store: %s %v", c.Name(), c.Args())
 			}
 		}
 	}
@@ -1076,7 +1064,7 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if !hasCall(rr, "systemctl", withUser(cfg, "restart", "sol-pod.service")) {
-			t.Errorf("--restart should restart the active unit:\n%+v", capCalls(rr))
+			t.Errorf("--restart should restart the active unit:\n%+v", rr.Calls())
 		}
 		if got, _ := os.ReadFile(unit); bytes.Equal(got, old) {
 			t.Error("--restart applies the change, so the unit must be rewritten")
@@ -1096,10 +1084,10 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		reload := callIndex(rr, "systemctl", withUser(cfg, "daemon-reload"))
 		restart := callIndex(rr, "systemctl", withUser(cfg, "restart", "sol-pod.service"))
 		if reload < 0 || restart < reload {
-			t.Errorf("want daemon-reload (%d) then restart (%d):\n%+v", reload, restart, capCalls(rr))
+			t.Errorf("want daemon-reload (%d) then restart (%d):\n%+v", reload, restart, rr.Calls())
 		}
 		if wroteSecret(rr, "sol-pod-admin-password") {
-			t.Errorf("the password did not change, so its secret is not rewritten:\n%+v", capCalls(rr))
+			t.Errorf("the password did not change, so its secret is not rewritten:\n%+v", rr.Calls())
 		}
 	})
 	t.Run("podman starts a stopped unit without asking", func(t *testing.T) {
@@ -1111,7 +1099,7 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if !hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
-			t.Errorf("a stopped unit is started, with nothing to ask:\n%+v", capCalls(rr))
+			t.Errorf("a stopped unit is started, with nothing to ask:\n%+v", rr.Calls())
 		}
 	})
 
@@ -1124,9 +1112,9 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 	}
 	noUp := func(t *testing.T, rr *runnertest.Fake) {
 		t.Helper()
-		for _, c := range capCalls(rr) {
-			if slices.Contains(c.args, "up") || slices.Contains(c.args, "down") {
-				t.Errorf("a declined deploy must run no compose command: %s %v", c.name, c.args)
+		for _, c := range rr.Calls() {
+			if slices.Contains(c.Args(), "up") || slices.Contains(c.Args(), "down") {
+				t.Errorf("a declined deploy must run no compose command: %s %v", c.Name(), c.Args())
 			}
 		}
 	}
@@ -1167,8 +1155,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		}
 		// The changed label already makes compose recreate; --force-recreate is only for
 		// an UNCHANGED container (TestManagerRedeployUnchangedRestartsForRotation).
-		if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-			t.Errorf("a changed deploy is a plain `up -d`, got %v", up.args)
+		if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+			t.Errorf("a changed deploy is a plain `up -d`, got %v", up.Args())
 		}
 	})
 	t.Run("docker applies the change when the prompt is accepted", func(t *testing.T) {
@@ -1177,8 +1165,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		if err := m.Deploy(context.Background(), config.Primary); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
-		if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-			t.Errorf("an accepted prompt runs `up -d`, got %v", up.args)
+		if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+			t.Errorf("an accepted prompt runs `up -d`, got %v", up.Args())
 		}
 	})
 	t.Run("docker asks when the container has no digest label", func(t *testing.T) {
@@ -1241,8 +1229,8 @@ func TestManagerRedeployChangedNeedsConsent(t *testing.T) {
 		if err := m.Deploy(context.Background(), config.Primary); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
-		if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-			t.Errorf("a stopped container is brought up with a plain `up -d`, got %v", up.args)
+		if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+			t.Errorf("a stopped container is brought up with a plain `up -d`, got %v", up.Args())
 		}
 	})
 }
@@ -1268,12 +1256,12 @@ func TestManagerRedeployRotatedPasswordAsks(t *testing.T) {
 			t.Fatal("a rotated password must be asked about")
 		}
 		up := composeUp(t, rr)
-		if !containsStr(up.env, "SOLACE_ADMIN_PASSWORD=secret-pass") {
-			t.Errorf("the new password must reach compose, got %v", maskedKeys(up.env))
+		if !containsStr(up.Env, "SOLACE_ADMIN_PASSWORD=secret-pass") {
+			t.Errorf("the new password must reach compose, got %v", maskedKeys(up.Env))
 		}
 		// And the digest it carries differs from the one the container holds, which is
 		// what makes compose recreate it.
-		if containsStr(up.env, render.DeployDigestEnvVar+"="+deployDigest(t, old)) {
+		if containsStr(up.Env, render.DeployDigestEnvVar+"="+deployDigest(t, old)) {
 			t.Error("the deploy digest must change with the password")
 		}
 	})
@@ -1302,16 +1290,16 @@ func TestManagerRedeployRotatedPasswordAsks(t *testing.T) {
 			t.Errorf("the question should say the secrets changed, got %q", asked)
 		}
 		if !wroteSecret(rr, "sol-pod-admin-password") {
-			t.Errorf("the rotated secret must be rewritten:\n%+v", capCalls(rr))
+			t.Errorf("the rotated secret must be rewritten:\n%+v", rr.Calls())
 		}
 		if wroteSecret(rr, "sol-pod-redundancy-psk") {
-			t.Errorf("the unchanged secret must be skipped:\n%+v", capCalls(rr))
+			t.Errorf("the unchanged secret must be skipped:\n%+v", rr.Calls())
 		}
 		if !hasCall(rr, "systemctl", withUser(cfg, "restart", "sol-pod.service")) {
-			t.Errorf("an accepted rotation restarts the service:\n%+v", capCalls(rr))
+			t.Errorf("an accepted rotation restarts the service:\n%+v", rr.Calls())
 		}
 		if !hasCall(rr, "systemctl", withUser(cfg, "daemon-reload")) {
-			t.Errorf("a write is followed by a daemon-reload:\n%+v", capCalls(rr))
+			t.Errorf("a write is followed by a daemon-reload:\n%+v", rr.Calls())
 		}
 	})
 }
@@ -1334,7 +1322,7 @@ func TestManagerRedeployPodmanDeclinedRotationWritesNothing(t *testing.T) {
 		t.Fatalf("Deploy err = %v, want the declined error", err)
 	}
 	if wroteSecret(rr, "sol-pod-admin-password") {
-		t.Errorf("a declined rotation must not write the secret:\n%+v", capCalls(rr))
+		t.Errorf("a declined rotation must not write the secret:\n%+v", rr.Calls())
 	}
 }
 
@@ -1352,28 +1340,28 @@ func TestManagerDeployDockerPassesSecretsAsEnv(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	up := composeUp(t, rr)
-	if !viaRunEnv(up.call) {
-		t.Errorf("compose must run through RunEnv so the values never reach an argv, got %+v", up.call)
+	if !viaRunEnv(up) {
+		t.Errorf("compose must run through RunEnv so the values never reach an argv, got %+v", up)
 	}
 	for _, want := range []string{"SOLACE_ADMIN_PASSWORD=secret-pass", "SOLACE_REDUNDANCY_PSK=test-psk"} {
-		if !containsStr(up.env, want) {
-			t.Errorf("compose environment should carry %q, got %v", want, maskedKeys(up.env))
+		if !containsStr(up.Env, want) {
+			t.Errorf("compose environment should carry %q, got %v", want, maskedKeys(up.Env))
 		}
 	}
 	// The values may reach the environment and nothing else: not an argv, and not the
 	// file on stdin.
-	for _, c := range capCalls(rr) {
-		for _, a := range c.args {
+	for _, c := range rr.Calls() {
+		for _, a := range c.Args() {
 			for _, leak := range []string{"secret-pass", "test-psk"} {
 				if strings.Contains(a, leak) {
-					t.Errorf("secret value reached an argv: %s %v", c.name, c.args)
+					t.Errorf("secret value reached an argv: %s %v", c.Name(), c.Args())
 				}
 			}
 		}
 	}
 	for _, leak := range []string{"secret-pass", "test-psk"} {
-		if strings.Contains(up.stdin, leak) {
-			t.Errorf("compose file must reference secrets, not carry %q:\n%s", leak, up.stdin)
+		if strings.Contains(string(up.Stdin), leak) {
+			t.Errorf("compose file must reference secrets, not carry %q:\n%s", leak, string(up.Stdin))
 		}
 	}
 	for _, want := range []string{
@@ -1392,8 +1380,8 @@ func TestManagerDeployDockerPassesSecretsAsEnv(t *testing.T) {
 		// The label compose recreates on, filled from the child's environment.
 		`"` + render.DeployDigestLabel + `": "${` + render.DeployDigestEnvVar + `:-}"`,
 	} {
-		if !strings.Contains(up.stdin, want) {
-			t.Errorf("compose file should contain %q:\n%s", want, up.stdin)
+		if !strings.Contains(string(up.Stdin), want) {
+			t.Errorf("compose file should contain %q:\n%s", want, string(up.Stdin))
 		}
 	}
 }
@@ -1451,7 +1439,7 @@ func TestManagerDeployPodmanCreatesSecrets(t *testing.T) {
 				t.Fatalf("Deploy: %v", err)
 			}
 			if n := countCalls(rr, "podman", []string{"version", "--format", "{{.Client.Version}}"}); n != 1 {
-				t.Errorf("the client version is asked once per deploy, was asked %d times:\n%+v", n, capCalls(rr))
+				t.Errorf("the client version is asked once per deploy, was asked %d times:\n%+v", n, rr.Calls())
 			}
 			// Names carry the container name, so two brokers on one host cannot overwrite
 			// each other's entries in the shared podman store.
@@ -1461,11 +1449,11 @@ func TestManagerDeployPodmanCreatesSecrets(t *testing.T) {
 				replaced := hasCall(rr, "podman", secretCreateArgs(name, true))
 				if tc.replace && (rm || plain || !replaced) {
 					t.Errorf("%s: want one `secret create --replace` alone (rm=%v plain=%v replace=%v):\n%+v",
-						name, rm, plain, replaced, capCalls(rr))
+						name, rm, plain, replaced, rr.Calls())
 				}
 				if !tc.replace && (!rm || !plain || replaced) {
 					t.Errorf("%s: want `secret rm --ignore` then a plain create (rm=%v plain=%v replace=%v):\n%+v",
-						name, rm, plain, replaced, capCalls(rr))
+						name, rm, plain, replaced, rr.Calls())
 				}
 				if !tc.replace {
 					rmAt := callIndex(rr, "podman", []string{"secret", "rm", "--ignore", name})
@@ -1476,16 +1464,16 @@ func TestManagerDeployPodmanCreatesSecrets(t *testing.T) {
 				}
 			}
 			// The values ride stdin, so they must never appear in an argv.
-			for _, c := range capCalls(rr) {
-				for _, a := range c.args {
+			for _, c := range rr.Calls() {
+				for _, a := range c.Args() {
 					for _, leak := range []string{"secret-pass", "test-psk"} {
 						if strings.Contains(a, leak) {
-							t.Errorf("secret value reached an argv: %s %v", c.name, c.args)
+							t.Errorf("secret value reached an argv: %s %v", c.Name(), c.Args())
 						}
 					}
 				}
 			}
-			assertMode(t, filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"), 0o600)
+			filetest.AssertMode(t, filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"), 0o600)
 		})
 	}
 }
@@ -1507,10 +1495,10 @@ func TestManagerDeployPodmanSkipsUnchangedSecrets(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	if wroteSecret(rr, "sol-pod-admin-password") {
-		t.Errorf("an unchanged secret must be left in the store:\n%+v", capCalls(rr))
+		t.Errorf("an unchanged secret must be left in the store:\n%+v", rr.Calls())
 	}
 	if !hasCall(rr, "podman", secretCreateArgs("sol-pod-redundancy-psk", true)) {
-		t.Errorf("a changed secret must be rewritten with its new digest label:\n%+v", capCalls(rr))
+		t.Errorf("a changed secret must be rewritten with its new digest label:\n%+v", rr.Calls())
 	}
 	if strings.Contains(buf.String(), "an-older-psk") || strings.Contains(buf.String(), "test-psk") {
 		t.Errorf("no secret value may reach the output:\n%s", buf.String())
@@ -1535,15 +1523,15 @@ func TestManagerDeployPodmanSecretReadBackProbe(t *testing.T) {
 	at := callIndex(rr, "podman", secretDataArgs("sol-pod-admin-password"))
 	create := callIndex(rr, "podman", secretCreateArgs("sol-pod-admin-password", true))
 	if at < 0 || create < 0 || at > create {
-		t.Errorf("want the value read back (%d) before the secret is written (%d):\n%+v", at, create, capCalls(rr))
+		t.Errorf("want the value read back (%d) before the secret is written (%d):\n%+v", at, create, rr.Calls())
 	}
 	if n := countCalls(rr, "podman", []string{"version", "--format", "{{.Client.Version}}"}); n != 1 {
 		t.Errorf("the version is asked once, was asked %d times", n)
 	}
-	for _, c := range capCalls(rr) {
-		for _, a := range c.args {
+	for _, c := range rr.Calls() {
+		for _, a := range c.Args() {
 			if strings.Contains(a, "an-older-password") || strings.Contains(a, "secret-pass") {
-				t.Errorf("a secret value reached an argv: %s %v", c.name, c.args)
+				t.Errorf("a secret value reached an argv: %s %v", c.Name(), c.Args())
 			}
 		}
 	}
@@ -1567,10 +1555,10 @@ func TestManagerDeployPodmanBelow47NeverReadsBack(t *testing.T) {
 			t.Fatalf("version %q: Deploy: %v", version, err)
 		}
 		if hasCall(rr, "podman", secretDataArgs("sol-pod-admin-password")) {
-			t.Errorf("version %q: no SecretData call may be made below 4.7:\n%+v", version, capCalls(rr))
+			t.Errorf("version %q: no SecretData call may be made below 4.7:\n%+v", version, rr.Calls())
 		}
 		if !wroteSecret(rr, "sol-pod-admin-password") {
-			t.Errorf("version %q: every secret counts as changed:\n%+v", version, capCalls(rr))
+			t.Errorf("version %q: every secret counts as changed:\n%+v", version, rr.Calls())
 		}
 	}
 }
@@ -1593,7 +1581,7 @@ func TestManagerDeployPodmanTreatsAFailedReadBackAsChanged(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	if !wroteSecret(rr, "sol-pod-admin-password") {
-		t.Errorf("an unreadable stored value counts as changed, so the secret is written:\n%+v", capCalls(rr))
+		t.Errorf("an unreadable stored value counts as changed, so the secret is written:\n%+v", rr.Calls())
 	}
 }
 
@@ -1632,13 +1620,13 @@ func TestManagerDeployPodmanReplaceOnlyOnPodman47(t *testing.T) {
 				t.Fatalf("Deploy: %v", err)
 			}
 			got := false
-			for _, c := range capCalls(rr) {
-				if slices.Contains(c.args, "--replace") {
+			for _, c := range rr.Calls() {
+				if slices.Contains(c.Args(), "--replace") {
 					got = true
 				}
 			}
 			if got != tc.want {
-				t.Errorf("--replace sent = %v, want %v:\n%+v", got, tc.want, capCalls(rr))
+				t.Errorf("--replace sent = %v, want %v:\n%+v", got, tc.want, rr.Calls())
 			}
 		})
 	}
@@ -1735,18 +1723,18 @@ func TestManagerDeployRestartsAReloadingUnit(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	if !hasCall(rr, "systemctl", withUser(cfg, "restart", "sol-pod.service")) {
-		t.Errorf("a reloading unit must be restarted:\n%+v", capCalls(rr))
+		t.Errorf("a reloading unit must be restarted:\n%+v", rr.Calls())
 	}
 	if hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
-		t.Errorf("a start on a running unit does nothing, so it must not be the answer:\n%+v", capCalls(rr))
+		t.Errorf("a start on a running unit does nothing, so it must not be the answer:\n%+v", rr.Calls())
 	}
 }
 
 // countCalls is hasCall's counting form, for the probes that must run exactly once.
 func countCalls(rr *runnertest.Fake, name string, args []string) int {
 	n := 0
-	for _, c := range capCalls(rr) {
-		if c.name == name && eqArgs(c.args, args) {
+	for _, c := range rr.Calls() {
+		if isCall(c, name, args) {
 			n++
 		}
 	}
@@ -1787,10 +1775,10 @@ func TestManagerDeployPodmanWritesUnit(t *testing.T) {
 		t.Error("Deploy should write the quadlet unit")
 	}
 	if !hasCall(rr, "systemctl", withUser(cfg, "daemon-reload")) {
-		t.Errorf("Deploy should daemon-reload:\n%+v", capCalls(rr))
+		t.Errorf("Deploy should daemon-reload:\n%+v", rr.Calls())
 	}
 	if !hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
-		t.Errorf("Deploy should start the service:\n%+v", capCalls(rr))
+		t.Errorf("Deploy should start the service:\n%+v", rr.Calls())
 	}
 }
 
@@ -1831,10 +1819,10 @@ func TestManagerDeletePodmanRemovesUnit(t *testing.T) {
 		t.Error("Delete should remove the quadlet unit")
 	}
 	if !hasCall(rr, "systemctl", []string{"stop", "sol-pod.service"}) {
-		t.Errorf("Delete should stop the service:\n%+v", capCalls(rr))
+		t.Errorf("Delete should stop the service:\n%+v", rr.Calls())
 	}
 	if !hasCall(rr, "systemctl", []string{"daemon-reload"}) {
-		t.Errorf("Delete should daemon-reload:\n%+v", capCalls(rr))
+		t.Errorf("Delete should daemon-reload:\n%+v", rr.Calls())
 	}
 }
 
@@ -1866,10 +1854,10 @@ func TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval(t *testing.T) {
 		t.Error("a still-active unit must not have its quadlet unit removed")
 	}
 	if hasCall(rr, "systemctl", []string{"daemon-reload"}) {
-		t.Errorf("daemon-reload must not run when removal was blocked:\n%+v", capCalls(rr))
+		t.Errorf("daemon-reload must not run when removal was blocked:\n%+v", rr.Calls())
 	}
 	if hasCall(rr, "rm", []string{"-rf", "/opt/solace/data"}) {
-		t.Errorf("the data-dir purge must never be reached when removal was blocked:\n%+v", capCalls(rr))
+		t.Errorf("the data-dir purge must never be reached when removal was blocked:\n%+v", rr.Calls())
 	}
 }
 
@@ -1894,7 +1882,7 @@ func TestManagerDeletePodmanStopFailsServiceInactiveProceeds(t *testing.T) {
 		t.Error("an inactive unit's quadlet file should still be removed")
 	}
 	if !hasCall(rr, "systemctl", []string{"daemon-reload"}) {
-		t.Errorf("Delete should still daemon-reload:\n%+v", capCalls(rr))
+		t.Errorf("Delete should still daemon-reload:\n%+v", rr.Calls())
 	}
 	if !strings.Contains(buf.String(), "inactive") {
 		t.Errorf("Delete should warn about the failed stop and name the confirmed state:\n%s", buf.String())
@@ -1929,7 +1917,7 @@ func TestManagerDeletePodmanStopFailsStateUnknownBlocksRemoval(t *testing.T) {
 		t.Error("an unconfirmed unit must not have its quadlet unit removed")
 	}
 	if hasCall(rr, "rm", []string{"-rf", "/opt/solace/data"}) {
-		t.Errorf("the data-dir purge must never be reached on an unconfirmed stop:\n%+v", capCalls(rr))
+		t.Errorf("the data-dir purge must never be reached on an unconfirmed stop:\n%+v", rr.Calls())
 	}
 }
 
@@ -1950,7 +1938,7 @@ func TestManagerDeletePodmanRemovesSecrets(t *testing.T) {
 	for _, s := range render.ContainerSecrets(cfg, config.Podman) {
 		// --ignore matches the create path, so one argv shape serves both.
 		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", s.Name}) {
-			t.Errorf("Delete should remove podman secret %s:\n%+v", s.Name, capCalls(rr))
+			t.Errorf("Delete should remove podman secret %s:\n%+v", s.Name, rr.Calls())
 		}
 	}
 	// The warning no longer guesses "already removed?": --ignore makes a missing
@@ -1983,16 +1971,16 @@ func TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames(t *testing.T) {
 	}
 	for _, n := range []string{"sol-pod-admin-password", "sol-pod-tls-servercertificate"} {
 		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", n}) {
-			t.Errorf("Delete should remove %s, which the deployed unit names:\n%+v", n, capCalls(rr))
+			t.Errorf("Delete should remove %s, which the deployed unit names:\n%+v", n, rr.Calls())
 		}
 	}
 	if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "other-deployment-secret"}) {
-		t.Errorf("a secret outside this deployment's prefix must never be removed:\n%+v", capCalls(rr))
+		t.Errorf("a secret outside this deployment's prefix must never be removed:\n%+v", rr.Calls())
 	}
 	// Only the names the deployed unit holds: the password the env file derives but the unit
 	// lacks is not asked for.
 	if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-redundancy-psk"}) {
-		t.Errorf("a name the unit does not hold must not be removed:\n%+v", capCalls(rr))
+		t.Errorf("a name the unit does not hold must not be removed:\n%+v", rr.Calls())
 	}
 
 	if err := os.WriteFile(filepath.Join(cfg.Podman.QuadletDir, "sol-pod.container"), []byte(unit), 0o600); err != nil {
@@ -2024,7 +2012,7 @@ func TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives(t *testin
 	}
 	for _, s := range want {
 		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", s.Name}) {
-			t.Errorf("Delete should remove the derived secret %s:\n%+v", s.Name, capCalls(rr))
+			t.Errorf("Delete should remove the derived secret %s:\n%+v", s.Name, rr.Calls())
 		}
 	}
 }
@@ -2041,7 +2029,7 @@ func TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 	if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-tls-passphrase"}) {
-		t.Errorf("Delete should remove the passphrase secret sol-pod-tls-passphrase:\n%+v", capCalls(rr))
+		t.Errorf("Delete should remove the passphrase secret sol-pod-tls-passphrase:\n%+v", rr.Calls())
 	}
 }
 
@@ -2075,30 +2063,30 @@ func TestManagerDeleteDockerComposeDown(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 	want := []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}
-	var down capCall
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, "down") {
+	var down runnertest.Call
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "down") {
 			down = c
 		}
 	}
-	if down.name != "docker" || !eqArgs(down.args, want) {
-		t.Fatalf("Delete should compose down with the file on stdin, got %s %v:\n%+v", down.name, down.args, capCalls(rr))
+	if down.Name() != "docker" || !slices.Equal(down.Args(), want) {
+		t.Fatalf("Delete should compose down with the file on stdin, got %s %v:\n%+v", down.Name(), down.Args(), rr.Calls())
 	}
 	teardown, err := render.ComposeTeardown(cfg)
 	if err != nil {
 		t.Fatalf("ComposeTeardown: %v", err)
 	}
-	if down.stdin != string(teardown) {
-		t.Errorf("down's stdin is not the teardown file:\n%s", down.stdin)
+	if string(down.Stdin) != string(teardown) {
+		t.Errorf("down's stdin is not the teardown file:\n%s", string(down.Stdin))
 	}
-	if strings.Contains(down.stdin, "secrets") || strings.Contains(down.stdin, "secret-pass") {
-		t.Errorf("down's file must declare no secret and carry no value:\n%s", down.stdin)
+	if strings.Contains(string(down.Stdin), "secrets") || strings.Contains(string(down.Stdin), "secret-pass") {
+		t.Errorf("down's file must declare no secret and carry no value:\n%s", string(down.Stdin))
 	}
-	if len(down.env) != 0 {
-		t.Errorf("down needs no environment, got %v", maskedKeys(down.env))
+	if len(down.Env) != 0 {
+		t.Errorf("down needs no environment, got %v", maskedKeys(down.Env))
 	}
-	if !viaRunInput(down.call) {
-		t.Errorf("down reads its file on stdin and nothing else, got %+v", down.call)
+	if !viaRunInput(down) {
+		t.Errorf("down reads its file on stdin and nothing else, got %+v", down)
 	}
 }
 
@@ -2109,17 +2097,17 @@ func TestManagerDeleteDockerPurgeClearsDataDir(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}) {
-		t.Errorf("Delete should compose down:\n%+v", capCalls(rr))
+		t.Errorf("Delete should compose down:\n%+v", rr.Calls())
 	}
 	// The CONTENTS go, the directory stays: removing it would throw away the
 	// ownership and mode prep established, which on a rootless host only
 	// `podman unshare` can put back.
 	if !hasCall(rr, "find", []string{"/opt/solace/data", "-mindepth", "1", "-delete"}) {
-		t.Errorf("purge should clear the data dir (rootful/docker):\n%+v", capCalls(rr))
+		t.Errorf("purge should clear the data dir (rootful/docker):\n%+v", rr.Calls())
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "rm" {
-			t.Errorf("purge must not remove the directory itself: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if c.Name() == "rm" {
+			t.Errorf("purge must not remove the directory itself: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -2137,9 +2125,9 @@ func TestManagerDeletePurgeRefusesUnsafeDataDir(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "docker.dataDir") {
 			t.Errorf("dataDir %q: want a docker.dataDir refusal, got %v", dir, err)
 		}
-		for _, c := range capCalls(rr) {
-			if c.name == "find" {
-				t.Errorf("dataDir %q: find must not run: %s %v", dir, c.name, c.args)
+		for _, c := range rr.Calls() {
+			if c.Name() == "find" {
+				t.Errorf("dataDir %q: find must not run: %s %v", dir, c.Name(), c.Args())
 			}
 		}
 	}
@@ -2155,13 +2143,13 @@ func TestManagerDeleteDockerNeedsNoComposeFile(t *testing.T) {
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	for _, c := range capCalls(rr) {
-		if len(c.args) > 0 && (c.args[0] == "stop" || c.args[0] == "rm") {
-			t.Errorf("Delete must not fall back to stop/rm: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if len(c.Args()) > 0 && (c.Args()[0] == "stop" || c.Args()[0] == "rm") {
+			t.Errorf("Delete must not fall back to stop/rm: %s %v", c.Name(), c.Args())
 		}
 	}
 	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}) {
-		t.Errorf("Delete should compose down with the file on stdin:\n%+v", capCalls(rr))
+		t.Errorf("Delete should compose down with the file on stdin:\n%+v", rr.Calls())
 	}
 }
 
@@ -2197,7 +2185,7 @@ func TestManagerLifecyclePodmanSystemctl(t *testing.T) {
 						t.Fatalf("%s: %v", tc.name, err)
 					}
 					if !hasCall(rr, "systemctl", withUser(cfg, tc.verb, "sol-pod.service")) {
-						t.Errorf("%s should run systemctl %s on the unit:\n%+v", tc.name, tc.verb, capCalls(rr))
+						t.Errorf("%s should run systemctl %s on the unit:\n%+v", tc.name, tc.verb, rr.Calls())
 					}
 				})
 			}
@@ -2240,7 +2228,7 @@ func TestStatusAllFindsBrokersByLabelNameAndImage(t *testing.T) {
 	}
 	if !hasCall(rr, "docker", append(append([]string{}, listArgs(false)[:3]...), "--filter", labelListing,
 		"--format", listArgs(false)[4])) {
-		t.Errorf("the label key must ride the engine's own filter, by exact value:\n%+v", capCalls(rr))
+		t.Errorf("the label key must ride the engine's own filter, by exact value:\n%+v", rr.Calls())
 	}
 }
 
@@ -2274,7 +2262,7 @@ func TestStatusAllWrapsListError(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	// The engine check (`info`) answers; the listing after it is what cannot be asked.
 	capOutFail(rr, func(_ string, args []string) error {
-		if eqArgs(args, []string{"info"}) {
+		if slices.Equal(args, []string{"info"}) {
 			return nil
 		}
 		return errListFailed
@@ -2315,7 +2303,7 @@ func TestStatusAllDetailInspectsEachAndKeepsSecretsOut(t *testing.T) {
 		t.Fatalf("StatusAll --detail: %v", err)
 	}
 	if !hasCall(rr, "docker", []string{"container", "inspect", "solace"}) {
-		t.Errorf("StatusAll --detail should inspect each container it found:\n%+v", capCalls(rr))
+		t.Errorf("StatusAll --detail should inspect each container it found:\n%+v", rr.Calls())
 	}
 	got := out.String()
 	if strings.Contains(got, "must-not-be-printed") || strings.Contains(got, "SOLACE_ADMIN_PASSWORD") {
@@ -2346,11 +2334,11 @@ func TestManagerLifecycleDocker(t *testing.T) {
 				t.Fatalf("%s: %v", tc.name, err)
 			}
 			if !hasCall(rr, "docker", []string{tc.verb, "solace"}) {
-				t.Errorf("%s should run the plain runtime verb on the container:\n%+v", tc.name, capCalls(rr))
+				t.Errorf("%s should run the plain runtime verb on the container:\n%+v", tc.name, rr.Calls())
 			}
-			for _, c := range capCalls(rr) {
-				if slices.Contains(c.args, "compose") {
-					t.Errorf("%s must not go through compose: %s %v", tc.name, c.name, c.args)
+			for _, c := range rr.Calls() {
+				if slices.Contains(c.Args(), "compose") {
+					t.Errorf("%s must not go through compose: %s %v", tc.name, c.Name(), c.Args())
 				}
 			}
 		})
@@ -2392,10 +2380,10 @@ func TestManagerStatusPodman(t *testing.T) {
 		t.Fatalf("Status: %v", err)
 	}
 	if !hasCall(rr, "systemctl", []string{"status", "sol-pod.service", "--no-pager"}) {
-		t.Errorf("podman Status should show the unit:\n%+v", capCalls(rr))
+		t.Errorf("podman Status should show the unit:\n%+v", rr.Calls())
 	}
 	if !hasCall(rr, "podman", listArgs(false)) {
-		t.Errorf("podman Status should list the containers:\n%+v", capCalls(rr))
+		t.Errorf("podman Status should list the containers:\n%+v", rr.Calls())
 	}
 }
 
@@ -2412,7 +2400,7 @@ func TestManagerStatusDocker(t *testing.T) {
 		t.Fatalf("Status: %v", err)
 	}
 	if !hasCall(rr, "docker", listArgs(false)) {
-		t.Errorf("docker Status should list the containers:\n%+v", capCalls(rr))
+		t.Errorf("docker Status should list the containers:\n%+v", rr.Calls())
 	}
 	got := out.String()
 	for _, want := range []string{"NAME", "IMAGE", "STATUS", "Up 3 days"} {
@@ -2425,9 +2413,9 @@ func TestManagerStatusDocker(t *testing.T) {
 			t.Errorf("Status table should not contain %q:\n%s", unwanted, got)
 		}
 	}
-	for _, c := range capCalls(rr) {
-		if slices.Contains(c.args, "compose") {
-			t.Errorf("Status must not run compose: %s %v", c.name, c.args)
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "compose") {
+			t.Errorf("Status must not run compose: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -2503,7 +2491,7 @@ func TestManagerStatusPodmanUnitInactiveTolerated(t *testing.T) {
 		t.Errorf("Status should warn when the unit is not active:\n%s", buf.String())
 	}
 	if !hasCall(rr, "podman", listArgs(false)) {
-		t.Errorf("Status should still list the containers:\n%+v", capCalls(rr))
+		t.Errorf("Status should still list the containers:\n%+v", rr.Calls())
 	}
 }
 
@@ -2529,8 +2517,8 @@ func TestManagerLogsCLIShell(t *testing.T) {
 		if err := m.Logs(context.Background(), runner.LogOptions{}); err != nil {
 			t.Fatalf("Logs: %v", err)
 		}
-		got := lastCall(rr)
-		if !viaRun(got.call) || got.name != "docker" || !eqArgs(got.args, []string{"logs", "solace"}) {
+		got := rr.Last()
+		if !viaRun(got) || got.Name() != "docker" || !slices.Equal(got.Args(), []string{"logs", "solace"}) {
 			t.Errorf("Logs argv: %+v", got)
 		}
 	})
@@ -2541,8 +2529,8 @@ func TestManagerLogsCLIShell(t *testing.T) {
 			t.Fatalf("Logs: %v", err)
 		}
 		want := []string{"logs", "-f", "--timestamps", "--tail", "50", "--since", "300s", "sol-pod"}
-		if got := lastCall(rr); !eqArgs(got.args, want) {
-			t.Errorf("Logs argv = %v, want %v", got.args, want)
+		if got := rr.Last(); !slices.Equal(got.Args(), want) {
+			t.Errorf("Logs argv = %v, want %v", got.Args(), want)
 		}
 	})
 	t.Run("cli", func(t *testing.T) {
@@ -2550,8 +2538,8 @@ func TestManagerLogsCLIShell(t *testing.T) {
 		if err := m.CLI(context.Background()); err != nil {
 			t.Fatalf("CLI: %v", err)
 		}
-		got := lastCall(rr)
-		if !viaAttach(got.call) || got.name != "podman" || !eqArgs(got.args, []string{"exec", "-i", "-t", "sol-pod", "cli", "-A"}) {
+		got := rr.Last()
+		if !viaAttach(got) || got.Name() != "podman" || !slices.Equal(got.Args(), []string{"exec", "-i", "-t", "sol-pod", "cli", "-A"}) {
 			t.Errorf("CLI argv: %+v", got)
 		}
 	})
@@ -2560,8 +2548,8 @@ func TestManagerLogsCLIShell(t *testing.T) {
 		if err := m.Shell(context.Background()); err != nil {
 			t.Fatalf("Shell: %v", err)
 		}
-		got := lastCall(rr)
-		if !viaAttach(got.call) || got.name != "docker" || !eqArgs(got.args, []string{"exec", "-i", "-t", "solace", "bash"}) {
+		got := rr.Last()
+		if !viaAttach(got) || got.Name() != "docker" || !slices.Equal(got.Args(), []string{"exec", "-i", "-t", "solace", "bash"}) {
 			t.Errorf("Shell argv: %+v", got)
 		}
 	})
@@ -2577,8 +2565,8 @@ func TestManagerLogsRefusesPrevious(t *testing.T) {
 			!strings.Contains(strings.ToLower(err.Error()), string(p)) {
 			t.Errorf("%s Logs(previous) err = %v, want the shared refusal naming the engine", p, err)
 		}
-		if len(capCalls(rr)) != 0 {
-			t.Errorf("%s: a refused option must not reach the runner:\n%+v", p, capCalls(rr))
+		if len(rr.Calls()) != 0 {
+			t.Errorf("%s: a refused option must not reach the runner:\n%+v", p, rr.Calls())
 		}
 	}
 }
@@ -2592,8 +2580,8 @@ func TestManagerSessionNeedsAContainerName(t *testing.T) {
 	if err := m.Shell(context.Background()); err == nil || !strings.Contains(err.Error(), "container name") {
 		t.Fatalf("Shell err = %v, want the missing-name refusal", err)
 	}
-	if len(capCalls(rr)) != 1 || !eqArgs(capCalls(rr)[0].args, []string{"info"}) {
-		t.Errorf("nothing may be attached without a name (the engine check is the only call):\n%+v", capCalls(rr))
+	if len(rr.Calls()) != 1 || !slices.Equal(rr.Calls()[0].Args(), []string{"info"}) {
+		t.Errorf("nothing may be attached without a name (the engine check is the only call):\n%+v", rr.Calls())
 	}
 }
 
@@ -2607,8 +2595,8 @@ func TestManagerCheckEngineError(t *testing.T) {
 	if err := m.Check(context.Background()); err == nil {
 		t.Fatal("Check should fail when the engine check errors")
 	}
-	if len(capCalls(rr)) != 1 || !eqArgs(capCalls(rr)[0].args, []string{"info"}) {
-		t.Errorf("calls = %+v, want `info` alone: nothing is probed after an engine that does not answer", capCalls(rr))
+	if len(rr.Calls()) != 1 || !slices.Equal(rr.Calls()[0].Args(), []string{"info"}) {
+		t.Errorf("calls = %+v, want `info` alone: nothing is probed after an engine that does not answer", rr.Calls())
 	}
 }
 
@@ -2768,8 +2756,8 @@ func TestManagerRedeployUnchangedRestartsForRotation(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
-	if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs("--force-recreate")) {
-		t.Errorf("--restart on an unchanged running container should force a recreate, got %v", up.args)
+	if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs("--force-recreate")) {
+		t.Errorf("--restart on an unchanged running container should force a recreate, got %v", up.Args())
 	}
 	if !strings.Contains(buf.String(), "because --restart was given") {
 		t.Errorf("Deploy should say why it recreated the container:\n%s", buf.String())
@@ -2795,10 +2783,10 @@ func TestManagerRedeployPodmanUnchangedRestartsForRotation(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	if !hasCall(rr, "systemctl", withUser(cfg, "restart", "sol-pod.service")) {
-		t.Errorf("--restart on an unchanged unit should restart the service:\n%+v", capCalls(rr))
+		t.Errorf("--restart on an unchanged unit should restart the service:\n%+v", rr.Calls())
 	}
 	if hasCall(rr, "systemctl", withUser(cfg, "daemon-reload")) {
-		t.Errorf("nothing was written, so there is nothing to reload:\n%+v", capCalls(rr))
+		t.Errorf("nothing was written, so there is nothing to reload:\n%+v", rr.Calls())
 	}
 	if !strings.Contains(buf.String(), "because --restart was given") {
 		t.Errorf("Deploy should say why it restarted:\n%s", buf.String())
@@ -2840,7 +2828,7 @@ func TestContainerRunningMatchesNameExactly(t *testing.T) {
 				t.Errorf("containerRunningKnown(%q) = %v, want %v", tc.listing, got, tc.want)
 			}
 			if !hasCall(rr, "docker", listArgs(true)) {
-				t.Errorf("the probe should list running containers:\n%+v", capCalls(rr))
+				t.Errorf("the probe should list running containers:\n%+v", rr.Calls())
 			}
 		})
 	}
@@ -2879,9 +2867,9 @@ func TestManagerDeployDockerProbeUnansweredErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "cannot tell whether") {
 		t.Errorf("error should say the probe could not answer, got: %v", err)
 	}
-	for _, c := range capCalls(rr) {
-		if containsStr(c.args, "up") {
-			t.Errorf("an unanswered probe must not reach compose:\n%+v", capCalls(rr))
+	for _, c := range rr.Calls() {
+		if containsStr(c.Args(), "up") {
+			t.Errorf("an unanswered probe must not reach compose:\n%+v", rr.Calls())
 		}
 	}
 }
@@ -2900,8 +2888,8 @@ func TestManagerRedeployStoppedContainerIsLeftToCompose(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
-	if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-		t.Errorf("a stopped container is left to a plain `up -d`, got %v", up.args)
+	if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+		t.Errorf("a stopped container is left to a plain `up -d`, got %v", up.Args())
 	}
 }
 
@@ -2915,8 +2903,8 @@ func TestManagerDeployDockerRestartFlagOnAStoppedContainer(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
-	if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
-		t.Errorf("--restart forces a recreate only of a running, unchanged container, got %v", up.args)
+	if up := composeUp(t, rr); !slices.Equal(up.Args(), composeUpArgs()) {
+		t.Errorf("--restart forces a recreate only of a running, unchanged container, got %v", up.Args())
 	}
 }
 
@@ -3060,10 +3048,10 @@ func TestManagerPrepHostRootlessAsRootFailsHard(t *testing.T) {
 		t.Errorf("error should name the invariant, got: %v", err)
 	}
 	if hasCall(rr, "mkdir", []string{"-p", "/opt/solace/data"}) {
-		t.Errorf("PrepHost must not mkdir before the euid guard, got:\n%+v", capCalls(rr))
+		t.Errorf("PrepHost must not mkdir before the euid guard, got:\n%+v", rr.Calls())
 	}
 	if hasCall(rr, "podman", []string{"unshare", "chown", "1000:0", "/opt/solace/data"}) {
-		t.Errorf("PrepHost must not chown before the euid guard, got:\n%+v", capCalls(rr))
+		t.Errorf("PrepHost must not chown before the euid guard, got:\n%+v", rr.Calls())
 	}
 }
 
@@ -3097,18 +3085,18 @@ func TestWriteArtifactReplacesAnOlderFileAtOwnerOnly(t *testing.T) {
 	if changed, err := m.writeArtifact(path, []byte("one\n"), "quadlet unit"); err != nil || !changed {
 		t.Fatalf("first write = (%t, %v), want (true, nil), the directories made", changed, err)
 	}
-	assertMode(t, path, 0o600)
+	filetest.AssertMode(t, path, 0o600)
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := m.writeArtifact(path, []byte("one\n"), "quadlet unit"); err != nil || changed {
 		t.Fatalf("an unchanged unit = (%t, %v), want (false, nil): it is not rewritten", changed, err)
 	}
-	assertMode(t, path, 0o644) // not rewritten, so the old mode stays
+	filetest.AssertMode(t, path, 0o644) // not rewritten, so the old mode stays
 	if changed, err := m.writeArtifact(path, []byte("two\n"), "quadlet unit"); err != nil || !changed {
 		t.Fatalf("a changed unit = (%t, %v), want (true, nil)", changed, err)
 	}
-	assertMode(t, path, 0o600)
+	filetest.AssertMode(t, path, 0o600)
 	if body, _ := os.ReadFile(path); string(body) != "two\n" {
 		t.Errorf("unit = %q, want the new text", body)
 	}

@@ -3,6 +3,7 @@ package container
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -125,8 +126,8 @@ func TestInspectContainerArgv(t *testing.T) {
 		if _, err := m.inspectContainer(context.Background(), m.name()); err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
-		if got := lastCall(rr); !viaOutput(got.call) || got.name != string(p) ||
-			!eqArgs(got.args, []string{"container", "inspect", m.name()}) {
+		if got := rr.Last(); !viaOutput(got) || got.Name() != string(p) ||
+			!slices.Equal(got.Args(), []string{"container", "inspect", m.name()}) {
 			t.Errorf("%s inspect argv = %+v, want `container inspect %s`", p, got, m.name())
 		}
 	}
@@ -180,7 +181,7 @@ func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 			"not the engine's %d", got, ok, s.RestartCount)
 	}
 	if !hasCall(rr, "systemctl", []string{"show", "sol-pod.service", "-p", "LoadState", "-p", "NRestarts"}) {
-		t.Errorf("expected systemd to be asked for NRestarts on the unit:\n%+v", capCalls(rr))
+		t.Errorf("expected systemd to be asked for NRestarts on the unit:\n%+v", rr.Calls())
 	}
 }
 
@@ -198,8 +199,8 @@ func TestRestartCountUsesTheEngineOnDocker(t *testing.T) {
 	if !ok || got != 3 {
 		t.Fatalf("docker restart count = (%d, %v), want (3, true)", got, ok)
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "systemctl" {
+	for _, c := range rr.Calls() {
+		if c.Name() == "systemctl" {
 			t.Errorf("docker must not consult systemd: %+v", c)
 		}
 	}
@@ -227,8 +228,8 @@ func TestRestartCountDoesNotAttributeOurUnitToAnotherContainer(t *testing.T) {
 		t.Fatalf("restart count for a foreign container = (%d, %v), want (5, true) -- the engine's own "+
 			"counter, never this env file's unit", got, ok)
 	}
-	for _, c := range capCalls(rr) {
-		if c.name == "systemctl" {
+	for _, c := range rr.Calls() {
+		if c.Name() == "systemctl" {
 			t.Errorf("systemd must not be asked about a container this config does not name: %+v", c)
 		}
 	}

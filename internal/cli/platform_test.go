@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
@@ -403,7 +404,7 @@ func TestRolePositionalTeachesPodFlag(t *testing.T) {
 // one fact the operator no longer supplies is also the one they cannot see.
 func TestPlatformIsAnnouncedInThePreamble(t *testing.T) {
 	path := writePlatformEnv(t, config.Docker)
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		if _, err := runPlatform(t, path, nil); err != nil {
 			t.Fatalf("status: %v", err)
 		}
