@@ -11,6 +11,7 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/config"
 )
@@ -20,7 +21,7 @@ import (
 // rows pin the steps that have a branch for it.
 
 // refusedPodman is a rootless podman Manager whose podman.cli the module refuses.
-func refusedPodman() (*Manager, *capRunner) {
+func refusedPodman() (*Manager, *runnertest.Fake) {
 	m, rr, _ := rootlessMgr()
 	m.Cfg.Podman.CLI = "two words"
 	return m, rr
@@ -60,7 +61,7 @@ func TestPodmanClientRefusalStopsEveryPodmanStep(t *testing.T) {
 	if err := m.checkExtraHostsFloor(ctx, true); err != nil {
 		t.Errorf("an unreadable podman is a warning, not an error: %v", err)
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "podman" {
 			t.Errorf("a refused client reached the runner: %+v", c)
 		}
@@ -93,7 +94,7 @@ func TestSessionRefusalReachesEverySystemdStep(t *testing.T) {
 	if err := m.checkUserManagerLimits(ctx, "solace"); err == nil {
 		t.Error("checkUserManagerLimits must fail without a user session")
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "systemctl" || c.name == "loginctl" {
 			t.Errorf("a refused session reached %s: %+v", c.name, c)
 		}
@@ -153,8 +154,8 @@ func TestDockerClientRefusalStopsEveryEngineStep(t *testing.T) {
 			if err := tc.call(m); err == nil {
 				t.Error("a refused docker.cli must fail the step")
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("a refused client reached the runner: %+v", rr.calls)
+			if len(capCalls(rr)) != 0 {
+				t.Errorf("a refused client reached the runner: %+v", capCalls(rr))
 			}
 		})
 	}
@@ -183,7 +184,7 @@ func TestPreviewedIsOnlyThePreviewsUnansweredRead(t *testing.T) {
 
 // unitProgramDeploy is a podman Manager over the capturing runner whose quadlet directory is
 // a temp dir, for the podman.cli check at deploy.
-func unitProgramDeploy(t *testing.T) (*Manager, *capRunner) {
+func unitProgramDeploy(t *testing.T) (*Manager, *runnertest.Fake) {
 	t.Helper()
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
@@ -194,7 +195,7 @@ func unitProgramDeploy(t *testing.T) (*Manager, *capRunner) {
 
 // refusedBeforeAnySecret asserts what a refused check leaves: the unit written, systemd
 // reloaded, and no secret created and nothing started.
-func refusedBeforeAnySecret(t *testing.T, m *Manager, rr *capRunner, err error, want ...string) {
+func refusedBeforeAnySecret(t *testing.T, m *Manager, rr *runnertest.Fake, err error, want ...string) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("Deploy must be refused")
@@ -204,7 +205,7 @@ func refusedBeforeAnySecret(t *testing.T, m *Manager, rr *capRunner, err error, 
 			t.Errorf("error = %v, want it to contain %q", err, w)
 		}
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "podman" && len(c.args) > 1 && c.args[0] == "secret" && c.args[1] != "inspect" {
 			t.Errorf("a secret command ran before the refusal: %+v", c)
 		}
@@ -232,12 +233,12 @@ func TestDeployPodmanRefusesAProgramSystemdDoesNotRun(t *testing.T) {
 // program is an unanswered read, which refuses the deploy as a mismatch does.
 func TestDeployPodmanRefusesWhenTheUnitsProgramCannotBeRead(t *testing.T) {
 	m, rr := unitProgramDeploy(t)
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if name == "systemctl" && slices.Contains(args, "show") {
 			return []byte("ExecStart=\n")
 		}
 		return nil
-	}
+	})
 	err := m.Deploy(context.Background(), config.Primary)
 	refusedBeforeAnySecret(t, m, rr, err, "reading the program systemd runs for sol-pod.service")
 }
@@ -257,7 +258,7 @@ func TestDeployPodmanAcceptsTheSameProgramThroughALink(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	reload, show := -1, -1
-	for i, c := range rr.calls {
+	for i, c := range capCalls(rr) {
 		if c.name == "systemctl" && slices.Contains(c.args, "daemon-reload") {
 			reload = i
 		}
@@ -266,7 +267,7 @@ func TestDeployPodmanAcceptsTheSameProgramThroughALink(t *testing.T) {
 		}
 	}
 	if reload < 0 || show < reload {
-		t.Errorf("the program is read after the reload (reload %d, show %d):\n%+v", reload, show, rr.calls)
+		t.Errorf("the program is read after the reload (reload %d, show %d):\n%+v", reload, show, capCalls(rr))
 	}
 }
 
@@ -287,7 +288,7 @@ func TestDeployPodmanPreviewSkipsTheProgramCheck(t *testing.T) {
 
 // certUpdateHost is a podman Manager with a certificate on disk and an empty store, over a
 // host that answers as podmanHost does, for UpdateServerCertSecret.
-func certUpdateHost(t *testing.T) (*Manager, *capRunner) {
+func certUpdateHost(t *testing.T) (*Manager, *runnertest.Fake) {
 	t.Helper()
 	cfg := ctrCfg(config.Podman, "false")
 	certFixture(t, cfg)
@@ -297,8 +298,8 @@ func certUpdateHost(t *testing.T) (*Manager, *capRunner) {
 	return m, rr
 }
 
-func secretCreated(rr *capRunner) bool {
-	for _, c := range rr.calls {
+func secretCreated(rr *runnertest.Fake) bool {
+	for _, c := range capCalls(rr) {
 		if c.name == "podman" && len(c.args) > 1 && c.args[0] == "secret" && c.args[1] == "create" {
 			return true
 		}
@@ -320,7 +321,7 @@ func TestUpdateServerCertSecretHoldsPodmanCLIToTheUnitsProgram(t *testing.T) {
 			t.Fatalf("err = %v, want a refusal saying no secret was written and naming the program", err)
 		}
 		if secretCreated(rr) {
-			t.Errorf("a secret was created despite the refusal:\n%+v", rr.calls)
+			t.Errorf("a secret was created despite the refusal:\n%+v", capCalls(rr))
 		}
 	})
 	t.Run("a match writes the secret", func(t *testing.T) {
@@ -329,7 +330,7 @@ func TestUpdateServerCertSecretHoldsPodmanCLIToTheUnitsProgram(t *testing.T) {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
 		if !secretCreated(rr) {
-			t.Errorf("the certificate secret should be written:\n%+v", rr.calls)
+			t.Errorf("the certificate secret should be written:\n%+v", capCalls(rr))
 		}
 	})
 }

@@ -233,7 +233,7 @@ func TestValidateReportsEveryFailureInOneRun(t *testing.T) {
 	// A refused permission is the first failure. Under the old flow it would have
 	// returned there; the property under test is that the run CONTINUES and still
 	// reports the sections after it.
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, loadK8s(t), nil, buf)
 	c.Tally = &output.Tally{}
@@ -292,7 +292,7 @@ func TestStorageRows(t *testing.T) {
 	t.Run("suitable configured class reports OK", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "fast"
-		rr := &recRunner{outQueue: [][]byte{[]byte("WaitForFirstConsumer\n"), []byte("true\n")}}
+		rr := fakeFrom(replies{outQueue: [][]byte{[]byte("WaitForFirstConsumer\n"), []byte("true\n")}})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -300,14 +300,14 @@ func TestStorageRows(t *testing.T) {
 			t.Fatalf("storageRows = %+v, want one OK row", rep.broker)
 		}
 		// Configured class -> no default-resolution query; just the two attribute reads.
-		if len(rr.calls) != 2 {
-			t.Fatalf("made %d calls, want 2 attribute reads", len(rr.calls))
+		if len(rr.Calls()) != 2 {
+			t.Fatalf("made %d calls, want 2 attribute reads", len(rr.Calls()))
 		}
 	})
 	t.Run("unsuitable binding/expansion fails", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "slow"
-		rr := &recRunner{outQueue: [][]byte{[]byte("Immediate\n"), []byte("false\n")}}
+		rr := fakeFrom(replies{outQueue: [][]byte{[]byte("Immediate\n"), []byte("false\n")}})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -318,7 +318,7 @@ func TestStorageRows(t *testing.T) {
 	t.Run("missing fields report as <none> and fail", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "x"
-		rr := &recRunner{outQueue: [][]byte{[]byte("<none>\n"), []byte("<none>\n")}}
+		rr := fakeFrom(replies{outQueue: [][]byte{[]byte("<none>\n"), []byte("<none>\n")}})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -332,7 +332,7 @@ func TestStorageRows(t *testing.T) {
 	// provenance, not in what an operator reads).
 	t.Run("no default and none configured names the fix, not the bash script", func(t *testing.T) {
 		cfg := haCfg() // no Storage.Class, no default StorageClass on the cluster
-		rr := &recRunner{out: []byte("")}
+		rr := fakeFrom(replies{out: []byte("")})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -346,7 +346,7 @@ func TestStorageRows(t *testing.T) {
 	})
 	t.Run("default-resolution query fails", func(t *testing.T) {
 		cfg := haCfg() // no Storage.Class -> resolves the cluster default
-		rr := &recRunner{outErr: errFake}
+		rr := fakeFrom(replies{outErr: errFake})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -355,14 +355,14 @@ func TestStorageRows(t *testing.T) {
 			t.Fatalf("storageRows = %+v, want it to wrap \"resolving default StorageClass\"", rep.broker)
 		}
 		// The query, then the one permission question that tells a refusal from a fault.
-		if len(rr.calls) != 2 || !isCanI(rr.calls[1].args) {
-			t.Errorf("storageRows should stop at the failing default-resolution query and its probe; got %+v", rr.calls)
+		if len(rr.Calls()) != 2 || !isCanI(argsOf(rr.Calls()[1])) {
+			t.Errorf("storageRows should stop at the failing default-resolution query and its probe; got %+v", rr.Calls())
 		}
 	})
 	t.Run("first attribute read fails", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "fast"
-		rr := &recRunner{outErr: errFake}
+		rr := fakeFrom(replies{outErr: errFake})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -370,8 +370,8 @@ func TestStorageRows(t *testing.T) {
 			!strings.Contains(rep.broker[0].Value, `reading StorageClass "fast"`) {
 			t.Fatalf(`storageRows = %+v, want it to wrap reading StorageClass "fast"`, rep.broker)
 		}
-		if len(rr.calls) != 2 || !isCanI(rr.calls[1].args) {
-			t.Errorf("storageRows should stop at the first failing column read and its probe; got %+v", rr.calls)
+		if len(rr.Calls()) != 2 || !isCanI(argsOf(rr.Calls()[1])) {
+			t.Errorf("storageRows should stop at the first failing column read and its probe; got %+v", rr.Calls())
 		}
 	})
 	// The other real, reachable half of the two-read sequence: volumeBindingMode
@@ -380,10 +380,10 @@ func TestStorageRows(t *testing.T) {
 	t.Run("second attribute read fails after the first succeeds", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "fast"
-		rr := &recRunner{
+		rr := fakeFrom(replies{
 			outQueue:    [][]byte{[]byte("WaitForFirstConsumer\n")},
 			outErrQueue: []error{nil, errFake},
-		}
+		})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -391,8 +391,8 @@ func TestStorageRows(t *testing.T) {
 			!strings.Contains(rep.broker[0].Value, `reading StorageClass "fast"`) {
 			t.Fatalf(`storageRows = %+v, want it to wrap reading StorageClass "fast"`, rep.broker)
 		}
-		if len(rr.calls) != 3 || !isCanI(rr.calls[2].args) {
-			t.Errorf("storageRows should have attempted both attribute reads, then the probe; got %+v", rr.calls)
+		if len(rr.Calls()) != 3 || !isCanI(argsOf(rr.Calls()[2])) {
+			t.Errorf("storageRows should have attempted both attribute reads, then the probe; got %+v", rr.Calls())
 		}
 	})
 	// StorageClasses are cluster-scoped, so a namespace-scoped identity may not read them.
@@ -407,7 +407,7 @@ func TestStorageRows(t *testing.T) {
 		} {
 			cfg := haCfg()
 			cfg.K8s.Storage.Class = tc.class
-			rr := &recRunner{outErr: errFake, canIByResource: map[string]string{"storageclasses": "no"}}
+			rr := fakeFrom(replies{outErr: errFake, canIByResource: map[string]string{"storageclasses": "no"}})
 			c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 			rep := &checkReport{}
 			c.storageRows(context.Background(), rep)
@@ -424,7 +424,7 @@ func TestStorageRows(t *testing.T) {
 	t.Run("an unanswered permission question keeps the failure", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "fast"
-		rr := &recRunner{outErr: errFake, canIErr: errFake}
+		rr := fakeFrom(replies{outErr: errFake, canIErr: errFake})
 		c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -434,7 +434,7 @@ func TestStorageRows(t *testing.T) {
 	})
 	// More than one default is the read WORKING and finding a problem no grant fixes.
 	t.Run("more than one default is a verdict, never skipped", func(t *testing.T) {
-		rr := &recRunner{out: []byte("a b\n"), canIByResource: map[string]string{"storageclasses": "no"}}
+		rr := fakeFrom(replies{out: []byte("a b\n"), canIByResource: map[string]string{"storageclasses": "no"}})
 		c := NewCluster(rr, haCfg(), nil, &bytes.Buffer{})
 		rep := &checkReport{}
 		c.storageRows(context.Background(), rep)
@@ -442,8 +442,8 @@ func TestStorageRows(t *testing.T) {
 			!strings.Contains(rep.broker[0].Value, "multiple default StorageClasses found (a, b)") {
 			t.Fatalf("storageRows = %+v, want the multiple-defaults FAIL", rep.broker)
 		}
-		for _, call := range rr.calls {
-			if isCanI(call.args) {
+		for _, call := range rr.Calls() {
+			if isCanI(argsOf(call)) {
 				t.Errorf("a verdict needs no permission question: %+v", call)
 			}
 		}
@@ -459,11 +459,11 @@ func TestValidatePassesWhenTheStorageClassCannotBeRead(t *testing.T) {
 	cfg.K8s.Storage.CustomVolumeMount = nil
 	// Reachable's `version` read, the cluster-wide operator list (empty: none installed),
 	// then the StorageClass read the cluster refuses. `auth can-i` bypasses both queues.
-	rr := &recRunner{
+	rr := fakeFrom(replies{
 		outQueue:       [][]byte{nil, []byte(`{"items":[]}`)},
 		outErrQueue:    []error{nil, nil, errFake},
 		canIByResource: map[string]string{"storageclasses": "no"},
-	}
+	})
 	buf := &bytes.Buffer{}
 	if err := NewCluster(rr, cfg, nil, buf).Validate(context.Background()); err != nil {
 		t.Fatalf("Validate = %v, want nil: a StorageClass nobody may read is not a failure\n%s", err, buf)
@@ -477,10 +477,10 @@ func TestValidatePassesWhenTheStorageClassCannotBeRead(t *testing.T) {
 // broker's permission row nor its StorageClass, so it makes neither check -- an identity that
 // manages only the operator would otherwise trip reads it may not make, for rows it never sees.
 func TestOperatorValidateAsksNothingAboutTheBroker(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	_ = NewCluster(rr, loadK8s(t), nil, &bytes.Buffer{}).ValidateOperator(context.Background())
-	for _, call := range rr.calls {
-		argv := strings.Join(call.args, " ")
+	for _, call := range rr.Calls() {
+		argv := strings.Join(argsOf(call), " ")
 		if strings.Contains(argv, brokerResource) || strings.HasPrefix(argv, "get sc") {
 			t.Errorf("operator validate made a broker-only check: %s", argv)
 		}
@@ -769,7 +769,7 @@ func TestValidateReportsTheDerivedImagePullSecretName(t *testing.T) {
 //
 // It drives a recording runner rather than runner.Echo on purpose: the Echo path short-
 // circuits every cluster-backed row to "skipped (preview)" before storageRows is reached,
-// so a preview cannot see this either way. recRunner answers the class lookup with nothing,
+// so a preview cannot see this either way. The default replies answer the class lookup with nothing,
 // which is precisely the no-default-StorageClass cluster the bug bit on.
 func TestValidateSkipsTheStorageClassWhenEveryNodeIsCustomMounted(t *testing.T) {
 	cfg := loadK8s(t)
@@ -779,7 +779,7 @@ func TestValidateSkipsTheStorageClassWhenEveryNodeIsCustomMounted(t *testing.T) 
 	}
 
 	buf := &bytes.Buffer{}
-	c := NewCluster(&recRunner{}, cfg, nil, buf)
+	c := NewCluster(fakeFrom(replies{}), cfg, nil, buf)
 	// Validate may still return an error -- with no cluster behind it the operator rows
 	// fail -- but the STORAGE CLASS must not be one of the failures.
 	_ = c.Validate(context.Background())
@@ -823,7 +823,7 @@ func TestValidateStillChecksTheClassWhenOnlySomeNodesAreMounted(t *testing.T) {
 // the other report. Counting the calls is the only way to hold it -- both readers return
 // correct answers either way, so nothing else would notice the second fetch.
 func TestValidateReadsDeploymentsOnce(t *testing.T) {
-	r := &recRunner{}
+	r := fakeFrom(replies{})
 	buf := &bytes.Buffer{}
 	c := NewCluster(r, loadK8s(t), nil, buf)
 	// The VERDICT is deliberately ignored. Against a fake that answers nothing, some
@@ -833,8 +833,8 @@ func TestValidateReadsDeploymentsOnce(t *testing.T) {
 	_ = c.Validate(context.Background())
 
 	n := 0
-	for _, call := range r.calls {
-		argv := strings.Join(call.args, " ")
+	for _, call := range r.Calls() {
+		argv := strings.Join(argsOf(call), " ")
 		if strings.Contains(argv, "get deployment") && strings.Contains(argv, "--all-namespaces") {
 			n++
 		}
@@ -875,7 +875,7 @@ func TestValidateUnderADeniedClusterWideListReadsTheOperatorNamespace(t *testing
 			}
 			// Reachable's `version` read comes first, then the refused list, then the by-name
 			// read; `auth can-i` bypasses both queues.
-			rr := &recRunner{outQueue: [][]byte{nil, nil, named}, outErrQueue: []error{nil, errListDenied, nil}}
+			rr := fakeFrom(replies{outQueue: [][]byte{nil, nil, named}, outErrQueue: []error{nil, errListDenied, nil}})
 			c := NewCluster(rr, cfg, nil, &bytes.Buffer{})
 			rep := &checkReport{}
 			c.verifyRows(context.Background(), rep, scopeAll)
@@ -901,8 +901,8 @@ func TestValidateUnderADeniedClusterWideListReadsTheOperatorNamespace(t *testing
 				t.Errorf("running-version row present = %v, want %v: it reads the same Deployment", versionRow, tc.installed)
 			}
 			reads := 0
-			for _, call := range rr.calls {
-				if strings.HasPrefix(strings.Join(call.args, " "), "get deployment ") {
+			for _, call := range rr.Calls() {
+				if strings.HasPrefix(strings.Join(argsOf(call), " "), "get deployment ") {
 					reads++
 				}
 			}
@@ -999,7 +999,7 @@ func TestOperatorInstallVerdict(t *testing.T) {
 			cfg.K8s.Namespace = "solace"
 			cfg.K8s.Operator.WatchNamespaces = tc.cfgWatch
 			cfg.K8s.Operator.WatchBrokerNamespace = tc.brokerNs
-			c := NewCluster(&recRunner{}, cfg, nil, &bytes.Buffer{})
+			c := NewCluster(fakeFrom(replies{}), cfg, nil, &bytes.Buffer{})
 			row := c.operatorInstallRow(opNS, tc.dep, tc.onlyNS, tc.depErr)
 			if row.Key != installKey {
 				t.Errorf("key = %q, want %q", row.Key, installKey)
@@ -1137,7 +1137,7 @@ func TestOperatorRowsCompareTheRunningVersionWithTheConfiguredOne(t *testing.T) 
 				dep.Spec.Template.Spec.Containers = []containerSpec{{Image: tc.image}}
 			}
 			rep := &checkReport{}
-			c := NewCluster(&recRunner{}, cfg, nil, &bytes.Buffer{})
+			c := NewCluster(fakeFrom(replies{}), cfg, nil, &bytes.Buffer{})
 			c.operatorRows(context.Background(), rep, dep, "", nil)
 
 			var version *checkRow

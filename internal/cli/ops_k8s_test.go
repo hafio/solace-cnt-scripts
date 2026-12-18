@@ -11,18 +11,19 @@ import (
 
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/config"
 	"solace/internal/engine"
 	"solace/internal/k8s"
 )
 
-// ops_k8s_test.go drives the Kubernetes handlers of ops_k8s.go directly, over opRunner
+// ops_k8s_test.go drives the Kubernetes handlers of ops_k8s.go directly, over opFake
 // (cli_test.go) rather than runner.Echo, for the branches the echo seam cannot reach: every
 // confirmation gate in each of its outcomes, every refusal that has to land BEFORE anything
 // is issued, and the failures a real cluster hands back mid-operation. Echo answers every
 // read with nothing and never fails, so it can show which argv a command would issue but not
-// that a refused or failed step stopped the ones after it. opRunner records every call and
+// that a refused or failed step stopped the ones after it. The opFake records every call and
 // can fail one on demand, which is what those properties are asserted against.
 
 // opsK8sRun runs fn with stdout and stderr both captured. Every direct-call test below
@@ -40,9 +41,9 @@ func opsK8sRun(t *testing.T, fn func() error) (stdout, stderr string, err error)
 // recorded calls addressed: "pb" is the primary then the backup, "pbm" the whole group and
 // "" no pod at all. Every fixture here names its broker dev-broker, so a pod is
 // dev-broker-pubsubplus-<p|b|m>-0.
-func opsK8sPods(rr *opRunner) string {
+func opsK8sPods(rr *runnertest.Fake) string {
 	seen := ""
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		for _, letter := range []string{"p", "b", "m"} {
 			if opArgvMatch(c, "dev-broker-pubsubplus-"+letter+"-0") && !strings.Contains(seen, letter) {
 				seen += letter
@@ -152,14 +153,14 @@ func TestOpsK8sDeployRefusesAnUnreadableCertificateBeforeAnyChange(t *testing.T)
 	if err := os.Remove(cfg.TLS.Cert); err != nil {
 		t.Fatalf("remove the certificate: %v", err)
 	}
-	rr := &opRunner{output: k8sDeployAllOutputHook}
+	rr := opFake(ops{output: k8sDeployAllOutputHook})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 	_, _, err := opsK8sRun(t, func() error { return opK8sDeploy(a) })
 	if err == nil || !strings.Contains(err.Error(), "read tls.cert") || !strings.Contains(err.Error(), cfg.TLS.Cert) {
 		t.Fatalf("opK8sDeploy err = %v, want the unreadable certificate named", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may reach the cluster once the certificate cannot be read:\n%s", rr.dump())
+	if len(opCalls(rr)) != 0 {
+		t.Errorf("nothing may reach the cluster once the certificate cannot be read:\n%s", dumpCalls(rr))
 	}
 }
 
@@ -173,7 +174,7 @@ func TestOpsK8sDeployReadBackFailureStopsBeforeACertificateRestart(t *testing.T)
 	cfg := writeK8sTLSEnv(t, "true")
 	stale := strings.Repeat("0", 64)
 	cause := errors.New("injected read-back failure")
-	rr := &opRunner{
+	rr := opFake(ops{
 		output: func(c opCall) []byte {
 			switch {
 			case opArgvMatch(c, "jsonpath={.metadata.name}"):
@@ -184,12 +185,12 @@ func TestOpsK8sDeployReadBackFailureStopsBeforeACertificateRestart(t *testing.T)
 			return k8sDeployAllOutputHook(c)
 		},
 		fail: func(c opCall) error {
-			if c.method == "Output" && opArgvMatch(c, "pubsubpluseventbrokers") && opArgvMatch(c, "json") {
+			if viaOutput(c.call) && opArgvMatch(c, "pubsubpluseventbrokers") && opArgvMatch(c, "json") {
 				return cause
 			}
 			return nil
 		},
-	}
+	})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, restart: true}
 	_, _, err := opsK8sRun(t, func() error { return opK8sDeploy(a) })
 	if !errors.Is(err, cause) {
@@ -200,10 +201,10 @@ func TestOpsK8sDeployReadBackFailureStopsBeforeACertificateRestart(t *testing.T)
 			t.Errorf("err = %q, want it to say %q", err, want)
 		}
 	}
-	if got := rr.callCount("apply"); got != 3 {
-		t.Errorf("%d apply call(s), want 3 (namespace, Secrets, CR): the failure is the read-back, not an apply:\n%s", got, rr.dump())
+	if got := callCount(rr, "apply"); got != 3 {
+		t.Errorf("%d apply call(s), want 3 (namespace, Secrets, CR): the failure is the read-back, not an apply:\n%s", got, dumpCalls(rr))
 	}
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		if isGetPod(c) || isDeletePod(c) {
 			t.Errorf("a deploy whose read-back failed went on to consider a certificate restart: %v", c.args)
 		}
@@ -232,7 +233,7 @@ func TestOpsK8sConfigureLeavesRefuseOppositeDirections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			reads := 0
 			a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, Interactive: func() bool { return true },
 				PromptIn: exportconfigReadCounter{Reader: strings.NewReader("yes\n"), n: &reads}}
@@ -241,8 +242,8 @@ func TestOpsK8sConfigureLeavesRefuseOppositeDirections(t *testing.T) {
 			if err == nil || exitcode.Code(err) != exitcode.Usage || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v (exit %d), want a usage refusal naming %q", err, exitcode.Code(err), tc.want)
 			}
-			if len(rr.calls) != 0 || reads != 0 {
-				t.Errorf("a contradictory request must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(rr.calls), reads, rr.dump())
+			if len(opCalls(rr)) != 0 || reads != 0 {
+				t.Errorf("a contradictory request must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(opCalls(rr)), reads, dumpCalls(rr))
 			}
 		})
 	}
@@ -288,7 +289,7 @@ func TestOpsK8sABadPodIsRefusedBeforeAnythingRuns(t *testing.T) {
 			diag := filepath.Join(t.TempDir(), "diag")
 			cfg := tc.cfg(t)
 			cfg.Broker.HostDiagnosticDir = diag
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			reads := 0
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, pod: "bogus", Interactive: func() bool { return true },
 				PromptIn: exportconfigReadCounter{Reader: strings.NewReader("yes\n"), n: &reads}}
@@ -297,8 +298,8 @@ func TestOpsK8sABadPodIsRefusedBeforeAnythingRuns(t *testing.T) {
 			if err == nil || exitcode.Code(err) != exitcode.Usage || !strings.Contains(err.Error(), `invalid node role "bogus"`) {
 				t.Fatalf("err = %v (exit %d), want a usage error naming the bad role", err, exitcode.Code(err))
 			}
-			if len(rr.calls) != 0 || reads != 0 {
-				t.Errorf("a refused --pod must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(rr.calls), reads, rr.dump())
+			if len(opCalls(rr)) != 0 || reads != 0 {
+				t.Errorf("a refused --pod must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(opCalls(rr)), reads, dumpCalls(rr))
 			}
 			if _, statErr := os.Stat(diag); !errors.Is(statErr, os.ErrNotExist) {
 				t.Errorf("the diagnostics directory was created for a refused request: %v", statErr)
@@ -394,20 +395,20 @@ func TestOpsK8sRemoveServerCertsConfirmsThenSpansTheGroup(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, flagRemove: true, kubeContext: "prod-cluster"}
 			tc.set(a)
 			_, errOut, err := opsK8sRun(t, func() error { return opK8sConfigServerCerts(a) })
 			opsK8sCheckGate(t, err, tc.stderr)
 			if got := opsK8sPods(rr); got != tc.wantPods {
-				t.Errorf("the removal reached pods %q, want %q:\n%s", got, tc.wantPods, rr.dump())
+				t.Errorf("the removal reached pods %q, want %q:\n%s", got, tc.wantPods, dumpCalls(rr))
 			}
 			removals := 0
-			for _, c := range rr.calls {
-				if c.method == "RunInput" {
+			for _, c := range opCalls(rr) {
+				if viaRunInput(c.call) {
 					t.Errorf("--remove is CLI-only and must not rewrite a Secret, but applied one: %+v", c)
 				}
-				if c.method == "OutputInput" && strings.Contains(c.stdin, "no ssl server-certificate") {
+				if viaOutputInput(c.call) && strings.Contains(c.stdin, "no ssl server-certificate") {
 					removals++
 				}
 			}
@@ -439,7 +440,7 @@ func TestOpsK8sDomainCertsResolveBeforeAnythingIsAskedOrIssued(t *testing.T) {
 		t.Run("an unreadable dir refuses "+name, func(t *testing.T) {
 			cfg := writeK8sDeployAllEnv(t, "false")
 			cfg.Broker.DomainCerts.Dirs = []config.CertDir{{Path: missing}}
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			reads := 0
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, flagRemove: remove, Interactive: func() bool { return true },
 				PromptIn: exportconfigReadCounter{Reader: strings.NewReader("y\n"), n: &reads}}
@@ -447,8 +448,8 @@ func TestOpsK8sDomainCertsResolveBeforeAnythingIsAskedOrIssued(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "broker.domainCerts.dirs[0]") || !strings.Contains(err.Error(), missing) {
 				t.Fatalf("opK8sConfigDomainCerts err = %v, want the unreadable directory named", err)
 			}
-			if len(rr.calls) != 0 || reads != 0 {
-				t.Errorf("an unresolvable set must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(rr.calls), reads, rr.dump())
+			if len(opCalls(rr)) != 0 || reads != 0 {
+				t.Errorf("an unresolvable set must act and ask nothing: %d call(s), %d prompt read(s):\n%s", len(opCalls(rr)), reads, dumpCalls(rr))
 			}
 		})
 	}
@@ -483,22 +484,22 @@ func TestOpsK8sRemoveDomainCertsConfirmsAndTargetsOneNode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeK8sDeployAllEnv(t, "true")
 			cfg.Broker.DomainCerts.Files = map[string]string{"myca": "/opt/solace/certs/myca.pem"}
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, flagRemove: true}
 			tc.set(a)
 			_, errOut, err := opsK8sRun(t, func() error { return opK8sConfigDomainCerts(a) })
 			opsK8sCheckGate(t, err, tc.stderr)
 			if got := opsK8sPods(rr); got != tc.wantPods {
-				t.Errorf("the removal reached pods %q, want %q:\n%s", got, tc.wantPods, rr.dump())
+				t.Errorf("the removal reached pods %q, want %q:\n%s", got, tc.wantPods, dumpCalls(rr))
 			}
 			removals := 0
-			for _, c := range rr.calls {
-				if c.method == "OutputInput" && strings.Contains(c.stdin, "no ssl domain-certificate-authority myca\n") {
+			for _, c := range opCalls(rr) {
+				if viaOutputInput(c.call) && strings.Contains(c.stdin, "no ssl domain-certificate-authority myca\n") {
 					removals++
 				}
 			}
 			if removals != len(tc.wantPods) {
-				t.Errorf("%d removal script(s) for CA myca ran, want %d:\n%s", removals, len(tc.wantPods), rr.dump())
+				t.Errorf("%d removal script(s) for CA myca ran, want %d:\n%s", removals, len(tc.wantPods), dumpCalls(rr))
 			}
 			if tc.stderr != "" && !opsK8sIsGate(tc.stderr) && !strings.Contains(errOut, tc.stderr) {
 				t.Errorf("stderr = %q, want it to carry %q", errOut, tc.stderr)
@@ -542,26 +543,26 @@ func TestOpsK8sProductKeysGoToTheLicensedNodesOnly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, flagRemove: tc.remove}
 			a.Cfg.Broker.ProductKeys = []string{"KEY-ONE", "KEY-TWO"}
 			tc.set(a)
 			_, errOut, err := opsK8sRun(t, func() error { return opK8sConfigProductKeys(a) })
 			opsK8sCheckGate(t, err, tc.stderr)
 			if got := opsK8sPods(rr); got != tc.wantPods {
-				t.Errorf("the keys reached pods %q, want %q:\n%s", got, tc.wantPods, rr.dump())
+				t.Errorf("the keys reached pods %q, want %q:\n%s", got, tc.wantPods, dumpCalls(rr))
 			}
 			scripts := 0
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				if opArgvMatch(c, "KEY-ONE") || opArgvMatch(c, "KEY-TWO") {
 					t.Errorf("a product key reached an argv, where it would be logged and echoed: %v", c.args)
 				}
-				if c.method == "OutputInput" && strings.Contains(c.stdin, tc.script) {
+				if viaOutputInput(c.call) && strings.Contains(c.stdin, tc.script) {
 					scripts++
 				}
 			}
 			if scripts != len(tc.wantPods) {
-				t.Errorf("%d script(s) carried the expected lines, want one per licensed node (%d):\n%s", scripts, len(tc.wantPods), rr.dump())
+				t.Errorf("%d script(s) carried the expected lines, want one per licensed node (%d):\n%s", scripts, len(tc.wantPods), dumpCalls(rr))
 			}
 			if tc.stderr != "" && !opsK8sIsGate(tc.stderr) && !strings.Contains(errOut, tc.stderr) {
 				t.Errorf("stderr = %q, want it to carry %q", errOut, tc.stderr)
@@ -583,15 +584,15 @@ func TestOpsK8sProductKeysRefuseALineBreakingKeyBeforeUploading(t *testing.T) {
 			name = "--remove"
 		}
 		t.Run(name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, flagRemove: remove, noPrompt: true}
 			a.Cfg.Broker.ProductKeys = []string{"KEY-ONE", "KEY-TWO\nadmin\nno product-key KEY-ONE"}
 			_, _, err := opsK8sRun(t, func() error { return opK8sConfigProductKeys(a) })
 			if err == nil || !strings.Contains(err.Error(), "control character") {
 				t.Fatalf("opK8sConfigProductKeys err = %v, want the line-breaking key refused", err)
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("a refused key must not reach any node:\n%s", rr.dump())
+			if len(opCalls(rr)) != 0 {
+				t.Errorf("a refused key must not reach any node:\n%s", dumpCalls(rr))
 			}
 		})
 	}
@@ -643,12 +644,12 @@ func TestOpsK8sHardeningLeavesAskOnlyBeforeDisturbingClients(t *testing.T) {
 	for _, lf := range leaves {
 		for _, sc := range scenarios {
 			t.Run(lf.name+"/"+sc.name, func(t *testing.T) {
-				rr := &opRunner{output: func(c opCall) []byte {
-					if c.method == "Output" && opArgvMatch(c, ".show-vpn.cli") {
+				rr := opFake(ops{output: func(c opCall) []byte {
+					if viaOutput(c.call) && opArgvMatch(c, ".show-vpn.cli") {
 						return []byte(vpns)
 					}
 					return nil
-				}}
+				}})
 				a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, flagEnable: sc.enable}
 				sc.set(a)
 				_, errOut, err := opsK8sRun(t, func() error { return lf.op(a) })
@@ -663,19 +664,19 @@ func TestOpsK8sHardeningLeavesAskOnlyBeforeDisturbingClients(t *testing.T) {
 					ran, other = lf.upName, lf.downName
 				}
 				body, found := "", false
-				for _, c := range rr.calls {
-					if c.method == "OutputInput" && opArgvMatch(c, "solace-util-cli-"+ran) {
+				for _, c := range opCalls(rr) {
+					if viaOutputInput(c.call) && opArgvMatch(c, "solace-util-cli-"+ran) {
 						body, found = c.stdin, true
 					}
 				}
 				if found != sc.shouldRun {
-					t.Fatalf("script %q ran = %v, want %v:\n%s", ran, found, sc.shouldRun, rr.dump())
+					t.Fatalf("script %q ran = %v, want %v:\n%s", ran, found, sc.shouldRun, dumpCalls(rr))
 				}
-				if rr.hasCall("solace-util-cli-" + other) {
-					t.Errorf("the script for the opposite direction (%q) ran:\n%s", other, rr.dump())
+				if hasCall(rr, "solace-util-cli-"+other) {
+					t.Errorf("the script for the opposite direction (%q) ran:\n%s", other, dumpCalls(rr))
 				}
-				if !sc.shouldRun && len(rr.calls) != 0 {
-					t.Errorf("a shutdown that was not confirmed must reach no node:\n%s", rr.dump())
+				if !sc.shouldRun && len(opCalls(rr)) != 0 {
+					t.Errorf("a shutdown that was not confirmed must reach no node:\n%s", dumpCalls(rr))
 				}
 				if found {
 					for _, want := range lf.scriptHas {
@@ -724,19 +725,19 @@ func TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed(t *testing.T) {
 			diag := filepath.Join(t.TempDir(), "diag")
 			cfg := writeK8sDeployAllEnv(t, "true")
 			cfg.Broker.HostDiagnosticDir = diag
-			rr := &opRunner{output: func(c opCall) []byte {
-				if c.method == "Output" && opArgvMatch(c, "hostname") {
+			rr := opFake(ops{output: func(c opCall) []byte {
+				if viaOutput(c.call) && opArgvMatch(c, "hostname") {
 					return []byte("pod-host\n")
 				}
 				return nil
-			}}
+			}})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, pod: tc.pod, days: 3, encrypt: tc.encrypt}
 			_, errOut, err := opsK8sRun(t, func() error { return opK8sVerifyDiagnostics(a) })
 			if err != nil {
 				t.Fatalf("gather-diagnostics err = %v, want nil", err)
 			}
 			if got := opsK8sPods(rr); got != tc.wantPods {
-				t.Errorf("diagnostics were gathered from pods %q, want %q:\n%s", got, tc.wantPods, rr.dump())
+				t.Errorf("diagnostics were gathered from pods %q, want %q:\n%s", got, tc.wantPods, dumpCalls(rr))
 			}
 			if fi, statErr := os.Stat(diag); statErr != nil || !fi.IsDir() {
 				t.Errorf("the diagnostics directory %s was not created: %v", diag, statErr)
@@ -746,11 +747,11 @@ func TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed(t *testing.T) {
 				wantGather = "gather-diagnostics days-of-history 3\n"
 			}
 			gathers, downloads := 0, 0
-			for _, c := range rr.calls {
-				if c.method == "RunInput" && strings.Contains(c.stdin, wantGather) {
+			for _, c := range opCalls(rr) {
+				if viaRunInput(c.call) && strings.Contains(c.stdin, wantGather) {
 					gathers++
 				}
-				if c.method == "Run" && len(c.args) > 0 && c.args[0] == "cp" &&
+				if viaRun(c.call) && len(c.args) > 0 && c.args[0] == "cp" &&
 					strings.HasPrefix(c.args[len(c.args)-1], filepath.Join(diag, "gather-configs-pod-host-")) &&
 					strings.HasSuffix(c.args[len(c.args)-1], ".tgz") {
 					downloads++
@@ -758,7 +759,7 @@ func TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed(t *testing.T) {
 			}
 			if want := len(tc.wantPods); gathers != want || downloads != want {
 				t.Errorf("%d gather script(s) and %d download(s), want %d of each (--days 3, into %s):\n%s",
-					gathers, downloads, want, diag, rr.dump())
+					gathers, downloads, want, diag, dumpCalls(rr))
 			}
 			if !strings.Contains(errOut, "Diagnostics written to "+diag) {
 				t.Errorf("stderr = %q, want it to say where the diagnostics were written", errOut)
@@ -779,29 +780,29 @@ func TestOpsK8sGatherDiagnosticsCoversEveryNodeOrTheOneNamed(t *testing.T) {
 // TestBrokerReportShowsARefusedSection pins that.)
 func TestOpsK8sStatusBrokerStopsAtTheFirstFailedRead(t *testing.T) {
 	t.Run("an unreadable broker resource ends the report before any other read", func(t *testing.T) {
-		rr := &opRunner{fail: opFailOn("pubsubpluseventbrokers")}
+		rr := opFake(ops{fail: opFailOn("pubsubpluseventbrokers")})
 		a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr}
 		_, _, err := opsK8sRun(t, func() error { return opK8sStatusBroker(a, config.Primary) })
 		if err == nil || !strings.Contains(err.Error(), `reading the broker resource in namespace "solace"`) {
 			t.Fatalf("opK8sStatusBroker err = %v, want the failed broker read named with its namespace", err)
 		}
-		if len(rr.calls) != 1 {
-			t.Errorf("the report went on after its first read failed:\n%s", rr.dump())
+		if len(opCalls(rr)) != 1 {
+			t.Errorf("the report went on after its first read failed:\n%s", dumpCalls(rr))
 		}
 	})
 	t.Run("--detail does not describe the load balancer after the pod's description failed", func(t *testing.T) {
-		rr := &opRunner{fail: opFailOn("describe")}
+		rr := opFake(ops{fail: opFailOn("describe")})
 		a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, detail: true}
 		_, _, err := opsK8sRun(t, func() error { return opK8sStatusBroker(a, config.Backup) })
 		if err == nil || !strings.Contains(err.Error(), `injected failure for "describe"`) {
 			t.Fatalf("opK8sStatusBroker err = %v, want the failed description", err)
 		}
-		last := rr.calls[len(rr.calls)-1]
+		last := opCalls(rr)[len(opCalls(rr))-1]
 		if got := strings.Join(last.args, " "); got != "describe pod -n solace dev-broker-pubsubplus-b-0" {
 			t.Errorf("the last call = %q, want the failed description of the backup pod", got)
 		}
-		if n := rr.callCount("describe"); n != 1 {
-			t.Errorf("%d describe call(s), want only the one that failed:\n%s", n, rr.dump())
+		if n := callCount(rr, "describe"); n != 1 {
+			t.Errorf("%d describe call(s), want only the one that failed:\n%s", n, dumpCalls(rr))
 		}
 	})
 }
@@ -840,14 +841,15 @@ func TestOpsK8sLogsPreviousIsSetByTheKubernetesHandler(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: writeK8sDeployAllEnv(t, "true"), Platform: config.K8s, Runner: rr, tail: "20", previous: tc.previous}
 			_, _, err := opsK8sRun(t, func() error { return opK8sLogs(a, config.Backup) })
 			if err != nil {
 				t.Fatalf("opK8sLogs err = %v, want nil", err)
 			}
-			if len(rr.calls) != 1 || rr.calls[0].method != "Run" || rr.calls[0].name != "kubectl" || !slices.Equal(rr.calls[0].args, tc.want) {
-				t.Errorf("calls = \n%s\nwant one kubectl run with %q", rr.dump(), tc.want)
+			if calls := opCalls(rr); len(calls) != 1 || !viaRun(calls[0].call) || calls[0].name != "kubectl" ||
+				!slices.Equal(calls[0].args, tc.want) {
+				t.Errorf("calls = \n%s\nwant one kubectl run with %q", dumpCalls(rr), tc.want)
 			}
 		})
 	}
@@ -860,27 +862,27 @@ func TestOpsK8sLogsPreviousIsSetByTheKubernetesHandler(t *testing.T) {
 // at the controller Deployment in the OPERATOR's namespace rather than the broker's.
 func TestOpsK8sOperatorLogsRefusesAnUnparseableSince(t *testing.T) {
 	t.Run("an unparseable --since is refused before anything runs", func(t *testing.T) {
-		rr := &opRunner{}
+		rr := opFake(ops{})
 		a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr, since: "yesterday"}
 		_, _, err := opsK8sRun(t, func() error { return opK8sOperatorLogs(a) })
 		if err == nil || exitcode.Code(err) != exitcode.Usage || !strings.Contains(err.Error(), "--since") {
 			t.Fatalf("opK8sOperatorLogs err = %v (exit %d), want a usage error naming --since", err, exitcode.Code(err))
 		}
-		if len(rr.calls) != 0 {
-			t.Errorf("a refused flag must not reach the cluster:\n%s", rr.dump())
+		if len(opCalls(rr)) != 0 {
+			t.Errorf("a refused flag must not reach the cluster:\n%s", dumpCalls(rr))
 		}
 	})
 	t.Run("a good --since reaches the controller in canonical form", func(t *testing.T) {
 		cfg := writeK8sDeployAllEnv(t, "false")
-		rr := &opRunner{}
+		rr := opFake(ops{})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, since: "5m", tail: "10"}
 		_, _, err := opsK8sRun(t, func() error { return opK8sOperatorLogs(a) })
 		if err != nil {
 			t.Fatalf("opK8sOperatorLogs err = %v, want nil", err)
 		}
 		want := []string{"logs", "deployment/pubsubplus-eventbroker-operator", "-n", k8s.OperatorNamespace(cfg), "--tail", "10", "--since", "300s"}
-		if len(rr.calls) != 1 || !slices.Equal(rr.calls[0].args, want) {
-			t.Errorf("calls = \n%s\nwant one kubectl run with %q", rr.dump(), want)
+		if len(opCalls(rr)) != 1 || !slices.Equal(opCalls(rr)[0].args, want) {
+			t.Errorf("calls = \n%s\nwant one kubectl run with %q", dumpCalls(rr), want)
 		}
 	})
 }
@@ -893,7 +895,7 @@ func TestOpsK8sOperatorLogsRefusesAnUnparseableSince(t *testing.T) {
 func TestOpsK8sOperatorStartScalesUpAndWaitsWithoutAsking(t *testing.T) {
 	cfg := writeK8sDeployAllEnv(t, "true")
 	opNS := k8s.OperatorNamespace(cfg)
-	rr := &opRunner{}
+	rr := opFake(ops{})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 	opsK8sUnattended(a)
 	_, errOut, err := opsK8sRun(t, func() error { return opK8sOperatorStart(a) })
@@ -904,11 +906,11 @@ func TestOpsK8sOperatorStartScalesUpAndWaitsWithoutAsking(t *testing.T) {
 		t.Errorf("starting the operator asked or refused:\n%s", errOut)
 	}
 	var got []string
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		got = append(got, strings.Join(c.args, " "))
 	}
 	if len(got) != 3 {
-		t.Fatalf("calls =\n%s\nwant the permission probe, the scale and the rollout wait", rr.dump())
+		t.Fatalf("calls =\n%s\nwant the permission probe, the scale and the rollout wait", dumpCalls(rr))
 	}
 	if want := "auth can-i patch deployments -n " + opNS; got[0] != want {
 		t.Errorf("first call = %q, want the permission probe %q", got[0], want)
@@ -947,13 +949,13 @@ func TestOpsK8sOperatorStopConfirmsBecauseItFreezesEveryNamespace(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeK8sDeployAllEnv(t, "true")
 			opNS := k8s.OperatorNamespace(cfg)
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, kubeContext: "prod-cluster"}
 			tc.set(a)
 			_, errOut, err := opsK8sRun(t, func() error { return opK8sOperatorStop(a) })
 			opsK8sCheckGate(t, err, tc.stderr)
 			var acted []string
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				if !opCanI(c) {
 					acted = append(acted, strings.Join(c.args, " "))
 				}
@@ -962,8 +964,8 @@ func TestOpsK8sOperatorStopConfirmsBecauseItFreezesEveryNamespace(t *testing.T) 
 			switch {
 			case tc.scaled && !slices.Equal(acted, []string{scale}):
 				t.Errorf("acted = %q, want exactly %q and no rollout wait", acted, scale)
-			case !tc.scaled && len(rr.calls) != 0:
-				t.Errorf("a stop that was not confirmed must not reach the cluster:\n%s", rr.dump())
+			case !tc.scaled && len(opCalls(rr)) != 0:
+				t.Errorf("a stop that was not confirmed must not reach the cluster:\n%s", dumpCalls(rr))
 			}
 			if !opsK8sIsGate(tc.stderr) && !strings.Contains(errOut, tc.stderr) {
 				t.Errorf("stderr = %q, want it to carry %q", errOut, tc.stderr)
@@ -987,7 +989,7 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 	const brokers = `{"items":[` +
 		`{"metadata":{"name":"dev-broker","namespace":"solace"}},` +
 		`{"metadata":{"name":"billing","namespace":"team-b"}}]}`
-	setup := func(t *testing.T, listFails bool) (*App, *opRunner) {
+	setup := func(t *testing.T, listFails bool) (*App, *runnertest.Fake) {
 		t.Helper()
 		cfg := writeK8sDeployAllEnv(t, "false")
 		// The running operator watches only this env file's namespace, so OperatorRelease
@@ -996,8 +998,8 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			k8s.OperatorNamespace(cfg) + `"},"spec":{"replicas":1,"template":{"spec":{"containers":[` +
 			`{"image":"solace/pubsubplus-eventbroker-operator:1.4.2",` +
 			`"env":[{"name":"WATCH_NAMESPACE","value":"solace"}]}]}}},"status":{"readyReplicas":1,"replicas":1}}]}`
-		rr := &opRunner{output: func(c opCall) []byte {
-			if c.method != "Output" || len(c.args) < 2 || c.args[0] != "get" {
+		o := ops{output: func(c opCall) []byte {
+			if !viaOutput(c.call) || len(c.args) < 2 || c.args[0] != "get" {
 				return nil
 			}
 			switch c.args[1] {
@@ -1011,26 +1013,27 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 		if listFails {
 			// The read fails, not the permission probe: this is the listing that answers
 			// nothing, which the gate must refuse on its own.
-			rr.fail = func(c opCall) error {
+			o.fail = func(c opCall) error {
 				if !opCanI(c) && opArgvMatch(c, "pubsubpluseventbrokers") {
 					return errors.New("injected listing failure")
 				}
 				return nil
 			}
 		}
+		rr := opFake(o)
 		return &App{Cfg: cfg, Platform: config.K8s, Runner: rr}, rr
 	}
-	crdsDeleted := func(rr *opRunner) bool {
-		for _, c := range rr.calls {
-			if c.method == "RunInput" && strings.Contains(c.stdin, "kind: CustomResourceDefinition") {
+	crdsDeleted := func(rr *runnertest.Fake) bool {
+		for _, c := range opCalls(rr) {
+			if viaRunInput(c.call) && strings.Contains(c.stdin, "kind: CustomResourceDefinition") {
 				return true
 			}
 		}
 		return false
 	}
-	bundleDeleted := func(rr *opRunner) bool {
-		for _, c := range rr.calls {
-			if c.method == "RunInput" && opArgvMatch(c, "delete") && strings.Contains(c.stdin, "kind: Deployment") {
+	bundleDeleted := func(rr *runnertest.Fake) bool {
+		for _, c := range opCalls(rr) {
+			if viaRunInput(c.call) && opArgvMatch(c, "delete") && strings.Contains(c.stdin, "kind: Deployment") {
 				return true
 			}
 		}
@@ -1051,13 +1054,13 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			t.Errorf("the CRD question was asked although a live broker fixes its answer:\n%s", errOut)
 		}
 		if crdsDeleted(rr) {
-			t.Errorf("the CRDs were deleted over live brokers:\n%s", rr.dump())
+			t.Errorf("the CRDs were deleted over live brokers:\n%s", dumpCalls(rr))
 		}
 		if !strings.Contains(err.Error(), "Nothing was deleted: the operator is still installed") {
 			t.Errorf("err = %v, want it to say nothing was deleted", err)
 		}
 		if bundleDeleted(rr) {
-			t.Errorf("--delete-crd was refused before the first delete, so the operator must stay installed:\n%s", rr.dump())
+			t.Errorf("--delete-crd was refused before the first delete, so the operator must stay installed:\n%s", dumpCalls(rr))
 		}
 	})
 	t.Run("without --delete-crd the CRDs are kept and the brokers are named", func(t *testing.T) {
@@ -1073,10 +1076,10 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			}
 		}
 		if crdsDeleted(rr) {
-			t.Errorf("the CRDs were deleted without --delete-crd:\n%s", rr.dump())
+			t.Errorf("the CRDs were deleted without --delete-crd:\n%s", dumpCalls(rr))
 		}
 		if !bundleDeleted(rr) {
-			t.Errorf("the rest of the operator install must still be removed:\n%s", rr.dump())
+			t.Errorf("the rest of the operator install must still be removed:\n%s", dumpCalls(rr))
 		}
 	})
 	t.Run("--delete-crd with an unreadable broker listing still refuses", func(t *testing.T) {
@@ -1088,7 +1091,7 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			t.Fatalf("opK8sOperatorRemove err = %v, want the CRD deletion refused for want of a listing", err)
 		}
 		if crdsDeleted(rr) || bundleDeleted(rr) {
-			t.Errorf("nothing may be deleted without being able to see what the CRDs would take:\n%s", rr.dump())
+			t.Errorf("nothing may be deleted without being able to see what the CRDs would take:\n%s", dumpCalls(rr))
 		}
 		if !strings.Contains(errOut, "could not list the broker resources across the cluster") {
 			t.Errorf("stderr = %q, want the failed pre-check said rather than swallowed", errOut)
@@ -1103,20 +1106,20 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 // namespace is not listed, not offered and not deleted behind a failure.
 func TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete(t *testing.T) {
 	cause := errors.New("injected secret delete failure")
-	rr := &opRunner{fail: func(c opCall) error {
-		if c.method == "Run" && len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "secret" {
+	rr := opFake(ops{fail: func(c opCall) error {
+		if viaRun(c.call) && len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "secret" {
 			return cause
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr, noPrompt: true}
 	_, _, err := opsK8sRun(t, func() error { return opK8sRemoveBroker(a) })
 	if !errors.Is(err, cause) {
 		t.Fatalf("opK8sRemoveBroker err = %v, want the secret-delete failure carried through", err)
 	}
-	last := rr.calls[len(rr.calls)-1]
+	last := opCalls(rr)[len(opCalls(rr))-1]
 	if len(last.args) < 2 || last.args[0] != "delete" || last.args[1] != "secret" {
-		t.Errorf("the last call = %v, want the failed secret delete: nothing may follow it, least of all the namespace question:\n%s", last.args, rr.dump())
+		t.Errorf("the last call = %v, want the failed secret delete: nothing may follow it, least of all the namespace question:\n%s", last.args, dumpCalls(rr))
 	}
 }
 
@@ -1130,13 +1133,13 @@ func TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete(t *testing.T) {
 // removal empties when the identity holds no `delete` on it: asked in the namespace itself,
 // probed, warned about and kept.
 func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
-	newApp := func(t *testing.T) (*App, *opRunner) {
+	newApp := func(t *testing.T) (*App, *runnertest.Fake) {
 		t.Helper()
 		cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
 			"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 			"kubernetes:\n  name: dev-broker\n  namespace: solace\n  updateStrategy: automatedRolling\n"+
 			"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n", config.K8s)
-		rr := &opRunner{
+		rr := opFake(ops{
 			fail: func(c opCall) error {
 				if !opCanI(c) && (opArgvMatch(c, "--all-namespaces") ||
 					(len(c.args) > 1 && c.args[0] == "get" && c.args[1] == "sc")) {
@@ -1158,7 +1161,7 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 				}
 				return nil
 			},
-		}
+		})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 		opsK8sSilenced(a)
 		a.delNS = true // the gate asks for the delete permission only when it may delete
@@ -1178,14 +1181,14 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 			tc.set(a)
 			_, _, err := opsK8sRun(t, func() error { return tc.run(a) })
 			if err != nil {
-				t.Fatalf("%s err = %v, want it to proceed on namespace rights alone:\n%s", tc.name, err, rr.dump())
+				t.Fatalf("%s err = %v, want it to proceed on namespace rights alone:\n%s", tc.name, err, dumpCalls(rr))
 			}
-			for _, c := range rr.calls {
-				if c.method == "RunInput" && strings.Contains(c.stdin, "kind: Namespace") {
-					t.Errorf("%s applied a Namespace it may not patch:\n%s", tc.name, rr.dump())
+			for _, c := range opCalls(rr) {
+				if viaRunInput(c.call) && strings.Contains(c.stdin, "kind: Namespace") {
+					t.Errorf("%s applied a Namespace it may not patch:\n%s", tc.name, dumpCalls(rr))
 				}
 				if len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "namespace" {
-					t.Errorf("%s deleted a namespace it may not delete:\n%s", tc.name, rr.dump())
+					t.Errorf("%s deleted a namespace it may not delete:\n%s", tc.name, dumpCalls(rr))
 				}
 			}
 		})
@@ -1199,21 +1202,21 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 		// is probed before the question: the namespace is kept with a warning, and the
 		// removal -- everything this env file owns is gone -- still succeeds.
 		if err != nil {
-			t.Fatalf("err = %v, want the removal to succeed with the namespace kept:\n%s", err, rr.dump())
+			t.Fatalf("err = %v, want the removal to succeed with the namespace kept:\n%s", err, dumpCalls(rr))
 		}
 		if !strings.Contains(errOut, "not allowed to delete namespaces") {
 			t.Errorf("stderr = %q, want a warning that namespaces may not be deleted", errOut)
 		}
 		var crDeleted, dataDeleted bool
-		for _, c := range rr.calls {
-			crDeleted = crDeleted || (c.method == "RunInput" && opArgvMatch(c, "delete"))
+		for _, c := range opCalls(rr) {
+			crDeleted = crDeleted || (viaRunInput(c.call) && opArgvMatch(c, "delete"))
 			dataDeleted = dataDeleted || (len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "pvc")
 			if len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "namespace" {
-				t.Errorf("a refused namespace delete must stop at its probe:\n%s", rr.dump())
+				t.Errorf("a refused namespace delete must stop at its probe:\n%s", dumpCalls(rr))
 			}
 		}
 		if !crDeleted || !dataDeleted {
-			t.Errorf("the broker and its data must be removed before the namespace step:\n%s", rr.dump())
+			t.Errorf("the broker and its data must be removed before the namespace step:\n%s", dumpCalls(rr))
 		}
 	})
 	t.Run("broker status --all", func(t *testing.T) {
@@ -1231,20 +1234,20 @@ func TestNamespaceScopedIdentityRunsTheBrokerLifecycle(t *testing.T) {
 // resource -- the built-in edit role alone -- is refused with nothing applied, rather than
 // after its Secrets were written.
 func TestOpsK8sDeployRefusesBeforeTheFirstWrite(t *testing.T) {
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		if opCanI(c) && opArgvMatch(c, "pubsubpluseventbrokers") {
 			return []byte("no\n")
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr, noPrompt: true}
 	_, _, err := opsK8sRun(t, func() error { return opK8sDeploy(a) })
 	if err == nil || !strings.Contains(err.Error(), "not allowed to create pubsubpluseventbrokers") {
 		t.Fatalf("opK8sDeploy err = %v, want the refused broker resource named", err)
 	}
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		if !opCanI(c) {
-			t.Errorf("nothing but probes may run before the refusal, got %v:\n%s", c.args, rr.dump())
+			t.Errorf("nothing but probes may run before the refusal, got %v:\n%s", c.args, dumpCalls(rr))
 		}
 	}
 }
@@ -1255,20 +1258,20 @@ func TestOpsK8sDeployRefusesBeforeTheFirstWrite(t *testing.T) {
 // and, with --delete-data, the data are gone and the TLS key and admin password are left
 // behind for a half-removed broker.
 func TestOpsK8sRemoveBrokerRefusesBeforeTheFirstDelete(t *testing.T) {
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		if opCanI(c) && opArgvMatch(c, "secrets") {
 			return []byte("no\n")
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr, noPrompt: true, deleteLayer: true}
 	_, _, err := opsK8sRun(t, func() error { return opK8sRemoveBroker(a) })
 	if err == nil || !strings.Contains(err.Error(), "not allowed to delete secrets") {
 		t.Fatalf("opK8sRemoveBroker err = %v, want the refused Secret delete named", err)
 	}
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		if !opCanI(c) {
-			t.Errorf("nothing but probes may run before the refusal, got %v:\n%s", c.args, rr.dump())
+			t.Errorf("nothing but probes may run before the refusal, got %v:\n%s", c.args, dumpCalls(rr))
 		}
 	}
 }
@@ -1354,10 +1357,10 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeK8sDeployAllEnv(t, "false")
 			cfg.K8s.Namespace = tc.namespace
-			rr := &opRunner{
+			rr := opFake(ops{
 				fail: func(c opCall) error {
 					switch {
-					case tc.listFails && c.method == "Output" && opArgvMatch(c, "go-template="):
+					case tc.listFails && viaOutput(c.call) && opArgvMatch(c, "go-template="):
 						return errors.New("injected listing failure")
 					case tc.deleteFails && len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "namespace":
 						return errors.New("injected delete failure")
@@ -1373,7 +1376,7 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 					}
 					return opNsRead(c, tc.list)
 				},
-			}
+			})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 			tc.set(a)
 			_, errOut, err := opsK8sRun(t, func() error { removeNamespaceIfEmpty(a, k8sCluster(a)); return nil })
@@ -1381,7 +1384,7 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 				t.Fatalf("err = %v: the gate never fails the removal", err)
 			}
 			deleted, probed := false, false
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				if len(c.args) > 1 && c.args[0] == "delete" && c.args[1] == "namespace" {
 					deleted = true
 				}
@@ -1390,13 +1393,13 @@ func TestOpsK8sRemoveNamespaceIfEmptyKeepsTheNamespaceInDoubt(t *testing.T) {
 				}
 			}
 			if deleted != tc.deleted {
-				t.Errorf("namespace deleted = %v, want %v:\n%s", deleted, tc.deleted, rr.dump())
+				t.Errorf("namespace deleted = %v, want %v:\n%s", deleted, tc.deleted, dumpCalls(rr))
 			}
 			if probed != tc.probed {
-				t.Errorf("`delete namespaces` probed = %v, want %v:\n%s", probed, tc.probed, rr.dump())
+				t.Errorf("`delete namespaces` probed = %v, want %v:\n%s", probed, tc.probed, dumpCalls(rr))
 			}
-			if tc.noCalls && len(rr.calls) != 0 {
-				t.Errorf("a namespace the gate keeps first must not even be listed:\n%s", rr.dump())
+			if tc.noCalls && len(opCalls(rr)) != 0 {
+				t.Errorf("a namespace the gate keeps first must not even be listed:\n%s", dumpCalls(rr))
 			}
 			if asked := strings.Contains(errOut, "[y/N]"); asked != tc.asked {
 				t.Errorf("a question was asked = %v, want %v:\n%s", asked, tc.asked, errOut)

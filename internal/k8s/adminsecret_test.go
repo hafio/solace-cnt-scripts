@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
+
 	"solace/internal/config"
 )
 
@@ -60,7 +62,7 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := haCfg()
 			cfg.K8s.Secrets.Credentials.Existing = tc.adminSecret
-			r := &recRunner{out: []byte("czNjcmV0Cg==\n")} // "s3cret\n"
+			r := fakeFrom(replies{out: []byte("czNjcmV0Cg==\n")}) // "s3cret\n"
 			got, err := ReadAdminPassword(r, cfg)
 			if err != nil {
 				t.Fatalf("ReadAdminPassword: %v", err)
@@ -69,8 +71,8 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 				t.Errorf("password = %q, want the decoded value", got)
 			}
 			want := []string{"get", "secret", tc.reads, "-n", "solace", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
-			if len(r.calls) != 1 || r.calls[0].name != "kubectl" || !eqArgs(r.calls[0].args, want) {
-				t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.calls, strings.Join(want, " "))
+			if len(r.Calls()) != 1 || r.Calls()[0].Argv[0] != "kubectl" || !eqArgs(argsOf(r.Calls()[0]), want) {
+				t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.Calls(), strings.Join(want, " "))
 			}
 		})
 	}
@@ -82,7 +84,7 @@ func TestReadAdminPasswordArgvAndDecoding(t *testing.T) {
 func TestReadAdminPasswordNamesTheNextStep(t *testing.T) {
 	ref := haCfg()
 	ref.K8s.Secrets.Credentials.Existing = "byo-admin"
-	_, err := ReadAdminPassword(&recRunner{outErr: errors.New("secrets \"byo-admin\" not found")}, ref)
+	_, err := ReadAdminPassword(fakeFrom(replies{outErr: errors.New("secrets \"byo-admin\" not found")}), ref)
 	if err == nil {
 		t.Fatal("a failed read must be an error")
 	}
@@ -93,7 +95,7 @@ func TestReadAdminPasswordNamesTheNextStep(t *testing.T) {
 		}
 	}
 
-	_, err = ReadAdminPassword(&recRunner{outErr: errors.New("forbidden")}, operatorManagedCfg())
+	_, err = ReadAdminPassword(fakeFrom(replies{outErr: errors.New("forbidden")}), operatorManagedCfg())
 	if err == nil {
 		t.Fatal("a failed read must be an error")
 	}
@@ -125,7 +127,7 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLight: %v", err)
 	}
-	r := &recRunner{outErr: errors.New("secrets \"b-admin\" not found")}
+	r := fakeFrom(replies{outErr: errors.New("secrets \"b-admin\" not found")})
 	_, err = ReadAdminPassword(r, cfg)
 	if err == nil {
 		t.Fatal("a failed read must be an error")
@@ -140,15 +142,15 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 		t.Errorf("the file names no existing Secret, so the hint must not send the reader there: %v", err)
 	}
 	want := []string{"get", "secret", "b-admin", "-n", "ns", "--ignore-not-found", "-o", "jsonpath={.data.username_admin_password}"}
-	if len(r.calls) != 1 || !eqArgs(r.calls[0].args, want) {
-		t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.calls, strings.Join(want, " "))
+	if len(r.Calls()) != 1 || !eqArgs(argsOf(r.Calls()[0]), want) {
+		t.Errorf("calls = %+v, want exactly one `kubectl %s`", r.Calls(), strings.Join(want, " "))
 	}
 
 	// The same branch without a recorded unset variable (a Config built in code) still
 	// names the key.
 	built := haCfg()
 	built.SEMP.AdminPassEnv = name
-	_, err = ReadAdminPassword(&recRunner{outErr: errors.New("forbidden")}, built)
+	_, err = ReadAdminPassword(fakeFrom(replies{outErr: errors.New("forbidden")}), built)
 	if err == nil || !strings.Contains(err.Error(), "semp.adminPassEnv gives no password in this shell") {
 		t.Errorf("err = %v, want the semp.adminPassEnv hint", err)
 	}
@@ -159,7 +161,7 @@ func TestReadAdminPasswordNamesTheUnsetVariable(t *testing.T) {
 func TestReadAdminPasswordGuardsTheCommand(t *testing.T) {
 	cfg := operatorManagedCfg()
 	cfg.K8s.CLI = "sudo"
-	r := &recRunner{out: []byte("czNjcmV0Cg==")}
+	r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 	_, err := ReadAdminPassword(r, cfg)
 	if err == nil {
 		t.Fatal("a privilege-escalation kubernetes.cli must be refused before the read")
@@ -167,8 +169,8 @@ func TestReadAdminPasswordGuardsTheCommand(t *testing.T) {
 	if !strings.Contains(err.Error(), "privilege-escalation wrapper") {
 		t.Errorf("the refusal should be the client's of a privilege-escalation wrapper, got: %v", err)
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
+	if len(r.Calls()) != 0 {
+		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.Calls()), r.Calls())
 	}
 }
 
@@ -190,13 +192,13 @@ func TestReadAdminPasswordRefusesAMalformedReference(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := operatorManagedCfg()
 			tc.apply(cfg)
-			r := &recRunner{out: []byte("czNjcmV0Cg==")}
+			r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 			_, err := ReadAdminPassword(r, cfg)
 			if err == nil {
 				t.Fatal("a reference kubectl would parse as a flag must be refused")
 			}
-			if len(r.calls) != 0 {
-				t.Errorf("the refusal must come before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
+			if len(r.Calls()) != 0 {
+				t.Errorf("the refusal must come before exec, but %d call(s) ran: %+v", len(r.Calls()), r.Calls())
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %q, want it to name %q", err, tc.want)
@@ -210,7 +212,7 @@ const brokerListJSON = `{"items":[{"metadata":{"name":"dev-broker"},"spec":{"adm
 // TestAdminPasswordPreflight pins the deploy guard: it refuses exactly the two deploys
 // that would pair a broker's stored password with a new random one, and nothing else.
 func TestAdminPasswordPreflight(t *testing.T) {
-	run := func(t *testing.T, cfg *config.Config, r *recRunner) error {
+	run := func(t *testing.T, cfg *config.Config, r *runnertest.Fake) error {
 		t.Helper()
 		return NewCluster(r, cfg, nil, nil).AdminPasswordPreflight(context.Background())
 	}
@@ -221,14 +223,14 @@ func TestAdminPasswordPreflight(t *testing.T) {
 			c.K8s.Secrets.Credentials.Existing = "byo-admin"
 			return c
 		}()} {
-			r := &recRunner{}
-			if err := run(t, cfg, r); err != nil || len(r.calls) != 0 {
-				t.Errorf("err = %v, calls = %+v; the CR names a Secret, so there is nothing to check", err, r.calls)
+			r := fakeFrom(replies{})
+			if err := run(t, cfg, r); err != nil || len(r.Calls()) != 0 {
+				t.Errorf("err = %v, calls = %+v; the CR names a Secret, so there is nothing to check", err, r.Calls())
 			}
 		}
 	})
 	t.Run("a running broker whose CR names a Secret is refused", func(t *testing.T) {
-		r := &recRunner{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", `"solace-admin-secret"`, 1))}}
+		r := fakeFrom(replies{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", `"solace-admin-secret"`, 1))}})
 		err := run(t, operatorManagedCfg(), r)
 		if err == nil {
 			t.Fatal("dropping the running broker's admin Secret reference must be refused")
@@ -242,22 +244,22 @@ func TestAdminPasswordPreflight(t *testing.T) {
 	})
 	t.Run("a broker already on the operator's Secret passes", func(t *testing.T) {
 		for _, secret := range []string{`""`, `"dev-broker-pubsubplus-admin-creds"`} {
-			r := &recRunner{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", secret, 1))}}
+			r := fakeFrom(replies{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", secret, 1))}})
 			if err := run(t, operatorManagedCfg(), r); err != nil {
 				t.Errorf("spec.adminCredentialsSecret=%s: the operator reuses its own Secret, so this must pass: %v", secret, err)
 			}
-			for _, c := range r.calls {
-				if !isCanI(c.args) && strings.Contains(strings.Join(c.args, " "), "get pvc") {
-					t.Errorf("a running broker settles it; no PVC read should follow: %+v", r.calls)
+			for _, c := range r.Calls() {
+				if !isCanI(argsOf(c)) && strings.Contains(strings.Join(argsOf(c), " "), "get pvc") {
+					t.Errorf("a running broker settles it; no PVC read should follow: %+v", r.Calls())
 				}
 			}
 		}
 	})
 	t.Run("an earlier broker's kept data is refused", func(t *testing.T) {
-		r := &recRunner{outQueue: [][]byte{
+		r := fakeFrom(replies{outQueue: [][]byte{
 			[]byte(`{"items":[]}`),
 			[]byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-b-0"}},{"metadata":{"name":"other"}}]}`),
-		}}
+		}})
 		err := run(t, operatorManagedCfg(), r)
 		if err == nil {
 			t.Fatal("a new random password over kept data must be refused")
@@ -272,30 +274,30 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		}
 	})
 	t.Run("a first deploy passes", func(t *testing.T) {
-		r := &recRunner{outQueue: [][]byte{[]byte(`{"items":[]}`), []byte(`{"items":[{"metadata":{"name":"other"}}]}`)}}
+		r := fakeFrom(replies{outQueue: [][]byte{[]byte(`{"items":[]}`), []byte(`{"items":[{"metadata":{"name":"other"}}]}`)}})
 		if err := run(t, operatorManagedCfg(), r); err != nil {
 			t.Errorf("no broker and no data of its own: nothing to lose, so this must pass: %v", err)
 		}
 	})
 	t.Run("no answer is not a refusal", func(t *testing.T) {
-		if err := run(t, operatorManagedCfg(), &recRunner{}); err != nil {
+		if err := run(t, operatorManagedCfg(), fakeFrom(replies{})); err != nil {
 			t.Errorf("a silent runner has told us nothing to refuse on: %v", err)
 		}
 	})
 	t.Run("an unreadable CR still refuses over kept data, naming why", func(t *testing.T) {
 		// The CR read fails -- most often the CRD is not installed yet -- so the data
 		// claims decide, and the refusal carries the read's cause.
-		r := &recRunner{
+		r := fakeFrom(replies{
 			outErrQueue: []error{errors.New("no such kind")},
 			outQueue:    [][]byte{nil, []byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)},
-		}
+		})
 		err := run(t, operatorManagedCfg(), r)
 		if err == nil || !strings.Contains(err.Error(), "no such kind") || !strings.Contains(err.Error(), "data-dev-broker-pubsubplus-p-0") {
 			t.Errorf("err = %v, want the refusal naming the kept claim and the failed CR read", err)
 		}
 	})
 	t.Run("an unreadable CR with no data passes", func(t *testing.T) {
-		r := &recRunner{outErrQueue: []error{errors.New("no such kind")}, outQueue: [][]byte{nil, []byte(`{"items":[]}`)}}
+		r := fakeFrom(replies{outErrQueue: []error{errors.New("no such kind")}, outQueue: [][]byte{nil, []byte(`{"items":[]}`)}})
 		if err := run(t, operatorManagedCfg(), r); err != nil {
 			t.Errorf("no broker can be running without its data, so a first deploy must pass: %v", err)
 		}
@@ -304,25 +306,25 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		// The CR read is refused (kubectl's Forbidden on stderr): that is no reason to stop,
 		// since the deploy's own apply is what needs the grant. The claims decide, so with
 		// nothing of this broker's data there is nothing to lose and it passes ...
-		r := &recRunner{
+		r := fakeFrom(replies{
 			outErrQueue: []error{exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{nil, []byte(`{"items":[]}`)},
 			stderrQueue: []string{forbiddenGet},
-		}
+		})
 		if err := run(t, operatorManagedCfg(), r); err != nil {
 			t.Fatalf("a refused CR read must fall through to the data check: %v", err)
 		}
-		for _, c := range r.calls {
-			if isCanI(c.args) {
-				t.Errorf("reads are not probed as requirements, but %v was asked", c.args)
+		for _, c := range r.Calls() {
+			if isCanI(argsOf(c)) {
+				t.Errorf("reads are not probed as requirements, but %v was asked", argsOf(c))
 			}
 		}
 		// ... and with kept data it still refuses, naming why the CR was not read.
-		r = &recRunner{
+		r = fakeFrom(replies{
 			outErrQueue: []error{exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{nil, []byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)},
 			stderrQueue: []string{forbiddenGet},
-		}
+		})
 		err := run(t, operatorManagedCfg(), r)
 		if err == nil || !strings.Contains(err.Error(), "data-dev-broker-pubsubplus-p-0") ||
 			!strings.Contains(err.Error(), "could not be read") {
@@ -330,17 +332,17 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		}
 	})
 	t.Run("both reads are by name, so get is all they need, and neither is probed", func(t *testing.T) {
-		r := &recRunner{}
+		r := fakeFrom(replies{})
 		if err := run(t, operatorManagedCfg(), r); err != nil {
 			t.Fatalf("AdminPasswordPreflight: %v", err)
 		}
 		var reads [][]string
-		for _, c := range r.calls {
-			if isCanI(c.args) {
-				t.Errorf("a read is not a requirement, so it is not probed: %v", c.args)
+		for _, c := range r.Calls() {
+			if isCanI(argsOf(c)) {
+				t.Errorf("a read is not a requirement, so it is not probed: %v", argsOf(c))
 				continue
 			}
-			reads = append(reads, c.args)
+			reads = append(reads, argsOf(c))
 		}
 		want := [][]string{
 			{"get", brokerResource, "dev-broker", "-n", "solace", "--ignore-not-found", "-o", "json"},
@@ -352,11 +354,11 @@ func TestAdminPasswordPreflight(t *testing.T) {
 		}
 	})
 	t.Run("a refused claims read warns and lets the deploy proceed", func(t *testing.T) {
-		r := &recRunner{
+		r := fakeFrom(replies{
 			outErrQueue: []error{nil, exitFailure{"exit status 1"}},
 			outQueue:    [][]byte{[]byte(`{"items":[]}`), nil},
 			stderrQueue: []string{strings.Replace(forbiddenGet, "pubsubpluseventbrokers", "persistentvolumeclaims", -1)},
-		}
+		})
 		log, narration := logBuf()
 		c := NewCluster(r, operatorManagedCfg(), log, nil)
 		if err := c.AdminPasswordPreflight(context.Background()); err != nil {
@@ -367,21 +369,21 @@ func TestAdminPasswordPreflight(t *testing.T) {
 				t.Errorf("warning %q should mention %q", narration.String(), want)
 			}
 		}
-		if len(r.calls) != 2 {
-			t.Errorf("calls = %+v, want the CR read and the one refused claims read", r.calls)
+		if len(r.Calls()) != 2 {
+			t.Errorf("calls = %+v, want the CR read and the one refused claims read", r.Calls())
 		}
 	})
 	t.Run("a running broker's Secret is decided before the claims are read", func(t *testing.T) {
-		r := &recRunner{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", `"solace-admin-secret"`, 1))}}
+		r := fakeFrom(replies{outQueue: [][]byte{[]byte(strings.Replace(brokerListJSON, "%q", `"solace-admin-secret"`, 1))}})
 		if err := run(t, operatorManagedCfg(), r); err == nil || !strings.Contains(err.Error(), "solace-admin-secret") {
 			t.Errorf("err = %v, want the refusal for the dropped reference: the CR decides before the claims", err)
 		}
-		if len(r.calls) != 1 {
-			t.Errorf("calls = %+v, want only the CR read", r.calls)
+		if len(r.Calls()) != 1 {
+			t.Errorf("calls = %+v, want only the CR read", r.Calls())
 		}
 	})
 	t.Run("a failed check refuses and says how to skip it", func(t *testing.T) {
-		err := run(t, operatorManagedCfg(), &recRunner{outErr: errors.New("forbidden")})
+		err := run(t, operatorManagedCfg(), fakeFrom(replies{outErr: errors.New("forbidden")}))
 		if err == nil || !strings.Contains(err.Error(), "forbidden") || !strings.Contains(err.Error(), "semp.adminPass") {
 			t.Errorf("err = %v, want the cause and the way to deploy without the check", err)
 		}

@@ -64,7 +64,7 @@ const unconfiguredReplication = "Solace Event Broker Software Enterprise Version
 // stdin and then run by its RELATIVE name, because the CLI's working directory is the
 // scripts folder -- the same pair Ops.RunCLI has always used.
 func TestNewMateChannelArgv(t *testing.T) {
-	r := &recRunner{out: []byte(unconfiguredReplication)}
+	r := fakeFrom(replies{out: []byte(unconfiguredReplication)})
 	c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
 	if err != nil {
 		t.Fatalf("NewMateChannel: %v", err)
@@ -72,36 +72,36 @@ func TestNewMateChannelArgv(t *testing.T) {
 	if err := c.Preflight(context.Background()); err != nil {
 		t.Fatalf("Preflight: %v", err)
 	}
-	if len(r.calls) != 3 {
-		t.Fatalf("made %d calls, want an upload, an exec and a cleanup: %+v", len(r.calls), r.calls)
+	if len(r.Calls()) != 3 {
+		t.Fatalf("made %d calls, want an upload, an exec and a cleanup: %+v", len(r.Calls()), r.Calls())
 	}
 
-	upload, exec := r.calls[0], r.calls[1]
+	upload, exec := r.Calls()[0], r.Calls()[1]
 
 	wantUpload := []string{"--context=dr", "exec", "-i", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--", "sh", "-c"}
-	if upload.name != "kubectl" || !hasPrefixArgv(upload.args, wantUpload) {
-		t.Errorf("upload = %s %v,\nwant kubectl %v ...", upload.name, upload.args, wantUpload)
+	if upload.Argv[0] != "kubectl" || !hasPrefixArgv(argsOf(upload), wantUpload) {
+		t.Errorf("upload = %s %v,\nwant kubectl %v ...", upload.Argv[0], argsOf(upload), wantUpload)
 	}
 	wantExec := []string{"--context=dr", "exec", "dr-broker-pubsubplus-p-0", "-n", "solace-dr", "--",
 		"/usr/sw/loads/currentload/bin/cli", "-Apes", ".repl-show-replication.cli"}
-	if exec.name != "kubectl" || strings.Join(exec.args, " ") != strings.Join(wantExec, " ") {
-		t.Errorf("exec = %s %v,\nwant kubectl %v", exec.name, exec.args, wantExec)
+	if exec.Argv[0] != "kubectl" || strings.Join(argsOf(exec), " ") != strings.Join(wantExec, " ") {
+		t.Errorf("exec = %s %v,\nwant kubectl %v", exec.Argv[0], argsOf(exec), wantExec)
 	}
-	if strings.Contains(strings.Join(exec.args, " "), "-primary-0") {
+	if strings.Contains(strings.Join(argsOf(exec), " "), "-primary-0") {
 		t.Error("the pod is named with the role LETTER; `-primary-0` names a pod that does not exist")
 	}
 
 	// The script body rides stdin, never argv -- the transport's rule, and not worth a
 	// local exception just because this particular script carries no secret.
-	if !strings.Contains(upload.stdin, "show replication") {
-		t.Errorf("the script must be uploaded on stdin, got %q", upload.stdin)
+	if !strings.Contains(string(upload.Stdin), "show replication") {
+		t.Errorf("the script must be uploaded on stdin, got %q", string(upload.Stdin))
 	}
-	if strings.Contains(strings.Join(upload.args, " "), "show replication") {
+	if strings.Contains(strings.Join(argsOf(upload), " "), "show replication") {
 		t.Error("the script body must never reach argv")
 	}
 	// And it opens the way every generated script does.
-	if !strings.HasPrefix(upload.stdin, "home\nno paging\n") {
-		t.Errorf("the script must turn paging off after home, got %q", upload.stdin)
+	if !strings.HasPrefix(string(upload.Stdin), "home\nno paging\n") {
+		t.Errorf("the script must turn paging off after home, got %q", string(upload.Stdin))
 	}
 }
 
@@ -110,7 +110,7 @@ func TestNewMateChannelArgv(t *testing.T) {
 // would quietly drive the local broker while reporting on the remote one.
 func TestNewMateChannelUsesTheSiteNotTheLocalDeployment(t *testing.T) {
 	cfg := replCfg(t)
-	r := &recRunner{out: []byte(unconfiguredReplication)}
+	r := fakeFrom(replies{out: []byte(unconfiguredReplication)})
 	c, err := NewMateChannel(r, cfg, replSite(), nil)
 	if err != nil {
 		t.Fatalf("NewMateChannel: %v", err)
@@ -121,13 +121,13 @@ func TestNewMateChannelUsesTheSiteNotTheLocalDeployment(t *testing.T) {
 	// Matched as the exact operand of `-n`, not by substring: the local namespace here
 	// is "solace", which IS a substring of the site's "solace-dr", so a containment
 	// check would pass no matter which one the code used.
-	ns := operandOf(r.calls[1].args, "-n")
+	ns := operandOf(argsOf(r.Calls()[1]), "-n")
 	if ns != "solace-dr" {
 		t.Errorf("argv %v passed -n %q, want the SITE's namespace; the local one is %q",
-			r.calls[1].args, ns, cfg.K8s.Namespace)
+			argsOf(r.Calls()[1]), ns, cfg.K8s.Namespace)
 	}
 	// Same for the pod, built from the SITE's broker name rather than cfg.K8s.Name.
-	pod := r.calls[1].args[indexOf(r.calls[1].args, "-n")-1]
+	pod := argsOf(r.Calls()[1])[indexOf(argsOf(r.Calls()[1]), "-n")-1]
 	if pod != "dr-broker-pubsubplus-p-0" {
 		t.Errorf("pod = %q, want one named from the site's broker name %q, not the local %q",
 			pod, "dr-broker", cfg.K8s.Name)
@@ -155,25 +155,26 @@ func TestNewMateChannelRemovesTheScriptItUploaded(t *testing.T) {
 		{"failed run", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &recRunner{out: []byte(unconfiguredReplication)}
+			p := &replies{out: []byte(unconfiguredReplication)}
 			if tc.runFails {
 				// Fail the EXEC, not the upload: a script that never landed has
 				// nothing to clean up, but one that ran and was refused does. The
 				// queue is popped per Output call, so nil lets the upload through
 				// and the error lands on the run that follows it.
-				r.outErrQueue = []error{nil, errors.New("the broker refused the script")}
+				p.outErrQueue = []error{nil, errors.New("the broker refused the script")}
 			}
+			r := p.fake()
 			c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
 			if err != nil {
 				t.Fatalf("NewMateChannel: %v", err)
 			}
 			_ = c.Preflight(context.Background())
 
-			last := r.calls[len(r.calls)-1]
-			joined := strings.Join(last.args, " ")
+			last := r.Calls()[len(r.Calls())-1]
+			joined := strings.Join(argsOf(last), " ")
 			if !strings.Contains(joined, "rm -f") {
 				t.Fatalf("the uploaded script was left on the MATE's broker; last call was %s %v",
-					last.name, last.args)
+					last.Argv[0], argsOf(last))
 			}
 			// Removed by its ABSOLUTE path: the cleanup is its own exec and does not
 			// inherit the CLI's working directory the way `-Apes` does.
@@ -181,8 +182,8 @@ func TestNewMateChannelRemovesTheScriptItUploaded(t *testing.T) {
 				t.Errorf("cleanup names %q, want the script's absolute in-broker path", joined)
 			}
 			// And against the SITE, not this deployment.
-			if operandOf(last.args, "-n") != "solace-dr" {
-				t.Errorf("cleanup went to namespace %q, want the site's", operandOf(last.args, "-n"))
+			if operandOf(argsOf(last), "-n") != "solace-dr" {
+				t.Errorf("cleanup went to namespace %q, want the site's", operandOf(argsOf(last), "-n"))
 			}
 		})
 	}
@@ -234,7 +235,7 @@ func TestNewMateChannelGuardsTheSiteCommand(t *testing.T) {
 	bad.Via.Kubernetes.CLI = "sudo"
 	cfg.Replication.Sites[1] = bad
 
-	_, err := NewMateChannel(&recRunner{}, cfg, bad, nil)
+	_, err := NewMateChannel(fakeFrom(replies{}), cfg, bad, nil)
 	if err == nil {
 		t.Fatal("a site command that is a privilege-escalation wrapper must be refused at construction")
 	}
@@ -250,7 +251,7 @@ func TestNewMateChannelRefusesANonKubeSite(t *testing.T) {
 	s := replSite()
 	s.Via = config.ReplVia{SEMP: &config.ReplViaSEMP{Host: "h", Port: 1943, Pass: "p"}}
 	cfg.Replication.Sites[1] = s
-	if _, err := NewMateChannel(&recRunner{}, cfg, s, nil); err == nil {
+	if _, err := NewMateChannel(fakeFrom(replies{}), cfg, s, nil); err == nil {
 		t.Error("a site declaring via.semp must not be built as a kubernetes channel")
 	}
 }
@@ -274,7 +275,7 @@ func sempSite() config.ReplSite {
 // to say why.
 func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 	// "s3cret\n" -- the stored value carries the trailing newline the read must drop.
-	r := &recRunner{out: []byte("czNjcmV0Cg==\n")}
+	r := fakeFrom(replies{out: []byte("czNjcmV0Cg==\n")})
 	site := replSite()
 	ref := &config.ReplPassSecret{Namespace: "solace-dr", Name: "dr-creds", Key: "adminpass"}
 
@@ -285,18 +286,18 @@ func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 	if got != "s3cret" {
 		t.Errorf("password = %q, want the decoded value with no trailing newline", got)
 	}
-	if len(r.calls) != 1 {
-		t.Fatalf("made %d calls, want exactly one read: %+v", len(r.calls), r.calls)
+	if len(r.Calls()) != 1 {
+		t.Fatalf("made %d calls, want exactly one read: %+v", len(r.Calls()), r.Calls())
 	}
-	c := r.calls[0]
+	c := r.Calls()[0]
 	want := []string{"--context=dr", "get", "secret", "dr-creds", "-n", "solace-dr",
 		"--ignore-not-found", "-o", "jsonpath={.data.adminpass}"}
-	if c.name != "kubectl" || strings.Join(c.args, " ") != strings.Join(want, " ") {
-		t.Errorf("read = %s %v,\nwant kubectl %v", c.name, c.args, want)
+	if c.Argv[0] != "kubectl" || strings.Join(argsOf(c), " ") != strings.Join(want, " ") {
+		t.Errorf("read = %s %v,\nwant kubectl %v", c.Argv[0], argsOf(c), want)
 	}
 	// `get -o yaml` would pull every key of the Secret through this process, and a
 	// redirect of it into a file would leave them on disk.
-	if strings.Contains(strings.Join(c.args, " "), "-o yaml") {
+	if strings.Contains(strings.Join(argsOf(c), " "), "-o yaml") {
 		t.Error("only the one key is fetched; -o yaml would carry every other one with it")
 	}
 }
@@ -306,12 +307,12 @@ func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 // `tls` -- which does not exist -- and kubectl exits 0 printing nothing. The empty
 // reading is then indistinguishable from an absent key.
 func TestReadSecretKeyEscapesADottedKey(t *testing.T) {
-	r := &recRunner{out: []byte("czNjcmV0Cg==")}
+	r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 	ref := &config.ReplPassSecret{Namespace: "ns", Name: "n", Key: "tls.key"}
 	if _, err := ReadSecretKey(r, replCfg(t), replSite(), ref); err != nil {
 		t.Fatalf("ReadSecretKey: %v", err)
 	}
-	got := operandOf(r.calls[0].args, "-o")
+	got := operandOf(argsOf(r.Calls()[0]), "-o")
 	if got != `jsonpath={.data.tls\.key}` {
 		t.Errorf("jsonpath = %q, want the dot escaped so it names one key", got)
 	}
@@ -321,7 +322,7 @@ func TestReadSecretKeyEscapesADottedKey(t *testing.T) {
 // its password in a cluster: with no via.kubernetes to borrow a command from, the read
 // uses THIS env file's cluster command (kubernetes.cli).
 func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
-	r := &recRunner{out: []byte("czNjcmV0Cg==")}
+	r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 	site := sempSite()
 	cfg := replCfg(t)
 	cfg.Replication.Sites[1] = site
@@ -329,12 +330,12 @@ func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 	if _, err := ReadSecretKey(r, cfg, site, site.Via.SEMP.PassSecret); err != nil {
 		t.Fatalf("ReadSecretKey: %v", err)
 	}
-	if strings.Contains(strings.Join(r.calls[0].args, " "), "--context dr") {
+	if strings.Contains(strings.Join(argsOf(r.Calls()[0]), " "), "--context dr") {
 		t.Error("a site with no via.kubernetes has no cluster command to borrow; " +
 			"the read must fall back to this env file's runtime")
 	}
-	if want := "kubectl"; r.calls[0].name != want {
-		t.Errorf("read ran %q, want this env file's command %q", r.calls[0].name, want)
+	if want := "kubectl"; r.Calls()[0].Argv[0] != want {
+		t.Errorf("read ran %q, want this env file's command %q", r.Calls()[0].Argv[0], want)
 	}
 }
 
@@ -343,7 +344,7 @@ func TestReadSecretKeyFallsBackToThisClusterCLI(t *testing.T) {
 // mate would be dialled with an empty password and the failure would surface as a login
 // refusal against a broker that is perfectly healthy.
 func TestReadSecretKeyRefusesAnEmptyReading(t *testing.T) {
-	r := &recRunner{out: []byte("\n")}
+	r := fakeFrom(replies{out: []byte("\n")})
 	ref := &config.ReplPassSecret{Namespace: "solace-dr", Name: "dr-creds", Key: "absent"}
 	_, err := ReadSecretKey(r, replCfg(t), replSite(), ref)
 	if err == nil {
@@ -360,7 +361,7 @@ func TestReadSecretKeyRefusesAnEmptyReading(t *testing.T) {
 // of decoded garbage. `.data` is always base64; `.stringData` is write-only and never
 // read back, so a value that does not decode means the wrong field was read.
 func TestReadSecretKeyRefusesNonBase64(t *testing.T) {
-	r := &recRunner{out: []byte("not base64 at all !!")}
+	r := fakeFrom(replies{out: []byte("not base64 at all !!")})
 	ref := &config.ReplPassSecret{Namespace: "ns", Name: "n", Key: "k"}
 	if _, err := ReadSecretKey(r, replCfg(t), replSite(), ref); err == nil {
 		t.Error("a value that is not base64 must be refused, not decoded to garbage")
@@ -375,12 +376,12 @@ func TestReadSecretKeyGuardsTheCommand(t *testing.T) {
 	bad.Via.Kubernetes.CLI = "sudo"
 	cfg.Replication.Sites[1] = bad
 
-	r := &recRunner{out: []byte("czNjcmV0Cg==")}
+	r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 	if _, err := ReadSecretKey(r, cfg, bad, &config.ReplPassSecret{Namespace: "n", Name: "n", Key: "k"}); err == nil {
 		t.Fatal("a site command that is a privilege-escalation wrapper must be refused before the read")
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
+	if len(r.Calls()) != 0 {
+		t.Errorf("the guard must stop before exec, but %d call(s) ran: %+v", len(r.Calls()), r.Calls())
 	}
 }
 
@@ -389,7 +390,7 @@ func TestReadSecretKeyGuardsTheCommand(t *testing.T) {
 // embedded line break starts a new directive. Refused naming the position, never the value.
 func TestReadSecretKeyRefusesAControlCharacter(t *testing.T) {
 	// "ab\ncd" -- a newline INSIDE the value, which trimming the trailing one cannot fix.
-	r := &recRunner{out: []byte("YWIKY2Q=")}
+	r := fakeFrom(replies{out: []byte("YWIKY2Q=")})
 	ref := &config.ReplPassSecret{Namespace: "ns", Name: "creds", Key: "k"}
 	_, err := ReadSecretKey(r, replCfg(t), replSite(), ref)
 	if err == nil {
@@ -408,7 +409,7 @@ func TestReadSecretKeyRefusesAControlCharacter(t *testing.T) {
 // dropped. That is no password, and sending an empty one fails a login for a reason in
 // the Secret while counting towards the broker's lockout.
 func TestReadSecretKeyRefusesALineBreakOnlyValue(t *testing.T) {
-	r := &recRunner{out: []byte("Cg==")} // "\n"
+	r := fakeFrom(replies{out: []byte("Cg==")}) // "\n"
 	ref := &config.ReplPassSecret{Namespace: "ns", Name: "creds", Key: "k"}
 	_, err := ReadSecretKey(r, replCfg(t), replSite(), ref)
 	if err == nil || !strings.Contains(err.Error(), "empty once its trailing line break is dropped") {
@@ -453,13 +454,13 @@ func TestReadSecretKeyRefusesAMalformedReference(t *testing.T) {
 			case "key":
 				ref.Key = tc.value
 			}
-			r := &recRunner{out: []byte("czNjcmV0Cg==")}
+			r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 			_, err := ReadSecretKey(r, replCfg(t), replSite(), &ref)
 			if err == nil {
 				t.Fatalf("secret %s %q must be refused", tc.field, tc.value)
 			}
-			if len(r.calls) != 0 {
-				t.Errorf("the refusal must come before exec, but %d call(s) ran: %+v", len(r.calls), r.calls)
+			if len(r.Calls()) != 0 {
+				t.Errorf("the refusal must come before exec, but %d call(s) ran: %+v", len(r.Calls()), r.Calls())
 			}
 			want := []string{"secret " + tc.field, `replication site "v:sol-dr"`}
 			if tc.value != "" {
@@ -474,18 +475,18 @@ func TestReadSecretKeyRefusesAMalformedReference(t *testing.T) {
 	}
 
 	t.Run("legal edges", func(t *testing.T) {
-		r := &recRunner{out: []byte("czNjcmV0Cg==")}
+		r := fakeFrom(replies{out: []byte("czNjcmV0Cg==")})
 		ref := &config.ReplPassSecret{Namespace: "solace-dr", Name: "prod.dr-creds", Key: "-Admin_pass.v2"}
 		if _, err := ReadSecretKey(r, replCfg(t), replSite(), ref); err != nil {
 			t.Fatalf("a dotted name and a dash-led, mixed-case key are legal Kubernetes: %v", err)
 		}
-		if len(r.calls) != 1 {
-			t.Fatalf("made %d calls, want exactly one read: %+v", len(r.calls), r.calls)
+		if len(r.Calls()) != 1 {
+			t.Fatalf("made %d calls, want exactly one read: %+v", len(r.Calls()), r.Calls())
 		}
-		if got := operandOf(r.calls[0].args, "secret"); got != "prod.dr-creds" {
+		if got := operandOf(argsOf(r.Calls()[0]), "secret"); got != "prod.dr-creds" {
 			t.Errorf("secret name = %q, want the dotted name passed through", got)
 		}
-		if got := operandOf(r.calls[0].args, "-o"); got != `jsonpath={.data.-Admin_pass\.v2}` {
+		if got := operandOf(argsOf(r.Calls()[0]), "-o"); got != `jsonpath={.data.-Admin_pass\.v2}` {
 			t.Errorf("jsonpath = %q, want the key verbatim with its dot escaped", got)
 		}
 	})
@@ -510,7 +511,7 @@ func TestNewMateChannelRefusesASiteTheEnvFileDoesNotName(t *testing.T) {
 	cfg := replCfg(t)
 	stranger := replSite()
 	stranger.VirtualRouterName = "v:not-declared"
-	r := &recRunner{}
+	r := fakeFrom(replies{})
 	if _, err := NewMateChannel(r, cfg, stranger, nil); err == nil {
 		t.Error("a site the env file does not declare must be refused")
 	}
@@ -518,8 +519,8 @@ func TestNewMateChannelRefusesASiteTheEnvFileDoesNotName(t *testing.T) {
 	if _, err := ReadSecretKey(r, cfg, stranger, ref); err == nil {
 		t.Error("a secret read for a site the env file does not declare must be refused")
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("nothing may run for an undeclared site: %+v", r.calls)
+	if len(r.Calls()) != 0 {
+		t.Errorf("nothing may run for an undeclared site: %+v", r.Calls())
 	}
 }
 
@@ -528,7 +529,7 @@ func TestNewMateChannelRefusesASiteTheEnvFileDoesNotName(t *testing.T) {
 func TestMateChannelFailuresNameTheStep(t *testing.T) {
 	ctx := context.Background()
 	t.Run("upload", func(t *testing.T) {
-		r := &recRunner{runInputErr: errFake}
+		r := fakeFrom(replies{runInputErr: errFake})
 		c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -538,7 +539,7 @@ func TestMateChannelFailuresNameTheStep(t *testing.T) {
 		}
 	})
 	t.Run("run", func(t *testing.T) {
-		r := &recRunner{outErrQueue: []error{errFake}}
+		r := fakeFrom(replies{outErrQueue: []error{errFake}})
 		c, err := NewMateChannel(r, replCfg(t), replSite(), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -548,7 +549,7 @@ func TestMateChannelFailuresNameTheStep(t *testing.T) {
 		}
 	})
 	t.Run("cleanup", func(t *testing.T) {
-		r := &recRunner{out: []byte(unconfiguredReplication), outErrQueue: []error{nil, errFake}}
+		r := fakeFrom(replies{out: []byte(unconfiguredReplication), outErrQueue: []error{nil, errFake}})
 		log, buf := logBuf()
 		c, err := NewMateChannel(r, replCfg(t), replSite(), log)
 		if err != nil {

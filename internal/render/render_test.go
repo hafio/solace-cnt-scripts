@@ -3,7 +3,6 @@ package render
 import (
 	"bytes"
 	"flag"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/containerart/artifacttest"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/hafio/go-deploy-utility/podman"
 	"gopkg.in/yaml.v3"
 
@@ -426,18 +426,8 @@ func TestGolden(t *testing.T) {
 			// because the next such field will arrive in a different one.
 			assertNoCheckoutPath(t, fixtureBase, got)
 			golden := filepath.Join("testdata", tc.file)
-			if *update {
-				if err := os.WriteFile(golden, got, 0o644); err != nil {
-					t.Fatalf("write golden %s: %v", golden, err)
-				}
-				return
-			}
-			want, err := os.ReadFile(golden)
-			if err != nil {
-				t.Fatalf("read golden %s (regenerate: go test ./internal/render -update): %v", golden, err)
-			}
-			if !bytes.Equal(got, want) {
-				t.Errorf("%s mismatch\n--- got ---\n%s\n--- want ---\n%s", tc.file, got, want)
+			if err := goldentest.File(golden, got, *update); err != nil {
+				t.Error(err, "-- regenerate with: go test ./internal/render -update")
 			}
 		})
 	}

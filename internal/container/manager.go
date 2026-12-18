@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/atomicfile"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
@@ -824,7 +825,13 @@ func (m *Manager) removeStaleSecrets(ctx context.Context, pc *podman.Client, pre
 // not rewritten. Under the Echo runner nothing is written and the artifact counts as
 // changed, so the preview shows the work a real run would do. deployPodman has already
 // compared the unit (unitChanged) so that it can ask before this writes it.
-func (m *Manager) writeArtifact(path string, body []byte, what string, dirMode os.FileMode) (bool, error) {
+//
+// The write is atomicfile.Install: the mode is 0600 whatever the umask is, set before the
+// first byte exists; missing directories are created 0755; the file is written beside the
+// target and renamed over it, so a failure leaves the previous file whole and a symbolic
+// link at the target is refused. An old file of another mode keeps it only while its text
+// is unchanged: a changed text is a new file.
+func (m *Manager) writeArtifact(path string, body []byte, what string) (bool, error) {
 	if m.isEcho() {
 		m.progress().Info("would write %s %s (skipped in preview).", what, path)
 		return true, nil
@@ -833,13 +840,7 @@ func (m *Manager) writeArtifact(path string, body []byte, what string, dirMode o
 		m.progress().Info("%s %s is already up to date.", what, path)
 		return false, nil
 	}
-	if dirMode != 0 {
-		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, dirMode); err != nil {
-			return false, fmt.Errorf("create %s dir %q: %w", what, dir, err)
-		}
-	}
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+	if err := atomicfile.Install(path, body, 0o600); err != nil {
 		return false, fmt.Errorf("write %s %q: %w", what, path, err)
 	}
 	m.progress().OK("wrote %s %s", what, path)
@@ -938,7 +939,7 @@ func (m *Manager) deployPodman(ctx context.Context, id config.NodeIdentity, secr
 	// than the one systemd runs for the unit would sit in a store the unit never reads, so
 	// podman.cli is held to that program before any secret is created or anything started.
 	if unitChanged {
-		if _, err := m.writeArtifact(unit, body, "quadlet unit", 0o755); err != nil {
+		if _, err := m.writeArtifact(unit, body, "quadlet unit"); err != nil {
 			return err
 		}
 	}

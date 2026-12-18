@@ -138,7 +138,7 @@ func TestConfirmNoDowngradeIsSilentInAPreview(t *testing.T) {
 
 // operatorDeployJSON builds the `kubectl get deployment --all-namespaces -o json`
 // reply OperatorApply's one operator read decodes, naming only the fields the
-// downgrade gate reads. Tests script it through recRunner's outQueue so
+// downgrade gate reads. Tests script it through replies.outQueue so
 // confirmNoDowngrade is driven by the exact query shape production issues, not a
 // shortcut around it.
 func operatorDeployJSON(image string) []byte {
@@ -161,14 +161,14 @@ func operatorDeployJSON(image string) []byte {
 func TestConfirmNoDowngradeRefusesByDefault(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
-	rr := &recRunner{outQueue: [][]byte{
+	rr := fakeFrom(replies{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
-	}}
+	}})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorApply(context.Background()); !errors.Is(err, engine.ErrDeclined) {
 		t.Fatalf("a downgrade with no Confirm must be refused as declined, got %v", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
 	if len(calls) != 1 {
 		t.Fatalf("refused downgrade made %d calls after the probe, want 1 (the operator read only, no apply)", len(calls))
 	}
@@ -179,15 +179,15 @@ func TestConfirmNoDowngradeRefusesByDefault(t *testing.T) {
 func TestConfirmNoDowngradeRefusedWhenConfirmDeclines(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
-	rr := &recRunner{outQueue: [][]byte{
+	rr := fakeFrom(replies{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
-	}}
+	}})
 	c := NewCluster(rr, cfg, nil, nil)
 	c.Confirm = func(string) (bool, error) { return false, nil }
 	if err := c.OperatorApply(context.Background()); !errors.Is(err, engine.ErrDeclined) {
 		t.Fatalf("declining the confirm must refuse the downgrade as declined, got %v", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
 	if len(calls) != 1 {
 		t.Fatalf("declined downgrade made %d calls after the probe, want 1 (the operator read only, no apply)", len(calls))
 	}
@@ -199,16 +199,16 @@ func TestConfirmNoDowngradeRefusedWhenConfirmDeclines(t *testing.T) {
 func TestConfirmNoDowngradeReturnsAQuestionThatCouldNotBePut(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
-	rr := &recRunner{outQueue: [][]byte{
+	rr := fakeFrom(replies{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
-	}}
+	}})
 	c := NewCluster(rr, cfg, nil, nil)
 	cause := errors.New("stdin is not a terminal")
 	c.Confirm = func(string) (bool, error) { return false, cause }
 	if err := c.OperatorApply(context.Background()); !errors.Is(err, cause) {
 		t.Fatalf("OperatorApply err = %v, want the Confirm error carried through", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), defaultOperatorNS)
 	if len(calls) != 1 {
 		t.Fatalf("an unaskable downgrade made %d calls after the probe, want 1 (the operator read only, no apply)", len(calls))
 	}
@@ -223,9 +223,9 @@ func TestConfirmNoDowngradeProceedsWhenConfirmAccepts(t *testing.T) {
 	cfg := loadK8s(t) // pull secret set -> regcred applied
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
-	rr := &recRunner{outQueue: [][]byte{
+	rr := fakeFrom(replies{outQueue: [][]byte{
 		operatorDeployJSON("registry.example.com/solace/pubsubplus-eventbroker-operator:1.4.2"),
-	}}
+	}})
 	c := NewCluster(rr, cfg, nil, nil)
 	var asked []string
 	c.Confirm = func(q string) (bool, error) { asked = append(asked, q); return true, nil }
@@ -235,7 +235,7 @@ func TestConfirmNoDowngradeProceedsWhenConfirmAccepts(t *testing.T) {
 	if len(asked) != 1 || asked[0] != "Downgrade the operator?" {
 		t.Errorf("asked %q, want exactly the downgrade question", asked)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 	if len(calls) != 4 {
 		t.Fatalf("accepted downgrade made %d calls after the probe, want 4 "+
 			"(operator read + namespace + regcred + bundle)", len(calls))
@@ -258,7 +258,7 @@ func TestConfirmNoDowngradeAsksNothingWhenNotADowngrade(t *testing.T) {
 			cfg.K8s.Operator.Namespace = "op-ns"
 			// Pinned rather than the sample's default, so "same version" really is equal.
 			cfg.K8s.Operator.Image = operatorImageRef("1.4.0")
-			rr := &recRunner{outQueue: [][]byte{operatorDeployJSON(tc.existing)}}
+			rr := fakeFrom(replies{outQueue: [][]byte{operatorDeployJSON(tc.existing)}})
 			c := NewCluster(rr, cfg, nil, nil)
 			asked := false
 			c.Confirm = func(string) (bool, error) { asked = true; return false, nil }
@@ -269,7 +269,7 @@ func TestConfirmNoDowngradeAsksNothingWhenNotADowngrade(t *testing.T) {
 			if asked {
 				t.Error("an upgrade or same-version apply must not ask at all")
 			}
-			calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+			calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 			if len(calls) != 4 {
 				t.Fatalf("made %d calls after the probe, want 4 "+
 					"(operator read + namespace + regcred + bundle)", len(calls))
@@ -286,7 +286,7 @@ func TestConfirmNoDowngradeAsksNothingWhenNotADowngrade(t *testing.T) {
 func TestConfirmNoDowngradeIsNotSkippedByAFailedRead(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{outErr: errFake} // every read fails: the list AND the fallback
+	rr := fakeFrom(replies{outErr: errFake}) // every read fails: the list AND the fallback
 	c := NewCluster(rr, cfg, nil, nil)
 	asked := false
 	c.Confirm = func(string) (bool, error) { asked = true; return true, nil }
@@ -301,7 +301,7 @@ func TestConfirmNoDowngradeIsNotSkippedByAFailedRead(t *testing.T) {
 	if asked {
 		t.Error("a read nobody could make is not a downgrade to ask about")
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"})
 	if len(calls) != 2 {
 		t.Fatalf("made %d calls after the probe, want 2 (the list and its fallback, no apply): %+v", len(calls), calls)
 	}
@@ -347,8 +347,8 @@ func TestConfirmNoDowngradeStillAsksWhenTheFallbackFindsANewerOperator(t *testin
 				}
 			}
 			applied := 0
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					applied++
 				}
 			}

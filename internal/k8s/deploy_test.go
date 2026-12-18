@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
 
 // logBuf builds a step-logger func that appends every formatted line to a
@@ -22,89 +22,42 @@ func logBuf() (func(string, ...any), *bytes.Buffer) {
 
 func TestDeployBrokerApply(t *testing.T) {
 	cfg := loadK8s(t)
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
-	if err := c.DeployBroker(context.Background(), false); err != nil {
+	if err := c.DeployBroker(context.Background()); err != nil {
 		t.Fatalf("DeployBroker: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: brokerResource})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: brokerResource})
 	if len(calls) != 1 {
-		t.Fatalf("DeployBroker(keepYAML=false) made %d calls after the probe, want 1 apply", len(calls))
+		t.Fatalf("DeployBroker made %d calls after the probe, want 1 apply", len(calls))
 	}
 	got := calls[0]
-	if got.method != "RunInput" || got.name != "kubectl" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
+	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
 		t.Fatalf("DeployBroker argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(got.stdin, "dev-broker") {
-		t.Errorf("rendered CR missing the broker name:\n%s", got.stdin)
-	}
-}
-
-// TestDeployBrokerKeepYAML: with keepYAML set, the rendered manifest is written to
-// .broker.yaml in the working directory and is byte-identical to what was applied.
-func TestDeployBrokerKeepYAML(t *testing.T) {
-	cfg := loadK8s(t) // load before chdir: sampleFixture is a relative path
-	t.Chdir(t.TempDir())
-	rr := &recRunner{}
-	c := NewCluster(rr, cfg, nil, nil)
-	if err := c.DeployBroker(context.Background(), true); err != nil {
-		t.Fatalf("DeployBroker: %v", err)
-	}
-	data, err := os.ReadFile(brokerYAMLFile)
-	if err != nil {
-		t.Fatalf("reading %s: %v", brokerYAMLFile, err)
-	}
-	if string(data) != rr.last().stdin {
-		t.Errorf("%s differs from the applied manifest", brokerYAMLFile)
-	}
-}
-
-// TestDeployBrokerKeepYAMLWriteError proves a failed .broker.yaml write (disk full,
-// permission denied, path collision) fails loud and never applies -- otherwise a
-// user would believe the manifest was saved for review/VCS when it was not.
-func TestDeployBrokerKeepYAMLWriteError(t *testing.T) {
-	cfg := loadK8s(t) // load before chdir: sampleFixture is a relative path
-	t.Chdir(t.TempDir())
-	// Occupy the path with a directory so os.WriteFile fails cross-platform.
-	if err := os.Mkdir(brokerYAMLFile, 0o755); err != nil {
-		t.Fatalf("Mkdir %s: %v", brokerYAMLFile, err)
-	}
-	rr := &recRunner{}
-	c := NewCluster(rr, cfg, nil, nil)
-	err := c.DeployBroker(context.Background(), true)
-	if err == nil || !strings.Contains(err.Error(), brokerYAMLFile) {
-		t.Fatalf("DeployBroker error = %v, want it to name %s", err, brokerYAMLFile)
-	}
-	// The probe ran (it precedes the write); nothing after it may have.
-	if calls := rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: brokerResource}); len(calls) != 0 {
-		t.Errorf("DeployBroker should abort before applying when the write fails; got %d calls after the probe", len(calls))
+	if !strings.Contains(string(got.Stdin), "dev-broker") {
+		t.Errorf("rendered CR missing the broker name:\n%s", string(got.Stdin))
 	}
 }
 
 // TestDeployBrokerStopsOnPreflightFailure is the layer-7 ordering guarantee: when
-// the probe says no, nothing is written and nothing is applied. Without this the
-// preflight would be decoration -- a check whose failure still let the work proceed.
+// the probe says no, nothing is applied. Without this the preflight would be decoration --
+// a check whose failure still let the work proceed.
 func TestDeployBrokerStopsOnPreflightFailure(t *testing.T) {
-	cfg := loadK8s(t) // load before chdir: sampleFixture is a relative path
-	dir := t.TempDir()
-	t.Chdir(dir)
-	rr := &recRunner{canI: "no"}
+	cfg := loadK8s(t)
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, cfg, nil, nil)
 
-	err := c.DeployBroker(context.Background(), true)
+	err := c.DeployBroker(context.Background())
 	if err == nil {
 		t.Fatal("DeployBroker must fail when the permission probe answers no")
 	}
 	if !strings.Contains(err.Error(), "not allowed to create") {
 		t.Errorf("error = %v, want it to say the permission was refused", err)
 	}
-	// Nonzero, and nothing done: no manifest on disk...
-	if _, statErr := os.Stat(brokerYAMLFile); statErr == nil {
-		t.Errorf("%s was written despite a failed preflight", brokerYAMLFile)
-	}
-	// ...and no call beyond the probe itself.
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(rr.calls), rr.calls)
+	// Nonzero, and nothing done: no call beyond the probe itself.
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -113,10 +66,10 @@ func TestDeployBrokerStopsOnPreflightFailure(t *testing.T) {
 // The tool never offers to log in on the operator's behalf.
 func TestPreflightUnreachableClusterHints(t *testing.T) {
 	cfg := loadK8s(t)
-	rr := &recRunner{canIErr: errFake}
+	rr := fakeFrom(replies{canIErr: errFake})
 	c := NewCluster(rr, cfg, nil, nil)
 
-	err := c.DeployBroker(context.Background(), false)
+	err := c.DeployBroker(context.Background())
 	if err == nil {
 		t.Fatal("DeployBroker must fail when the cluster cannot be reached")
 	}
@@ -130,35 +83,35 @@ func TestPreflightUnreachableClusterHints(t *testing.T) {
 	if !strings.Contains(msg, errFake.Error()) {
 		t.Errorf("error = %v, want it to carry the CLI's own failure", msg)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls made after an unreachable cluster, want only the probe", len(rr.calls))
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls made after an unreachable cluster, want only the probe", len(rr.Calls()))
 	}
 }
 
 func TestDeleteBrokerNoPurge(t *testing.T) {
 	cfg := loadK8s(t)
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteBroker(context.Background(), false); err != nil {
 		t.Fatalf("DeleteBroker: %v", err)
 	}
-	if calls := rr.afterPreflight(t, "delete", brokerResource); len(calls) != 1 {
+	if calls := afterPreflight(t, rr, "delete", brokerResource); len(calls) != 1 {
 		t.Fatalf("DeleteBroker(purge=false) made %d calls after the probe, want 1 (CR delete, no PVCs)", len(calls))
 	}
-	got := rr.last()
-	if got.method != "RunInput" || !eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+	got := lastCall(rr)
+	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 		t.Errorf("DeleteBroker argv = %+v, want RunInput kubectl [delete -f - --ignore-not-found --timeout=300s]", got)
 	}
 }
 
 func TestDeleteBrokerPurgeHA(t *testing.T) {
 	cfg := loadK8s(t) // redundancy.enabled: true
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteBroker(context.Background(), true); err != nil {
 		t.Fatalf("DeleteBroker: %v", err)
 	}
-	calls := rr.afterPreflights(t,
+	calls := afterPreflights(t, rr,
 		rbac.Probe{Verb: "delete", Resource: brokerResource},
 		rbac.Probe{Verb: "delete", Resource: "persistentvolumeclaims"})
 	if len(calls) != 4 {
@@ -172,7 +125,7 @@ func TestDeleteBrokerPurgeHA(t *testing.T) {
 	for i, pvc := range wantPVCs {
 		got := calls[i+1]
 		want := []string{"delete", "pvc", pvc, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-		if got.method != "Run" || !eqArgs(got.args, want) {
+		if !viaRun(got) || !eqArgs(argsOf(got), want) {
 			t.Errorf("PVC delete[%d] = %+v, want Run kubectl %v", i, got, want)
 		}
 	}
@@ -181,12 +134,12 @@ func TestDeleteBrokerPurgeHA(t *testing.T) {
 func TestDeleteBrokerPurgeStandalone(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.Redundancy.Enabled = "false"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteBroker(context.Background(), true); err != nil {
 		t.Fatalf("DeleteBroker: %v", err)
 	}
-	calls := rr.afterPreflights(t,
+	calls := afterPreflights(t, rr,
 		rbac.Probe{Verb: "delete", Resource: brokerResource},
 		rbac.Probe{Verb: "delete", Resource: "persistentvolumeclaims"})
 	if len(calls) != 2 {
@@ -194,8 +147,8 @@ func TestDeleteBrokerPurgeStandalone(t *testing.T) {
 	}
 	got := calls[1]
 	want := []string{"delete", "pvc", "data-dev-broker-pubsubplus-p-0", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-	if !eqArgs(got.args, want) {
-		t.Errorf("PVC delete = %v, want %v", got.args, want)
+	if !eqArgs(argsOf(got), want) {
+		t.Errorf("PVC delete = %v, want %v", argsOf(got), want)
 	}
 }
 
@@ -207,7 +160,7 @@ func TestDeleteBrokerPurgeStandalone(t *testing.T) {
 // names every PVC that survived.
 func TestDeleteBrokerPurgeSwallowsPVCError(t *testing.T) {
 	cfg := loadK8s(t) // redundancy.enabled: true
-	rr := &recRunner{runErr: errFake}
+	rr := fakeFrom(replies{runErr: errFake})
 	log, buf := logBuf()
 	c := NewCluster(rr, cfg, log, nil)
 	err := c.DeleteBroker(context.Background(), true)
@@ -226,7 +179,7 @@ func TestDeleteBrokerPurgeSwallowsPVCError(t *testing.T) {
 	if !errors.Is(err, errFake) {
 		t.Errorf("DeleteBroker error = %v, want it to wrap the underlying cause", err)
 	}
-	if calls := rr.afterPreflights(t,
+	if calls := afterPreflights(t, rr,
 		rbac.Probe{Verb: "delete", Resource: brokerResource},
 		rbac.Probe{Verb: "delete", Resource: "persistentvolumeclaims"}); len(calls) != 4 {
 		t.Fatalf("all PVC deletes should still be attempted; got %d calls after the probe, want 4", len(calls))
@@ -240,13 +193,13 @@ func TestDeleteBrokerPurgeSwallowsPVCError(t *testing.T) {
 // issues one delete per HA role and returns nil with the success line logged.
 func TestDeleteBrokerPurgeAllSucceed(t *testing.T) {
 	cfg := loadK8s(t) // redundancy.enabled: true -> 3 HA roles
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	log, buf := logBuf()
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.DeleteBroker(context.Background(), true); err != nil {
 		t.Fatalf("DeleteBroker: %v", err)
 	}
-	calls := rr.afterPreflights(t,
+	calls := afterPreflights(t, rr,
 		rbac.Probe{Verb: "delete", Resource: brokerResource},
 		rbac.Probe{Verb: "delete", Resource: "persistentvolumeclaims"})
 	if len(calls) != 4 {
@@ -261,13 +214,13 @@ func TestDeleteBrokerPurgeAllSucceed(t *testing.T) {
 // all -- only the CR delete runs, and the kept-PVCs line is logged.
 func TestDeleteBrokerNoPurgeIssuesNoPVCDeletes(t *testing.T) {
 	cfg := loadK8s(t)
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	log, buf := logBuf()
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.DeleteBroker(context.Background(), false); err != nil {
 		t.Fatalf("DeleteBroker: %v", err)
 	}
-	calls := rr.afterPreflight(t, "delete", brokerResource)
+	calls := afterPreflight(t, rr, "delete", brokerResource)
 	if len(calls) != 1 {
 		t.Fatalf("DeleteBroker(purge=false) made %d calls after the probe, want 1 (CR delete only, no PVC deletes)", len(calls))
 	}
@@ -283,7 +236,7 @@ func TestDeleteBrokerNoPurgeIssuesNoPVCDeletes(t *testing.T) {
 func TestDeleteBrokerLogsPVCOutcome(t *testing.T) {
 	t.Run("kept", func(t *testing.T) {
 		cfg := loadK8s(t)
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		log, buf := logBuf()
 		c := NewCluster(rr, cfg, log, nil)
 		if err := c.DeleteBroker(context.Background(), false); err != nil {
@@ -299,7 +252,7 @@ func TestDeleteBrokerLogsPVCOutcome(t *testing.T) {
 	})
 	t.Run("deleted", func(t *testing.T) {
 		cfg := loadK8s(t) // redundancy.enabled: true -> three PVCs, three per-role log lines
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		log, buf := logBuf()
 		c := NewCluster(rr, cfg, log, nil)
 		if err := c.DeleteBroker(context.Background(), true); err != nil {
@@ -337,7 +290,7 @@ func TestDeleteBrokerProbesClaimsOnlyWhenPurging(t *testing.T) {
 		{"a purge that deletes no claim does not", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			cfg := haCfg()
 			if tc.mounted {
 				cfg.K8s.Storage.CustomVolumeMount = map[string]string{"primary": "pvc-p", "backup": "pvc-b", "monitor": "pvc-m"}
@@ -346,7 +299,7 @@ func TestDeleteBrokerProbesClaimsOnlyWhenPurging(t *testing.T) {
 			if err := c.DeleteBroker(context.Background(), tc.purge); err != nil {
 				t.Fatalf("DeleteBroker: %v", err)
 			}
-			_, found := rr.probedNamespace("delete", "persistentvolumeclaims")
+			_, found := probedNamespace(rr, "delete", "persistentvolumeclaims")
 			if found != tc.want {
 				t.Errorf("probed claims = %v, want %v", found, tc.want)
 			}
@@ -375,10 +328,11 @@ func TestPreflightDeployAsksForEveryWriteUpFront(t *testing.T) {
 			if tc.owned {
 				cfg = adminCfg()
 			}
-			rr := &recRunner{canIByResource: map[string]string{}}
+			refused := map[string]string{}
 			if tc.refuse != "" {
-				rr.canIByResource[tc.refuse] = "no"
+				refused[tc.refuse] = "no"
 			}
+			rr := fakeFrom(replies{canIByResource: refused})
 			err := NewCluster(rr, cfg, nil, nil).PreflightDeploy(context.Background())
 			if (err != nil) != (tc.refuse != "") {
 				t.Fatalf("PreflightDeploy err = %v, want a refusal: %v", err, tc.refuse != "")
@@ -386,18 +340,18 @@ func TestPreflightDeployAsksForEveryWriteUpFront(t *testing.T) {
 			if tc.refuse != "" && !strings.Contains(err.Error(), "not allowed to create "+tc.refuse) {
 				t.Errorf("err = %v, want the refused create named", err)
 			}
-			for _, call := range rr.calls {
-				if !isCanI(call.args) {
+			for _, call := range rr.Calls() {
+				if !isCanI(argsOf(call)) {
 					t.Errorf("a preflight issues probes only, got %+v", call)
 				}
 			}
-			if _, ok := rr.probedNamespace("create", brokerResource); !ok {
+			if _, ok := probedNamespace(rr, "create", brokerResource); !ok {
 				t.Error("creating the broker resource must be asked about")
 			}
-			if _, ok := rr.probedNamespace("create", "secrets"); ok != tc.wantSecrets {
+			if _, ok := probedNamespace(rr, "create", "secrets"); ok != tc.wantSecrets {
 				t.Errorf("probed secrets = %v, want %v", ok, tc.wantSecrets)
 			}
-			if _, ok := rr.probedNamespace("get", brokerResource); ok {
+			if _, ok := probedNamespace(rr, "get", brokerResource); ok {
 				t.Error("reading the broker back is not a write, so it is not probed as a requirement")
 			}
 		})
@@ -432,10 +386,11 @@ func TestPreflightRemovalAsksForEveryDeleteUpFront(t *testing.T) {
 			if tc.mounted {
 				cfg.K8s.Storage.CustomVolumeMount = map[string]string{"primary": "pvc-p", "backup": "pvc-b", "monitor": "pvc-m"}
 			}
-			rr := &recRunner{canIByResource: map[string]string{}}
+			refused := map[string]string{}
 			if tc.refuse != "" {
-				rr.canIByResource[tc.refuse] = "no"
+				refused[tc.refuse] = "no"
 			}
+			rr := fakeFrom(replies{canIByResource: refused})
 			err := NewCluster(rr, cfg, nil, nil).PreflightRemoval(context.Background(), tc.purge)
 			if (err != nil) != (tc.refuse != "") {
 				t.Fatalf("PreflightRemoval err = %v, want a refusal: %v", err, tc.refuse != "")
@@ -443,18 +398,18 @@ func TestPreflightRemovalAsksForEveryDeleteUpFront(t *testing.T) {
 			if tc.refuse != "" && !strings.Contains(err.Error(), "not allowed to delete "+tc.refuse) {
 				t.Errorf("err = %v, want the refused delete named", err)
 			}
-			for _, call := range rr.calls {
-				if !isCanI(call.args) {
+			for _, call := range rr.Calls() {
+				if !isCanI(argsOf(call)) {
 					t.Errorf("a preflight issues probes only, got %+v", call)
 				}
 			}
-			if _, ok := rr.probedNamespace("delete", brokerResource); !ok {
+			if _, ok := probedNamespace(rr, "delete", brokerResource); !ok {
 				t.Error("the broker CR delete must be asked about")
 			}
-			if _, ok := rr.probedNamespace("delete", "persistentvolumeclaims"); ok != tc.wantClaims {
+			if _, ok := probedNamespace(rr, "delete", "persistentvolumeclaims"); ok != tc.wantClaims {
 				t.Errorf("probed claims = %v, want %v", ok, tc.wantClaims)
 			}
-			if _, ok := rr.probedNamespace("delete", "secrets"); ok != tc.wantSecrets {
+			if _, ok := probedNamespace(rr, "delete", "secrets"); ok != tc.wantSecrets {
 				t.Errorf("probed secrets = %v, want %v", ok, tc.wantSecrets)
 			}
 		})
@@ -478,7 +433,7 @@ func brokerJSON(name string) []byte {
 func TestConfirmBrokerAppliedAcceptsTheObjectItApplied(t *testing.T) {
 	cfg := loadK8s(t)
 	log, buf := logBuf()
-	rr := &recRunner{out: brokerJSON(cfg.K8s.Name)}
+	rr := fakeFrom(replies{out: brokerJSON(cfg.K8s.Name)})
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.ConfirmBrokerApplied(context.Background()); err != nil {
 		t.Fatalf("ConfirmBrokerApplied: %v", err)
@@ -494,7 +449,7 @@ func TestConfirmBrokerAppliedAcceptsTheObjectItApplied(t *testing.T) {
 // that into the alarming answer would fail ~200 wiring tests and every dry run.
 func TestConfirmBrokerAppliedTreatsSilenceAsSkipped(t *testing.T) {
 	out := &bytes.Buffer{}
-	c := NewCluster(&recRunner{}, loadK8s(t), nil, out)
+	c := NewCluster(fakeFrom(replies{}), loadK8s(t), nil, out)
 	if err := c.ConfirmBrokerApplied(context.Background()); err != nil {
 		t.Fatalf("an empty answer is not evidence of absence: %v", err)
 	}
@@ -507,7 +462,7 @@ func TestConfirmBrokerAppliedTreatsSilenceAsSkipped(t *testing.T) {
 // for: the apply was accepted and the object is not in the cluster. The message has to
 // name both likely causes, because neither is visible from the apply's own output.
 func TestConfirmBrokerAppliedFailsWhenTheObjectIsNotThere(t *testing.T) {
-	rr := &recRunner{out: []byte(`{"items":[]}`)}
+	rr := fakeFrom(replies{out: []byte(`{"items":[]}`)})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	err := c.ConfirmBrokerApplied(context.Background())
 	if err == nil {
@@ -523,7 +478,7 @@ func TestConfirmBrokerAppliedFailsWhenTheObjectIsNotThere(t *testing.T) {
 // TestConfirmBrokerAppliedFailsOnADifferentObject: a reply carrying something else is
 // not the broker being confirmed, so it cannot stand in for it.
 func TestConfirmBrokerAppliedFailsOnADifferentObject(t *testing.T) {
-	rr := &recRunner{out: brokerJSON("someone-elses-broker")}
+	rr := fakeFrom(replies{out: brokerJSON("someone-elses-broker")})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	if err := c.ConfirmBrokerApplied(context.Background()); err == nil {
 		t.Fatal("a different object must not confirm this deploy")
@@ -542,7 +497,7 @@ const forbiddenGet = `Error from server (Forbidden): pubsubpluseventbrokers.pubs
 func TestConfirmBrokerAppliedWarnsWhenTheReadBackIsRefused(t *testing.T) {
 	cfg := loadK8s(t)
 	log, buf := logBuf()
-	rr := &recRunner{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}
+	rr := fakeFrom(replies{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet})
 	c := NewCluster(rr, cfg, log, nil)
 	if err := c.ConfirmBrokerApplied(context.Background()); err != nil {
 		t.Fatalf("a refused read-back must warn, not fail the deploy: %v", err)
@@ -561,10 +516,10 @@ func TestConfirmBrokerAppliedWarnsWhenTheReadBackIsRefused(t *testing.T) {
 func TestConfirmBrokerAppliedSurfacesReadFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		rr   *recRunner
+		rr   *runnertest.Fake
 	}{
-		{"the read fails", &recRunner{outErr: errors.New("connection refused")}},
-		{"the answer will not decode", &recRunner{out: []byte("not json at all")}},
+		{"the read fails", fakeFrom(replies{outErr: errors.New("connection refused")})},
+		{"the answer will not decode", fakeFrom(replies{out: []byte("not json at all")})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewCluster(tc.rr, loadK8s(t), nil, nil)
@@ -594,13 +549,13 @@ func TestDeleteDataKeepsEveryCustomMountedClaim(t *testing.T) {
 		"primary": "pvc-p", "backup": "pvc-b", "monitor": "pvc-m",
 	}
 	log, buf := logBuf()
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, log, &bytes.Buffer{})
 	if err := c.DeleteBroker(context.Background(), true); err != nil {
 		t.Fatalf("DeleteBroker(purge): %v", err)
 	}
-	for _, call := range rr.calls {
-		for _, a := range call.args {
+	for _, call := range rr.Calls() {
+		for _, a := range argsOf(call) {
 			if a == "pvc" {
 				t.Fatalf("no PVC may be deleted when every node is custom-mounted: %+v", call)
 			}
@@ -626,16 +581,16 @@ func TestDeleteDataDeletesOnlyTheProvisionedClaims(t *testing.T) {
 	cfg.K8s.Storage.Class = ""
 	cfg.K8s.Storage.CustomVolumeMount = map[string]string{"monitor": "pvc-m"}
 	log, buf := logBuf()
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, log, &bytes.Buffer{})
 	if err := c.DeleteBroker(context.Background(), true); err != nil {
 		t.Fatalf("DeleteBroker(purge): %v", err)
 	}
 	var deleted []string
-	for _, call := range rr.calls {
-		for i, a := range call.args {
-			if a == "pvc" && i+1 < len(call.args) {
-				deleted = append(deleted, call.args[i+1])
+	for _, call := range rr.Calls() {
+		for i, a := range argsOf(call) {
+			if a == "pvc" && i+1 < len(argsOf(call)) {
+				deleted = append(deleted, argsOf(call)[i+1])
 			}
 		}
 	}
@@ -658,11 +613,11 @@ func TestDeleteDataDeletesOnlyTheProvisionedClaims(t *testing.T) {
 func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Name = "Bad_Name"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	ctx := context.Background()
 	for name, err := range map[string]error{
-		"deploy":   c.DeployBroker(ctx, false),
+		"deploy":   c.DeployBroker(ctx),
 		"remove":   c.DeleteBroker(ctx, false),
 		"generate": func() error { _, err := GenBroker(cfg); return err }(),
 	} {
@@ -670,9 +625,9 @@ func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
 			t.Errorf("%s: want the module's problems, got %v", name, err)
 		}
 	}
-	for _, call := range rr.calls {
-		if call.method == "RunInput" {
-			t.Errorf("nothing may be applied or deleted: %s %v", call.name, call.args)
+	for _, call := range rr.Calls() {
+		if viaRunInput(call) {
+			t.Errorf("nothing may be applied or deleted: %s %v", call.Argv[0], argsOf(call))
 		}
 	}
 }
@@ -681,18 +636,18 @@ func TestBrokerVerbsStopOnARefusedResource(t *testing.T) {
 // before anything is deleted, and a delete that fails is returned, not swallowed.
 func TestDeleteBrokerStopsOnARefusedPermissionOrAFailedDelete(t *testing.T) {
 	t.Run("refused probe", func(t *testing.T) {
-		rr := &recRunner{canI: "no"}
+		rr := fakeFrom(replies{canI: "no"})
 		if err := NewCluster(rr, loadK8s(t), nil, nil).DeleteBroker(context.Background(), false); err == nil {
 			t.Fatal("DeleteBroker must fail when the probe is refused")
 		}
-		for _, call := range rr.calls {
-			if call.method == "RunInput" {
+		for _, call := range rr.Calls() {
+			if viaRunInput(call) {
 				t.Errorf("nothing may be deleted after a refusal: %+v", call)
 			}
 		}
 	})
 	t.Run("failed delete", func(t *testing.T) {
-		rr := &recRunner{runInputErr: errFake}
+		rr := fakeFrom(replies{runInputErr: errFake})
 		if err := NewCluster(rr, loadK8s(t), nil, nil).DeleteBroker(context.Background(), false); !errors.Is(err, errFake) {
 			t.Errorf("DeleteBroker = %v, want the failed delete returned", err)
 		}

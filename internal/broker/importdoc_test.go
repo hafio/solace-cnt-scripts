@@ -1,13 +1,12 @@
 package broker
 
 import (
-	"bytes"
 	"flag"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/hafio/go-deploy-utility/notice"
 )
 
@@ -28,18 +27,8 @@ const importDocPath = "../../docs/import.md"
 // stale, so they cannot.
 func TestImportDocs(t *testing.T) {
 	got := renderImportDocs()
-	if *update {
-		if err := os.WriteFile(importDocPath, got, 0o644); err != nil {
-			t.Fatalf("write %s: %v", importDocPath, err)
-		}
-		return
-	}
-	want, err := os.ReadFile(importDocPath)
-	if err != nil {
-		t.Fatalf("read %s (regenerate: go test ./internal/broker -update): %v", importDocPath, err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("%s is stale -- regenerate with: go test ./internal/broker -update", importDocPath)
+	if err := goldentest.File(importDocPath, got, *update); err != nil {
+		t.Error(err, "-- regenerate with: go test ./internal/broker -update")
 	}
 }
 
@@ -80,18 +69,8 @@ func TestOnlyOneSectionIsAppliedFirst(t *testing.T) {
 // supportNotice is internal/cli's notice of the same name, rebuilt here because a test in
 // one package cannot import another's. TestEveryDocCarriesTheSupportNotice (internal/cli)
 // fails if docs/import.md -- rendered from this one -- ever differs from the shared form.
-var supportNotice = mustNotice("solace-util", "tool",
+var supportNotice = notice.Must("solace-util", "tool",
 	"the Solace PubSub+ Event Broker or the EventBroker Operator that it deploys and operates")
-
-// mustNotice builds a notice or panics: the arguments are constants, so a failure is a
-// wiring bug that should stop the test binary rather than skip a check.
-func mustNotice(name, kind, covers string) notice.Notice {
-	n, err := notice.New(name, kind, covers)
-	if err != nil {
-		panic(fmt.Sprintf("build the support notice for %s: %v", name, err))
-	}
-	return n
-}
 
 func renderImportDocs() []byte {
 	var b strings.Builder

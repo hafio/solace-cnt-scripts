@@ -8,6 +8,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
 
 // The euid guard cli.prepare runs (container.GuardPodmanEUID) is the one place the
@@ -45,9 +46,9 @@ func writeRootlessPodmanEnv(t *testing.T) string {
 // runGuarded runs args with a capturing non-Echo runner at the given euid, and
 // returns stdout, the error, and the runner so a caller can assert on what was NOT
 // called.
-func runGuarded(t *testing.T, euid int, args ...string) (string, error, *opRunner) {
+func runGuarded(t *testing.T, euid int, args ...string) (string, error, *runnertest.Fake) {
 	t.Helper()
-	rr := &opRunner{}
+	rr := opFake(ops{})
 	out, err := runRootWith(t, args, func(a *App) {
 		a.Geteuid = func() int { return euid }
 		a.NewRunner = func(*App) runner.Runner { return rr }
@@ -95,8 +96,8 @@ func TestPodmanEUIDGuardRefusesBeforeAnyCommand(t *testing.T) {
 			if code := exitcode.Code(err); code != exitcode.Usage {
 				t.Errorf("exit code = %d, want %d (usage)", code, exitcode.Usage)
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("nothing may reach the engine once the euid is wrong:\n%+v", rr.calls)
+			if len(opCalls(rr)) != 0 {
+				t.Errorf("nothing may reach the engine once the euid is wrong:\n%+v", opCalls(rr))
 			}
 			if out != "" {
 				t.Errorf("a refused command reports no rows, got stdout:\n%s", out)
@@ -123,7 +124,7 @@ func TestPodmanEUIDGuardSkips(t *testing.T) {
 
 	t.Run("non-posix euid", func(t *testing.T) {
 		_, _, rr := runGuarded(t, -1, "broker", "status", "--platform", "podman", "--env", sample)
-		if len(rr.calls) == 0 {
+		if len(opCalls(rr)) == 0 {
 			t.Error("with no POSIX euid there is nothing to compare, so the command proceeds")
 		}
 	})
@@ -131,7 +132,7 @@ func TestPodmanEUIDGuardSkips(t *testing.T) {
 	for _, euid := range []int{0, 1000} {
 		t.Run("docker is never guarded", func(t *testing.T) {
 			_, _, rr := runGuarded(t, euid, "broker", "status", "--platform", "docker", "--env", sample)
-			if len(rr.calls) == 0 {
+			if len(opCalls(rr)) == 0 {
 				t.Errorf("euid %d: docker has no rootless mode in this schema", euid)
 			}
 		})
@@ -161,8 +162,8 @@ func TestGenerateIgnoresTheEUID(t *testing.T) {
 			if !strings.Contains(out, "\n[Unit]\n") {
 				t.Errorf("expected a quadlet unit on stdout, got:\n%s", out)
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("generate reaches no host at all:\n%+v", rr.calls)
+			if len(opCalls(rr)) != 0 {
+				t.Errorf("generate reaches no host at all:\n%+v", opCalls(rr))
 			}
 		})
 	}

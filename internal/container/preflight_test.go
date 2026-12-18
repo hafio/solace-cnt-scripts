@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/config"
 	"solace/internal/render"
@@ -42,11 +43,11 @@ func TestPreflightRunsBeforeAnything(t *testing.T) {
 			m.Geteuid = func() int { return 0 }
 			_ = tc.call(m) // the operation's own outcome is asserted elsewhere
 
-			if len(rr.calls) == 0 {
+			if len(capCalls(rr)) == 0 {
 				t.Fatal("no calls recorded: the read-only `info` probe must run first")
 			}
-			first := rr.calls[0]
-			if first.method != "Output" || !eqArgs(first.args, []string{"info"}) {
+			first := capCalls(rr)[0]
+			if !viaOutput(first.call) || !eqArgs(first.args, []string{"info"}) {
 				t.Fatalf("first call = %+v, want the Output `info` probe", first)
 			}
 			if first.name != string(tc.p) {
@@ -64,7 +65,7 @@ func TestPreflightRunsBeforeAnything(t *testing.T) {
 func TestPreflightFailureStopsTheDeploy(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
 	m, rr, _ := newCapMgr(cfg, config.Docker)
-	rr.outFail = failOn("info")
+	capOutFail(rr, failOn("info"))
 
 	err := m.Deploy(context.Background(), config.Primary)
 	if err == nil {
@@ -81,8 +82,8 @@ func TestPreflightFailureStopsTheDeploy(t *testing.T) {
 		t.Errorf("error = %v, want it to carry the engine's own error", msg)
 	}
 	// Nothing else run: no compose, no probe, no secret.
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(rr.calls), rr.calls)
+	if len(capCalls(rr)) != 1 {
+		t.Errorf("%d calls made after a failed preflight, want only the probe: %+v", len(capCalls(rr)), capCalls(rr))
 	}
 }
 
@@ -103,12 +104,12 @@ func TestPreflightFailureStopsLifecycle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-			rr.outFail = failOn("info")
+			capOutFail(rr, failOn("info"))
 			if err := tc.call(m); err == nil {
 				t.Fatalf("%s must fail when the engine cannot be reached", tc.name)
 			}
-			if len(rr.calls) != 1 {
-				t.Errorf("%d call(s) made after a failed preflight, want only the probe: %+v", len(rr.calls), rr.calls)
+			if len(capCalls(rr)) != 1 {
+				t.Errorf("%d call(s) made after a failed preflight, want only the probe: %+v", len(capCalls(rr)), capCalls(rr))
 			}
 		})
 	}
@@ -135,7 +136,7 @@ func TestPreflightHintIsPlatformShaped(t *testing.T) {
 			cfg := ctrCfg(tc.p, "false")
 			cfg.Podman.Rootful = !tc.rootless
 			m, rr, _ := newCapMgr(cfg, tc.p)
-			rr.outFail = failOn("info")
+			capOutFail(rr, failOn("info"))
 
 			err := m.Preflight(context.Background())
 			if err == nil {
@@ -322,13 +323,13 @@ func TestAnEngineThatDoesNotAnswerRunsNothingElse(t *testing.T) {
 			cfg.Podman.QuadletDir = t.TempDir()
 			m, rr, _ := newCapMgr(cfg, tc.p)
 			m.Geteuid = func() int { return 0 }
-			rr.outErr = errors.New("daemon is down")
+			capOutErr(rr, errors.New("daemon is down"))
 			err := tc.call(m)
 			if err == nil || !strings.Contains(err.Error(), "daemon is down") {
 				t.Fatalf("err = %v, want the engine's own error", err)
 			}
-			if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, []string{"info"}) {
-				t.Errorf("calls = %+v, want `info` alone", rr.calls)
+			if len(capCalls(rr)) != 1 || !eqArgs(capCalls(rr)[0].args, []string{"info"}) {
+				t.Errorf("calls = %+v, want `info` alone", capCalls(rr))
 			}
 			if m.EngineChecked {
 				t.Error("a refused check must not count as made")
@@ -342,9 +343,9 @@ func TestAnEngineThatDoesNotAnswerRunsNothingElse(t *testing.T) {
 // is believed, and a check that failed is asked again by the next entry.
 func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 	ctx := context.Background()
-	infos := func(rr *capRunner) int {
+	infos := func(rr *runnertest.Fake) int {
 		n := 0
-		for _, c := range rr.calls {
+		for _, c := range capCalls(rr) {
 			if eqArgs(c.args, []string{"info"}) {
 				n++
 			}
@@ -360,7 +361,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if n := infos(rr); n != 1 {
-			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.calls)
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, capCalls(rr))
 		}
 	})
 	t.Run("a deploy checks once however many steps need it", func(t *testing.T) {
@@ -370,7 +371,7 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if n := infos(rr); n != 1 {
-			t.Errorf("%d `info` calls, want 1:\n%+v", n, rr.calls)
+			t.Errorf("%d `info` calls, want 1:\n%+v", n, capCalls(rr))
 		}
 	})
 	t.Run("a check the caller already made is not made again", func(t *testing.T) {
@@ -380,21 +381,21 @@ func TestTheEngineIsAskedOncePerManager(t *testing.T) {
 			t.Fatalf("Describe: %v", err)
 		}
 		if n := infos(rr); n != 0 {
-			t.Errorf("%d `info` calls, want none:\n%+v", n, rr.calls)
+			t.Errorf("%d `info` calls, want none:\n%+v", n, capCalls(rr))
 		}
 	})
 	t.Run("a failed check is asked again", func(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-		rr.outErr = errors.New("daemon is down")
+		capOutErr(rr, errors.New("daemon is down"))
 		if err := m.Status(ctx); err == nil {
 			t.Fatal("Status should fail on a refused check")
 		}
-		rr.outErr = nil
+		capOutErr(rr, nil)
 		if err := m.Status(ctx); err != nil {
 			t.Fatalf("Status after the daemon came up: %v", err)
 		}
 		if n := infos(rr); n != 2 {
-			t.Errorf("%d `info` calls, want 2 (one refused, one answered):\n%+v", n, rr.calls)
+			t.Errorf("%d `info` calls, want 2 (one refused, one answered):\n%+v", n, capCalls(rr))
 		}
 	})
 }

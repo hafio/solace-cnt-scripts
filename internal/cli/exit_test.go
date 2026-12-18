@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/exitcode/exitcodetest"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/spf13/cobra"
 )
 
@@ -214,32 +214,22 @@ func TestTheExitCodesFollowTheContract(t *testing.T) {
 	})
 }
 
-// interactiveFailRunner is runner.Echo with Attach reporting a session status. Every
-// other call still echoes, so the preflight and the argv assertions behave as they do
-// under the plain Echo runner and only the handed-over session fails.
-type interactiveFailRunner struct {
-	runner.Echo
-	code int
+// attachExits is a Fake whose Attach reports the session status code. Every other call
+// answers empty and succeeds, as under the plain Echo runner, so the preflight and the
+// argv assertions behave as they do there and only the handed-over session fails. Nothing
+// here depends on the command line Echo prints.
+func attachExits(code int) *runnertest.Fake {
+	return &runnertest.Fake{Script: runnertest.ByKind(nil, nil,
+		func(int, runnertest.Call) runnertest.Reply { return runnertest.Reply{Code: code} })}
 }
 
-func (r interactiveFailRunner) Attach(runner.Cmd, *os.File, *os.File, *os.File) (int, error) {
-	return r.code, nil
-}
-
-// runFailRunner is runner.Echo with a streamed Run failing -- the non-interactive
-// counterpart, for proving that the SAME status from a command that is not a handed-over
-// session is an ordinary failure. A captured read still echoes, so a preflight probe
+// runFails is a Fake whose streamed Run fails with err -- the non-interactive counterpart
+// of attachExits, for proving that the SAME status from a command that is not a handed-over
+// session is an ordinary failure. A captured read still answers empty, so a preflight probe
 // does not trip it.
-type runFailRunner struct {
-	runner.Echo
-	err error
-}
-
-func (r runFailRunner) Run(ctx context.Context, c runner.Cmd, stdout, stderr io.Writer) error {
-	if legacyMethod(c, stdout) != "Run" {
-		return r.Echo.Run(ctx, c, stdout, stderr)
-	}
-	return r.err
+func runFails(err error) *runnertest.Fake {
+	return &runnertest.Fake{Script: runnertest.ByKind(nil,
+		func(int, runnertest.Call) runnertest.Reply { return runnertest.Reply{Err: err} }, nil)}
 }
 
 // TestChildExitStatusIsScopedToInteractiveSessions is the property that matters
@@ -257,7 +247,7 @@ func TestChildExitStatusIsScopedToInteractiveSessions(t *testing.T) {
 	_, err := runRootWith(t, []string{"broker", "shell", "--env", env}, func(a *App) {
 		a.Interactive = func() bool { return true }
 		a.NewRunner = func(*App) runner.Runner {
-			return interactiveFailRunner{Echo: runner.Echo{W: io.Discard}, code: 7}
+			return attachExits(7)
 		}
 	})
 	if got := exitcode.Code(err); got != 7 {
@@ -266,7 +256,7 @@ func TestChildExitStatusIsScopedToInteractiveSessions(t *testing.T) {
 
 	_, err = runRootWith(t, []string{"broker", "logs", "--env", env}, func(a *App) {
 		a.NewRunner = func(*App) runner.Runner {
-			return runFailRunner{Echo: runner.Echo{W: io.Discard}, err: exitcode.Exited("kubectl", 7)}
+			return runFails(exitcode.Exited("kubectl", 7))
 		}
 	})
 	if got := exitcode.Code(err); got != exitcode.Failure {

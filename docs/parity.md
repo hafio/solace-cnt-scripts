@@ -234,6 +234,7 @@ Both tools follow every rule in this section today.
 | Redeploy over a running service | left to the platform; a change to a running service asks before anything is written, and `--no-prompt` approves | the same; `--restart` also approves, and recreates an unchanged service | aligned |
 | subuid range too small | asked of `podman info` and refused, with a `usermod` fix naming both ranges, in deploy and validate | the same | aligned |
 | Namespace gate details | discounts its own objects and what they own, terminating objects and the default token secret; probes `delete namespaces` before asking; never fails the remove | the same, with the custom resource as the root | aligned |
+| Output file (`-o`) | written to a new file beside the target and renamed over it, with the mode of the umask; a symbolic link or a device is refused; an existing file asks first, and `--no-prompt` approves | the same | aligned |
 
 ## Decisions
 

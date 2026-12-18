@@ -1184,9 +1184,17 @@ solace-util operator generate -e dev.yaml -o operator.yaml --no-prompt
 It buys three more things over a redirect: the file appears only if the render SUCCEEDED
 (a shell truncates the target before the command even runs, so a failure leaves a
 half-written file that looks like output), the secret-bearing Kubernetes stream stays out of
-terminal scrollback, and the file is created `0600` instead of inheriting the shell's
-default. An existing path is confirmed before it is replaced -- `--no-prompt` answers yes,
-and a run with no terminal keeps the file and says which flag would have proceeded.
+terminal scrollback, and the file is written beside the target and renamed over it, so a
+failed write leaves the previous file whole. An existing path is confirmed before it is
+replaced -- `--no-prompt` answers yes, and a run with no terminal keeps the file and says
+which flag would have proceeded. A symbolic link, a directory or a device named by `-o` is
+refused before anything is asked.
+
+The file takes the mode the umask gives it, as a shell redirect does -- `0644` under the
+common `022`, so every user of the host can read it. `broker generate` on Kubernetes,
+`operator generate`, `convert` and `export-config` put secrets in it: set `umask 077`
+first on a shared host. The new file belongs to whoever ran the command, and replacing a
+file needs write permission on its directory.
 
 The same `-o`/`--no-prompt` pair is on `examples` and `convert`: every command whose output
 is an artifact you keep answers the overwrite question the same way. There is no `--force`.
@@ -1515,10 +1523,11 @@ is a different thing from a configuration capture and is configured separately.
 
 The artifact carries every configured secret in the broker's encrypted form -- that
 is what makes it replayable by `import-config` -- so it is as sensitive as the env
-file itself, and `-o`/`--out` writes it `0600`.
+file itself, and `-o`/`--out` writes it with the mode the umask gives it (`0644` under
+`022`): set `umask 077` first on a shared host.
 
-**Write it outside a git working tree.** `0600` protects it from other users on the
-host and does nothing at all about `git add -A`. This repo ignores `/*.cli` and
+**Write it outside a git working tree.** An owner-only mode (`umask 077`) protects it from
+other users on the host and does nothing at all about `git add -A`. This repo ignores `/*.cli` and
 `/*.backup` at its own root as a backstop, but that only covers the two names an
 export happens to land on here -- `-o` takes any path, and a capture written into a
 subdirectory, or into another repo, is one commit away from being published. Keep
@@ -1528,7 +1537,8 @@ The broker also offers a `redact` form of `show current-config`, and this tool d
 not use it. Redaction strips exactly the credential material an import has to put
 back, so a redacted capture is an artifact `import-config` would refuse: the flag
 could only ever produce a file this tool declines to read. For a copy safe to
-circulate, redact a copy of the artifact yourself, and keep the real one `0600`.
+circulate, redact a copy of the artifact yourself, and keep the real one owner-only
+(`chmod 600`, or write it under `umask 077`).
 
 The broker runs `show current-config` **in series** with configuration commands, so
 while an export is running, other configuration changes on that broker wait. Do not

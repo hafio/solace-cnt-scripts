@@ -164,7 +164,7 @@ func (m *Manager) raiseNrOpen(ctx context.Context) error {
 	}
 	body := fmt.Sprintf("# Written by solace-util: the broker container needs nofile %d.\nfs.nr_open = %d\n",
 		config.ContainerNoFileHard, config.ContainerNoFileHard)
-	if _, err := m.writeArtifact(m.SysctlDropIn, []byte(body), "sysctl drop-in", 0o755); err != nil {
+	if _, err := m.writeArtifact(m.SysctlDropIn, []byte(body), "sysctl drop-in"); err != nil {
 		return err
 	}
 	return nil

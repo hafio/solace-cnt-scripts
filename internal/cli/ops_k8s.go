@@ -100,7 +100,7 @@ func opK8sDeploy(a *App) error {
 	if err := c.CreateSecrets(ctx); err != nil {
 		return err
 	}
-	if err := c.DeployBroker(ctx, false); err != nil {
+	if err := c.DeployBroker(ctx); err != nil {
 		return err
 	}
 	// Fire and forget, but not fire and hope: `apply` exiting 0 does not prove the

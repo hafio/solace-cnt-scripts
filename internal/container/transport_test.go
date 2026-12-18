@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -15,122 +13,164 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/broker"
 	"solace/internal/config"
 )
 
-// --- capturing fake runner.Runner ------------------------------------------
+// --- scripted runnertest.Fake -------------------------------------------------
+//
+// Every test holds a plain *runnertest.Fake. capFake builds one that answers every call with
+// nothing and success (bar the unit program below); a test shapes the answers by layering
+// them with capOutFor, capOutErr, capOutFail and capFail, each of which wraps the Fake's
+// Script and changes only its own part of the answer. A captured read is a call whose
+// stdout is not a file, a streamed one a call whose stdout is a file (the process's own),
+// and an attached session is an Attach; the last layer set for a part wins, as the last
+// assignment to a field did before.
 
+// capCall is one recorded call, split into the parts the assertions read.
 type capCall struct {
-	method string // Run | RunInput | RunEnv | RunInteractive | Output | OutputInput
-	name   string
-	args   []string
-	stdin  string
-	env    []string // RunEnv only: the extra "KEY=value" pairs given to the child
+	call  runnertest.Call // the recorded call; the via* predicates take it
+	name  string
+	args  []string
+	stdin string
+	env   []string // the extra "KEY=value" pairs given to the child
 }
 
-type capRunner struct {
-	calls  []capCall
-	out    []byte
-	outErr error
-	// fail, when set, is consulted by the Run-family methods after recording the
-	// call: a non-nil return is propagated as the command's error, so a test can
-	// drive the manager's error-wrap branches for a specific command. nil (the
-	// default) always succeeds, leaving existing tests unchanged.
-	fail func(name string, args []string) error
-	// outFail is the same hook for the Output family. It exists because outErr
-	// fails every captured command, which cannot single out one of two probes in
-	// the same call (the engine version probe vs the compose one).
-	outFail func(name string, args []string) error
-	// outFor is that idea again for the Output family's RESULT rather than its
-	// error: one probe has to answer differently from another, which a single
-	// static out cannot express. stopAndRemove is why -- it asks `ps --all`
-	// whether the container exists and then `ps --filter status=running` whether
-	// it is still up, and the confirmed-stopped case needs the container present
-	// in the first listing and absent from the second. nil falls back to out, so
-	// every existing test is unchanged.
-	outFor func(name string, args []string) []byte
-
-	// unitDigest, when set, is the deploy digest label of the running container a podman
-	// host answers `container inspect` with (podmanHost): the container was created from
-	// the unit with this digest. Empty answers nothing, so the container is not found.
-	unitDigest string
+func capCallOf(c runnertest.Call) capCall {
+	return capCall{call: c, name: c.Argv[0], args: c.Argv[1:], stdin: string(c.Stdin), env: c.Env}
 }
 
-// outputFor prefers the targeted outFor hook, falling back to the static out.
-func (r *capRunner) outputFor(name string, args []string) []byte {
-	var out []byte
-	if r.outFor != nil {
-		out = r.outFor(name, args)
-	} else {
-		out = r.out
+// capCalls is every call rr recorded, in order.
+func capCalls(rr *runnertest.Fake) []capCall {
+	var out []capCall
+	for _, c := range rr.Calls() {
+		out = append(out, capCallOf(c))
 	}
-	// systemd's reading of the unit's program, which a podman deploy holds podman.cli to: the
-	// quadlet generator's podman unless a test says otherwise.
-	if !strings.Contains(string(out), "ExecStart=") && name == "systemctl" && slices.Contains(args, "show") && slices.Contains(args, "ExecStart") {
+	return out
+}
+
+// lastCall is the last call rr recorded, the zero capCall when there is none.
+func lastCall(rr *runnertest.Fake) capCall {
+	calls := capCalls(rr)
+	if len(calls) == 0 {
+		return capCall{}
+	}
+	return calls[len(calls)-1]
+}
+
+// The kind of a call, the way the retired five-method Runner interface told them apart: a
+// captured stdout is Output (OutputInput with stdin), a streamed one is Run (RunEnv with an
+// environment, RunInput with stdin) and an attached session is Attach.
+func viaOutput(c runnertest.Call) bool      { return !c.Attach && !c.Streamed() && c.Stdin == nil }
+func viaOutputInput(c runnertest.Call) bool { return !c.Attach && !c.Streamed() && c.Stdin != nil }
+func viaRun(c runnertest.Call) bool         { return c.Streamed() && c.Env == nil && c.Stdin == nil }
+func viaRunEnv(c runnertest.Call) bool      { return c.Streamed() && c.Env != nil }
+func viaRunInput(c runnertest.Call) bool    { return c.Streamed() && c.Env == nil && c.Stdin != nil }
+func viaAttach(c runnertest.Call) bool      { return c.Attach }
+
+// captured is a call that answers with its stdout, which an Attach never does.
+func captured(c runnertest.Call) bool { return !c.Attach && !c.Streamed() }
+
+// unitProgram is the answer to systemd's reading of the unit's program, which a podman deploy
+// holds podman.cli to: the quadlet generator's podman unless a test says otherwise.
+func unitProgram(out []byte, c runnertest.Call) []byte {
+	if !strings.Contains(string(out), "ExecStart=") && c.Argv[0] == "systemctl" && c.HasToken("show") && c.HasToken("ExecStart") {
 		return []byte(unitExecStart + "\n")
 	}
 	return out
 }
 
-// legacyMethod names a call the way the retired five-method Runner interface did, so the
-// recorded sequences and their assertions keep reading as they always have: a captured
-// stdout is Output (OutputInput with stdin), a streamed one is Run (RunEnv with env,
-// RunInput with stdin), and an attached session is RunInteractive.
-func legacyMethod(c runner.Cmd, stdout io.Writer) string {
-	switch {
-	case stdout != io.Writer(os.Stdout) && c.Stdin != nil:
-		return "OutputInput"
-	case stdout != io.Writer(os.Stdout):
-		return "Output"
-	case c.Env != nil:
-		return "RunEnv"
-	case c.Stdin != nil:
-		return "RunInput"
-	}
-	return "Run"
+// capFake is a Fake that answers every call with nothing and success.
+func capFake() *runnertest.Fake {
+	return &runnertest.Fake{Script: func(_ int, c runnertest.Call) runnertest.Reply {
+		if captured(c) {
+			return runnertest.Reply{Stdout: string(unitProgram(nil, c))}
+		}
+		return runnertest.Reply{}
+	}}
 }
 
-// Run records the call under its legacy method name and answers it as that method did: a
-// streamed call fails through fail, a captured one answers out and fails through outFail,
-// writing the answer to the stdout it was handed.
-func (r *capRunner) Run(_ context.Context, c runner.Cmd, stdout, _ io.Writer) error {
-	call := capCall{method: legacyMethod(c, stdout), name: c.Argv[0], args: c.Argv[1:], stdin: string(c.Stdin), env: c.Env}
-	r.calls = append(r.calls, call)
-	if call.method == "Output" || call.method == "OutputInput" {
-		if stdout != nil { // a probe drops stdout: the clients pass no writer for it
-			_, _ = stdout.Write(r.outputFor(call.name, call.args))
+// capLayer wraps rr's Script: f is handed the call and the reply the layers beneath it gave.
+func capLayer(rr *runnertest.Fake, f func(c runnertest.Call, r runnertest.Reply) runnertest.Reply) {
+	under := rr.Script
+	rr.Script = func(n int, c runnertest.Call) runnertest.Reply { return f(c, under(n, c)) }
+}
+
+// capOutFor makes a captured read answer what fn returns for its command name and args; nil
+// answers nothing.
+func capOutFor(rr *runnertest.Fake, fn func(name string, args []string) []byte) {
+	capLayer(rr, func(c runnertest.Call, r runnertest.Reply) runnertest.Reply {
+		if captured(c) {
+			r.Stdout = string(unitProgram(fn(c.Argv[0], c.Argv[1:]), c))
 		}
-		return r.outFailFor(call.name, call.args)
-	}
-	return r.failFor(call.name, call.args)
+		return r
+	})
 }
-func (r *capRunner) Attach(c runner.Cmd, _, _, _ *os.File) (int, error) {
-	call := capCall{method: "RunInteractive", name: c.Argv[0], args: c.Argv[1:]}
-	r.calls = append(r.calls, call)
-	return 0, r.failFor(call.name, call.args)
+
+// capOutOver is capOutFor with the answer the layers beneath gave, so a layer can change one
+// answer and leave the rest.
+func capOutOver(rr *runnertest.Fake, fn func(under []byte, name string, args []string) []byte) {
+	capLayer(rr, func(c runnertest.Call, r runnertest.Reply) runnertest.Reply {
+		if captured(c) {
+			var under []byte
+			if r.Stdout != "" {
+				under = []byte(r.Stdout)
+			}
+			r.Stdout = string(unitProgram(fn(under, c.Argv[0], c.Argv[1:]), c))
+		}
+		return r
+	})
 }
-func (r *capRunner) failFor(name string, args []string) error {
-	if r.fail == nil {
+
+// capAnswers is what rr answers a captured read with as its layers stand now, as a function of
+// the command name and args; nil when it answers nothing. Later layers do not change it.
+func capAnswers(rr *runnertest.Fake) func(name string, args []string) []byte {
+	under := rr.Script
+	return func(name string, args []string) []byte {
+		c := runnertest.Call{Argv: append([]string{name}, args...), Stdout: &bytes.Buffer{}}
+		if out := under(0, c).Stdout; out != "" {
+			return []byte(out)
+		}
 		return nil
 	}
-	return r.fail(name, args)
 }
 
-// outFailFor prefers the targeted outFail hook, falling back to the blanket
-// outErr so every existing caller keeps its behaviour.
-func (r *capRunner) outFailFor(name string, args []string) error {
-	if r.outFail != nil {
-		return r.outFail(name, args)
-	}
-	return r.outErr
+// capOut makes every captured read answer out.
+func capOut(rr *runnertest.Fake, out []byte) {
+	capOutFor(rr, func(string, []string) []byte { return out })
 }
-func (r *capRunner) last() capCall {
-	if len(r.calls) == 0 {
-		return capCall{}
-	}
-	return r.calls[len(r.calls)-1]
+
+// capOutErr makes every captured read fail with err (none when nil), after its answer is
+// written, as a command that ran and failed does.
+func capOutErr(rr *runnertest.Fake, err error) {
+	capOutFail(rr, func(string, []string) error { return err })
+}
+
+// capOutFail is the same for the captured reads fn names: the error fn returns, none when
+// it returns nil. It exists because capOutErr fails every captured command, which cannot
+// single out one of two probes in the same call (the engine version probe vs the compose
+// one).
+func capOutFail(rr *runnertest.Fake, fn func(name string, args []string) error) {
+	capLayer(rr, func(c runnertest.Call, r runnertest.Reply) runnertest.Reply {
+		if captured(c) {
+			r.Err = fn(c.Argv[0], c.Argv[1:])
+		}
+		return r
+	})
+}
+
+// capFail makes the streamed calls and the attached sessions fn names fail with the error fn
+// returns, none when it returns nil, so a test can drive the manager's error-wrap branches
+// for a specific command.
+func capFail(rr *runnertest.Fake, fn func(name string, args []string) error) {
+	capLayer(rr, func(c runnertest.Call, r runnertest.Reply) runnertest.Reply {
+		if !captured(c) {
+			r.Err = fn(c.Argv[0], c.Argv[1:])
+		}
+		return r
+	})
 }
 
 // injected is the error failOn hands back: it carries an exit status, the way the runner's
@@ -141,7 +181,7 @@ type injected struct{ msg string }
 func (e injected) Error() string { return e.msg }
 func (injected) ExitCode() int   { return 1 }
 
-// failOn builds a capRunner.fail hook that errors when the command name or any of
+// failOn builds a capFail hook that errors when the command name or any of
 // its args contains substr, so a test can target one command (e.g. "daemon-reload",
 // "chown", "compose") and assert the manager wraps its failure.
 func failOn(substr string) func(name string, args []string) error {
@@ -191,19 +231,22 @@ func TestTransportExecArgs(t *testing.T) {
 		cfg  *config.Config
 		p    config.Platform
 		call func(tr broker.Transport)
+		via  func(runnertest.Call) bool // the kind of call the transport must make
 		want capCall
 	}{
 		{
 			"docker Run has no -- and no -i",
 			dockerCfg(), config.Docker,
 			func(tr broker.Transport) { _ = tr.Run(ctx, config.Primary, "show", "version") },
-			capCall{method: "Run", name: "docker", args: []string{"exec", "solace", "show", "version"}},
+			viaRun,
+			capCall{name: "docker", args: []string{"exec", "solace", "show", "version"}},
 		},
 		{
 			"docker Output ignores role (node-local)",
 			dockerCfg(), config.Docker,
 			func(tr broker.Transport) { _, _ = tr.Output(ctx, config.Backup, "hostname") },
-			capCall{method: "Output", name: "docker", args: []string{"exec", "solace", "hostname"}},
+			viaOutput,
+			capCall{name: "docker", args: []string{"exec", "solace", "hostname"}},
 		},
 		{
 			"podman OutputInput adds -i and rides stdin",
@@ -211,18 +254,19 @@ func TestTransportExecArgs(t *testing.T) {
 			func(tr broker.Transport) {
 				_, _ = tr.OutputInput(ctx, config.Monitor, []byte("user = \"a:b\"\n"), "curl", "-K", "-")
 			},
-			capCall{method: "OutputInput", name: "podman",
+			viaOutputInput,
+			capCall{name: "podman",
 				args:  []string{"exec", "-i", "sol-pod", "curl", "-K", "-"},
 				stdin: "user = \"a:b\"\n"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &capRunner{}
+			rr := capFake()
 			tr := quietTransport(rr, tc.cfg, tc.p)
 			tc.call(tr)
-			got := rr.last()
-			if got.method != tc.want.method || got.name != tc.want.name || !eqArgs(got.args, tc.want.args) || got.stdin != tc.want.stdin {
+			got := lastCall(rr)
+			if !tc.via(got.call) || got.name != tc.want.name || !eqArgs(got.args, tc.want.args) || got.stdin != tc.want.stdin {
 				t.Errorf("%s\n got: %+v\nwant: %+v", tc.name, got, tc.want)
 			}
 			for _, a := range got.args {
@@ -237,7 +281,7 @@ func TestTransportExecArgs(t *testing.T) {
 // --- Upload: body on stdin via `sh -c 'cat > <dest>'`, never in argv ---------
 
 func TestTransportUpload(t *testing.T) {
-	rr := &capRunner{}
+	rr := capFake()
 	tr := quietTransport(rr, podmanCfg(), config.Podman)
 
 	secret := "PRIVATE-KEY-MATERIAL"
@@ -245,13 +289,13 @@ func TestTransportUpload(t *testing.T) {
 	if err := tr.Upload(context.Background(), config.Primary, []byte(secret), dest); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	got := rr.last()
+	got := lastCall(rr)
 	want := capCall{
-		method: "RunInput", name: "podman",
+		name:  "podman",
 		args:  []string{"exec", "-i", "sol-pod", "sh", "-c", "cat > '" + dest + "'"},
 		stdin: secret,
 	}
-	if got.method != want.method || got.name != want.name || !eqArgs(got.args, want.args) || got.stdin != want.stdin {
+	if !viaRunInput(got.call) || got.name != want.name || !eqArgs(got.args, want.args) || got.stdin != want.stdin {
 		t.Errorf("Upload\n got: %+v\nwant: %+v", got, want)
 	}
 	if strings.Contains(strings.Join(got.args, " "), secret) {
@@ -262,12 +306,12 @@ func TestTransportUpload(t *testing.T) {
 // TestTransportUploadQuotesDest guards the defensive single-quote escaping so a
 // metacharacter in a path cannot break out of the `cat >` redirect.
 func TestTransportUploadQuotesDest(t *testing.T) {
-	rr := &capRunner{}
+	rr := capFake()
 	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	if err := tr.Upload(context.Background(), config.Primary, []byte("x"), "/tmp/a'b"); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	shArg := rr.last().args[len(rr.last().args)-1]
+	shArg := lastCall(rr).args[len(lastCall(rr).args)-1]
 	if shArg != `cat > '/tmp/a'\''b'` {
 		t.Errorf("dest quoting = %q", shArg)
 	}
@@ -276,25 +320,25 @@ func TestTransportUploadQuotesDest(t *testing.T) {
 // --- `<runtime> cp`, both directions, container-name-prefixed ----------------
 
 func TestTransportCopy(t *testing.T) {
-	rr := &capRunner{}
+	rr := capFake()
 	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	ctx := context.Background()
 
 	if err := tr.UploadFile(ctx, config.Primary, "local/in.cli", "/usr/sw/jail/cliscripts/.x.cli"); err != nil {
 		t.Fatalf("UploadFile: %v", err)
 	}
-	up := rr.last()
+	up := lastCall(rr)
 	wantUp := []string{"cp", "local/in.cli", "solace:/usr/sw/jail/cliscripts/.x.cli"}
-	if up.method != "Run" || up.name != "docker" || !eqArgs(up.args, wantUp) {
+	if !viaRun(up.call) || up.name != "docker" || !eqArgs(up.args, wantUp) {
 		t.Errorf("UploadFile argv\n got: %+v\nwant cp %v", up, wantUp)
 	}
 
 	if err := tr.Download(ctx, config.Monitor, "/usr/sw/jail/logs/diag.tgz", "out/diag.tgz"); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	dn := rr.last()
+	dn := lastCall(rr)
 	wantDn := []string{"cp", "solace:/usr/sw/jail/logs/diag.tgz", "out/diag.tgz"}
-	if dn.method != "Run" || dn.name != "docker" || !eqArgs(dn.args, wantDn) {
+	if !viaRun(dn.call) || dn.name != "docker" || !eqArgs(dn.args, wantDn) {
 		t.Errorf("Download argv\n got: %+v\nwant cp %v", dn, wantDn)
 	}
 }
@@ -378,7 +422,7 @@ func TestTransportEchoHidesSEMPConfig(t *testing.T) {
 // asked for an empty command, must fail before anything reaches the runner.
 func TestTransportRefusesWhatContainercliRefuses(t *testing.T) {
 	ctx := context.Background()
-	rr := &capRunner{}
+	rr := capFake()
 	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	if err := tr.Run(ctx, config.Primary); err == nil || !strings.Contains(err.Error(), "no command to run in the container") {
 		t.Errorf("Run with no command err = %v, want containercli's refusal", err)
@@ -398,8 +442,8 @@ func TestTransportRefusesWhatContainercliRefuses(t *testing.T) {
 		!strings.Contains(err.Error(), "container name") {
 		t.Errorf("Run with no container name err = %v, want containercli's refusal", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("a refused command must not reach the runner: %+v", rr.calls)
+	if len(capCalls(rr)) != 0 {
+		t.Errorf("a refused command must not reach the runner: %+v", capCalls(rr))
 	}
 }
 
@@ -415,7 +459,9 @@ func quietTransport(r runner.Runner, cfg *config.Config, p config.Platform) brok
 // the stdout it wrote beside the error, which the import driver reads to learn why a CLI
 // script stopped (broker.Ops.runDriver). The error is still the error.
 func TestTransportOutputKeepsStdoutBesideAnError(t *testing.T) {
-	rr := &capRunner{out: []byte("chunk 3 FAILED\n"), outErr: exitcode.Exited("docker", 1)}
+	rr := capFake()
+	capOut(rr, []byte("chunk 3 FAILED\n"))
+	capOutErr(rr, exitcode.Exited("docker", 1))
 	tr := quietTransport(rr, dockerCfg(), config.Docker)
 	out, err := tr.Output(context.Background(), config.Primary, "sh", "driver")
 	if err == nil {
@@ -433,21 +479,21 @@ func TestTransportOutputKeepsStdoutBesideAnError(t *testing.T) {
 func TestTransportCarriesTheRootlessSessionInEnv(t *testing.T) {
 	cfg := podmanCfg() // rootless: Rootful is false
 	t.Run("derived variables ride the call", func(t *testing.T) {
-		rr := &capRunner{}
+		rr := capFake()
 		tr := NewTransport(rr, cfg, config.Podman).(*containerTransport)
 		tr.host = fakeHostFor(map[string]string{})
 		tr.euid = func() int { return 1000 }
 		if err := tr.Run(context.Background(), config.Primary, "ls"); err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		got := rr.last()
-		if got.method != "RunEnv" || !slices.Contains(got.env, "XDG_RUNTIME_DIR=/run/user/1000") ||
+		got := lastCall(rr)
+		if !viaRunEnv(got.call) || !slices.Contains(got.env, "XDG_RUNTIME_DIR=/run/user/1000") ||
 			!slices.Contains(got.env, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus") {
 			t.Errorf("the session variables must ride the call's Env: %+v", got)
 		}
 	})
 	t.Run("a session that cannot be repaired adds none", func(t *testing.T) {
-		rr := &capRunner{}
+		rr := capFake()
 		tr := NewTransport(rr, cfg, config.Podman).(*containerTransport)
 		h := fakeHostFor(map[string]string{})
 		tr.host = h
@@ -458,7 +504,7 @@ func TestTransportCarriesTheRootlessSessionInEnv(t *testing.T) {
 		if err := tr.Run(context.Background(), config.Primary, "ls"); err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if got := rr.last(); len(got.env) != 0 {
+		if got := lastCall(rr); len(got.env) != 0 {
 			t.Errorf("no session, no variables: %+v", got)
 		}
 	})
@@ -499,7 +545,8 @@ func TestTransportOutputUnderEchoIsAPreview(t *testing.T) {
 	if !strings.Contains(buf.String(), "docker exec solace hostname") {
 		t.Errorf("the preview should echo the command:\n%s", buf.String())
 	}
-	rr := &capRunner{outErr: errors.New("boom")}
+	rr := capFake()
+	capOutErr(rr, errors.New("boom"))
 	if _, err := quietTransport(rr, dockerCfg(), config.Docker).Output(context.Background(), config.Primary, "x"); err == nil {
 		t.Error("a failure that is not the preview's must be returned")
 	}

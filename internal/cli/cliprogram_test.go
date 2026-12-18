@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/spf13/cobra"
 
 	"solace/internal/config"
@@ -104,8 +105,8 @@ func TestGenPathNeverExecutes(t *testing.T) {
 	_ = captureStdout(t, func() { _ = root.Execute() })
 	// Whatever the outcome, no runner was ever handed a command: App.load builds
 	// the Runner, and nothing under `generate` calls it.
-	if rr, ok := app.Runner.(*opRunner); ok && len(rr.calls) > 0 {
-		t.Errorf("the gen path executed %d command(s): %+v", len(rr.calls), rr.calls)
+	if rr, ok := app.Runner.(*runnertest.Fake); ok && len(opCalls(rr)) > 0 {
+		t.Errorf("the gen path executed %d command(s): %+v", len(opCalls(rr)), opCalls(rr))
 	}
 }
 

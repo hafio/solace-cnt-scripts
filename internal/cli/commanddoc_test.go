@@ -1,13 +1,13 @@
 package cli
 
 import (
-	"bytes"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/notice/noticetest"
 	"github.com/hafio/go-deploy-utility/paritydoc"
@@ -31,57 +31,17 @@ const commandDocPath = "../../docs/commands.md"
 func TestCommandDocs(t *testing.T) {
 	got := renderCommandDocs(newRootCmd(&App{}))
 
-	if *update {
-		if err := os.WriteFile(commandDocPath, got, 0o644); err != nil {
-			t.Fatalf("write %s: %v", commandDocPath, err)
-		}
-		return
+	if err := goldentest.File(commandDocPath, got, *update); err != nil {
+		t.Error(err, "-- regenerate with: go test ./internal/cli -update")
 	}
-	want, err := os.ReadFile(commandDocPath)
-	if err != nil {
-		t.Fatalf("read %s (regenerate: go test ./internal/cli -update): %v", commandDocPath, err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("%s is stale -- regenerate with: go test ./internal/cli -update\n%s",
-			commandDocPath, firstDiff(got, want))
-	}
-}
-
-// firstDiff names the first line that differs, so the failure says what changed
-// instead of dumping two whole documents.
-func firstDiff(got, want []byte) string {
-	g, w := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
-	for i := 0; i < len(g) || i < len(w); i++ {
-		gl, wl := "", ""
-		if i < len(g) {
-			gl = g[i]
-		}
-		if i < len(w) {
-			wl = w[i]
-		}
-		if gl != wl {
-			return fmt.Sprintf("first difference at line %d:\n  generated: %q\n  committed: %q", i+1, gl, wl)
-		}
-	}
-	return ""
 }
 
 // supportNotice is the support notice every doc opens with, right under its title: the
 // README's own block, byte for byte, built by the shared notice package. The two
 // generators here write it, internal/broker's import.md generator builds its own, and
 // TestEveryDocCarriesTheSupportNotice holds every doc -- generated or not -- to it.
-var supportNotice = mustNotice("solace-util", "tool",
+var supportNotice = notice.Must("solace-util", "tool",
 	"the Solace PubSub+ Event Broker or the EventBroker Operator that it deploys and operates")
-
-// mustNotice builds a notice or panics: the arguments are constants, so a failure is a
-// wiring bug that should stop the test binary rather than skip a check.
-func mustNotice(name, kind, covers string) notice.Notice {
-	n, err := notice.New(name, kind, covers)
-	if err != nil {
-		panic(fmt.Sprintf("build the support notice for %s: %v", name, err))
-	}
-	return n
-}
 
 // TestEveryDocCarriesTheSupportNotice: every doc opens with the same support notice,
 // right under its title -- the README and every file under docs/, generated or not -- so

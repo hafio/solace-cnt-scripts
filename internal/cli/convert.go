@@ -69,12 +69,12 @@ func runConvert(a *App, src, platform string) error {
 		warn("%s", w)
 	}
 	step("converted %s for platform %s", src, res.Platform)
-	// emitOrWrite owns stdout-vs-file, the overwrite confirmation and the 0600 mode. The
-	// converted file carries the same secrets as the source, which is why the mode matters
-	// and why replacing one is worth confirming.
+	// emitOrWrite owns stdout-vs-file, the overwrite confirmation and the file's mode
+	// (the umask's). The converted file carries the same secrets as the source, which is
+	// why the mode matters and why replacing one is worth confirming.
 	if a.out == "" {
 		// Said BEFORE the write on the path where it matters most: stdout is a
-		// terminal, a pipe or a log, none of which is 0600.
+		// terminal, a pipe or a log, none of which has a mode.
 		warn("the converted file carries every secret from %s verbatim; prefer -o <file> to a shared terminal", src)
 	}
 	if err := emitOrWrite(a, res.YAML, "converted env file"); err != nil {

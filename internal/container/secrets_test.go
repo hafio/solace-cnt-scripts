@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
@@ -193,7 +194,7 @@ func TestDeployDockerPassesTheBundleAsEnvNotArgv(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	var sawBundle bool
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		for _, e := range c.env {
 			if strings.Contains(e, want) {
 				sawBundle = true
@@ -277,7 +278,7 @@ func TestDeployDockerFailsBeforeAskingOrRunningAnything(t *testing.T) {
 	if err := m.Deploy(context.Background(), config.Primary); err == nil {
 		t.Fatal("Deploy must fail on an unreadable certificate")
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if slices.Contains(c.args, "compose") || slices.Contains(c.args, "ps") {
 			t.Errorf("nothing may be probed or run once the certificate cannot be read: %s %v", c.name, c.args)
 		}
@@ -297,15 +298,15 @@ func TestDeployDockerReReadsTheCertificate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "gone.crt") {
 		t.Fatalf("err = %v, want a failure naming the unreadable file", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may run once the certificate cannot be read: %+v", rr.calls)
+	if len(capCalls(rr)) != 0 {
+		t.Errorf("nothing may run once the certificate cannot be read: %+v", capCalls(rr))
 	}
 }
 
 // certCreate returns the captured `secret create` call for the certificate secret.
-func certCreate(rr *capRunner, name string) (capCall, bool) {
-	for _, c := range rr.calls {
-		if c.method == "RunInput" && slices.Contains(c.args, "create") && slices.Contains(c.args, name) {
+func certCreate(rr *runnertest.Fake, name string) (capCall, bool) {
+	for _, c := range capCalls(rr) {
+		if viaRunInput(c.call) && slices.Contains(c.args, "create") && slices.Contains(c.args, name) {
 			return c, true
 		}
 	}
@@ -329,7 +330,7 @@ func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 	const name = "sol-pod-tls-servercertificate"
 	c, ok := certCreate(rr, name)
 	if !ok {
-		t.Fatalf("no `secret create` for %s:\n%+v", name, rr.calls)
+		t.Fatalf("no `secret create` for %s:\n%+v", name, capCalls(rr))
 	}
 	if c.stdin != want {
 		t.Errorf("the secret's stdin = %q, want the key then the certificate", c.stdin)
@@ -343,12 +344,12 @@ func TestDeployPodmanLoadsTheBundleIntoTheStore(t *testing.T) {
 	rm := callIndex(rr, "podman", []string{"secret", "rm", "--ignore", name})
 	create := callIndex(rr, "podman", wantArgs)
 	if rm < 0 || create < rm {
-		t.Errorf("want the rm (%d) before the create (%d):\n%+v", rm, create, rr.calls)
+		t.Errorf("want the rm (%d) before the create (%d):\n%+v", rm, create, capCalls(rr))
 	}
 	if hasCall(rr, "podman", secretDataArgs(name)) {
-		t.Errorf("a podman below 4.7 has no --showsecret, so it must not be asked:\n%+v", rr.calls)
+		t.Errorf("a podman below 4.7 has no --showsecret, so it must not be asked:\n%+v", capCalls(rr))
 	}
-	for _, call := range rr.calls {
+	for _, call := range capCalls(rr) {
 		for _, a := range call.args {
 			if strings.Contains(a, "PRIVATE KEY") {
 				t.Errorf("the bundle reached an argv: %v", call.args)
@@ -389,7 +390,7 @@ func TestDeployPodmanReplacesTheBundleOnPodman47(t *testing.T) {
 	const name = "sol-pod-tls-servercertificate"
 	c, ok := certCreate(rr, name)
 	if !ok {
-		t.Fatalf("no `secret create` for %s:\n%+v", name, rr.calls)
+		t.Fatalf("no `secret create` for %s:\n%+v", name, capCalls(rr))
 	}
 	wantArgs := secretCreateArgs(name, true)
 	if !eqArgs(c.args, wantArgs) {
@@ -400,7 +401,7 @@ func TestDeployPodmanReplacesTheBundleOnPodman47(t *testing.T) {
 	}
 	for _, other := range []string{name, "sol-pod-admin-password"} {
 		if hasCall(rr, "podman", []string{"secret", "rm", "--ignore", other}) {
-			t.Errorf("--replace makes the rm unnecessary, but %s was removed:\n%+v", other, rr.calls)
+			t.Errorf("--replace makes the rm unnecessary, but %s was removed:\n%+v", other, capCalls(rr))
 		}
 	}
 }
@@ -423,7 +424,7 @@ func TestDeployPodmanFailsBeforeWritingAnythingOnABadCert(t *testing.T) {
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
 		t.Error("no quadlet unit may be written when the certificate cannot be read")
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		joined := strings.Join(c.args, " ")
 		if c.name == "systemctl" || strings.Contains(joined, "systemctl") || strings.Contains(joined, "start") {
 			t.Errorf("nothing should have been started: %v", c.args)
@@ -465,8 +466,7 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			}
 			m, rr, _ := newCapMgr(cfg, config.Podman)
 			m.Geteuid = func() int { return -1 }
-			rr.unitDigest = mustQuadletDigest(t, cfg, cfg.ResolveNode(config.Primary))
-			podmanHost(rr, "active", map[string]string{
+			podmanHostFrom(rr, mustQuadletDigest(t, cfg, cfg.ResolveNode(config.Primary)), "active", map[string]string{
 				certName:                 tc.label(want),
 				"sol-pod-admin-password": "secret-pass",
 			})
@@ -482,16 +482,16 @@ func TestCertSecretLabelDrivesTheRestart(t *testing.T) {
 			}
 			restarted := hasCall(rr, "systemctl", withUser(cfg, "restart", cfg.Podman.Name+".service"))
 			if asked != tc.wantAsked || restarted != tc.wantAsked {
-				t.Errorf("asked=%t restarted=%t, want both %t:\n%+v", asked, restarted, tc.wantAsked, rr.calls)
+				t.Errorf("asked=%t restarted=%t, want both %t:\n%+v", asked, restarted, tc.wantAsked, capCalls(rr))
 			}
 			_, created := certCreate(rr, certName)
 			if created != tc.wantAsked {
-				t.Errorf("overwrote the certificate secret = %t, want %t:\n%+v", created, tc.wantAsked, rr.calls)
+				t.Errorf("overwrote the certificate secret = %t, want %t:\n%+v", created, tc.wantAsked, capCalls(rr))
 			}
 			// The password's stored value matched, so it is left in the store whatever the
 			// certificate did.
 			if wroteSecret(rr, "sol-pod-admin-password") {
-				t.Errorf("an unchanged credential must not be reloaded:\n%+v", rr.calls)
+				t.Errorf("an unchanged credential must not be reloaded:\n%+v", capCalls(rr))
 			}
 		})
 	}
@@ -539,7 +539,7 @@ func TestDockerCertRenewalDrivesTheRecreate(t *testing.T) {
 				t.Fatalf("Deploy: %v", err)
 			}
 			if asked != tc.wantAsked {
-				t.Errorf("asked=%t, want %t:\n%+v", asked, tc.wantAsked, rr.calls)
+				t.Errorf("asked=%t, want %t:\n%+v", asked, tc.wantAsked, capCalls(rr))
 			}
 			// Either way compose is left to decide: a plain `up -d`.
 			if up := composeUp(t, rr); !eqArgs(up.args, composeUpArgs()) {
@@ -574,9 +574,9 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 				t.Fatalf("UpdateServerCertSecret: %v", err)
 			}
 			if _, created := certCreate(rr, name); created != tc.wantWrite {
-				t.Errorf("certificate secret written = %t, want %t:\n%+v", created, tc.wantWrite, rr.calls)
+				t.Errorf("certificate secret written = %t, want %t:\n%+v", created, tc.wantWrite, capCalls(rr))
 			}
-			for _, c := range rr.calls {
+			for _, c := range capCalls(rr) {
 				joined := strings.Join(c.args, " ")
 				if strings.Contains(joined, "admin-password") {
 					t.Errorf("only the certificate secret may be touched: %v", c.args)
@@ -594,8 +594,8 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 		if err := m.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		if len(rr.calls) != 0 {
-			t.Errorf("docker has nothing to update, got %+v", rr.calls)
+		if len(capCalls(rr)) != 0 {
+			t.Errorf("docker has nothing to update, got %+v", capCalls(rr))
 		}
 		if !strings.Contains(buf.String(), "docker keeps no secret store") {
 			t.Errorf("docker should say where its copy lives:\n%s", buf.String())
@@ -603,20 +603,20 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 	})
 	t.Run("no certificate configured", func(t *testing.T) {
 		m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-		if err := m.UpdateServerCertSecret(context.Background()); err != nil || len(rr.calls) != 0 {
-			t.Errorf("err=%v calls=%+v, want nothing done", err, rr.calls)
+		if err := m.UpdateServerCertSecret(context.Background()); err != nil || len(capCalls(rr)) != 0 {
+			t.Errorf("err=%v calls=%+v, want nothing done", err, capCalls(rr))
 		}
 	})
 	// Both failures stop before the store is touched, so the running broker and the
 	// stored copy still agree.
 	for _, tc := range []struct {
 		name, want string
-		setup      func(*config.Config, *capRunner)
+		setup      func(*config.Config, *runnertest.Fake)
 	}{
-		{"engine unreachable", "info", func(_ *config.Config, rr *capRunner) {
+		{"engine unreachable", "info", func(_ *config.Config, rr *runnertest.Fake) {
 			failOnCall(rr, func(_ string, args []string) bool { return slices.Contains(args, "info") })
 		}},
-		{"certificate unreadable", "gone.crt", func(cfg *config.Config, _ *capRunner) {
+		{"certificate unreadable", "gone.crt", func(cfg *config.Config, _ *runnertest.Fake) {
 			cfg.TLS.Cert = filepath.Join(filepath.Dir(cfg.TLS.Cert), "gone.crt")
 		}},
 	} {
@@ -629,7 +629,7 @@ func TestUpdateServerCertSecretPersistsWithoutRestarting(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want a failure naming %q", err, tc.want)
 			}
-			for _, c := range rr.calls {
+			for _, c := range capCalls(rr) {
 				if slices.Contains(c.args, "secret") {
 					t.Errorf("the store must not be touched after a failure: %v", c.args)
 				}
@@ -649,7 +649,7 @@ func TestCertSecretRemovalFailureIsFatal(t *testing.T) {
 
 	m, rr, _ := newCapMgr(cfg, config.Podman)
 	m.Geteuid = func() int { return -1 }
-	rr.fail = failOn(name)
+	capFail(rr, failOn(name))
 	err := m.Delete(context.Background(), false)
 	if err == nil {
 		t.Fatal("a certificate secret that could not be removed must fail the teardown")
@@ -660,7 +660,7 @@ func TestCertSecretRemovalFailureIsFatal(t *testing.T) {
 		}
 	}
 	if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-admin-password"}) {
-		t.Errorf("the other secrets must still be removed:\n%+v", rr.calls)
+		t.Errorf("the other secrets must still be removed:\n%+v", capCalls(rr))
 	}
 }
 
@@ -793,7 +793,7 @@ func TestUpdateServerCertSecretFailsWhenTheStoreWriteFails(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	certFixture(t, cfg)
 	m, rr, _ := newCapMgr(cfg, config.Podman)
-	rr.fail = failOn("create")
+	capFail(rr, failOn("create"))
 	err := m.UpdateServerCertSecret(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "tls.cert") {
 		t.Fatalf("err = %v, want a failure naming tls.cert", err)
@@ -827,7 +827,7 @@ func TestDeployPodmanRemovesTheSecretsThePreviousUnitDropped(t *testing.T) {
 	create := callIndex(rr, "podman", secretCreateArgs("sol-pod-admin-password", true))
 	start := callIndex(rr, "systemctl", withUser(cfg, "start", "sol-pod.service"))
 	if rm < 0 || create < 0 || start < 0 || !(create < rm && rm < start) {
-		t.Errorf("want create (%d) < stale rm (%d) < start (%d):\n%+v", create, rm, start, rr.calls)
+		t.Errorf("want create (%d) < stale rm (%d) < start (%d):\n%+v", create, rm, start, capCalls(rr))
 	}
 	if !strings.Contains(buf.String(), "removed stale podman secrets") ||
 		!strings.Contains(buf.String(), "sol-pod-old-secret") {
@@ -852,7 +852,7 @@ func TestDeployPodmanRemovesNoSecretOnAFirstDeployOrAnUnchangedSet(t *testing.T)
 			if err := m.Deploy(context.Background(), config.Primary); err != nil {
 				t.Fatalf("Deploy: %v", err)
 			}
-			for _, c := range rr.calls {
+			for _, c := range capCalls(rr) {
 				if c.name == "podman" && slices.Contains(c.args, "rm") && slices.Contains(c.args, "secret") &&
 					slices.Contains(c.args, "--ignore") && !slices.Contains(c.args, "sol-pod-admin-password") {
 					t.Errorf("no stale secret to remove, yet ran %v", c.args)
@@ -872,13 +872,13 @@ func TestDeployPodmanFailsWhenTheStaleSecretCannotBeRemoved(t *testing.T) {
 	m, rr, _ := newCapMgr(cfg, config.Podman)
 	m.Geteuid = func() int { return -1 }
 	podmanHost(rr, "inactive", nil)
-	rr.fail = failOn("sol-pod-old-secret")
+	capFail(rr, failOn("sol-pod-old-secret"))
 	err := m.Deploy(context.Background(), config.Primary)
 	if err == nil || !strings.Contains(err.Error(), "remove stale podman secrets") ||
 		!strings.Contains(err.Error(), "sol-pod-old-secret") {
 		t.Fatalf("want an error naming the step and the secret, got %v", err)
 	}
 	if hasCall(rr, "systemctl", withUser(cfg, "start", "sol-pod.service")) {
-		t.Errorf("nothing should be started after the failure:\n%+v", rr.calls)
+		t.Errorf("nothing should be started after the failure:\n%+v", capCalls(rr))
 	}
 }

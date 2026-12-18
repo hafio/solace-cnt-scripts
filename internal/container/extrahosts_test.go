@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
@@ -22,13 +23,13 @@ func hostsCfg() *config.Config {
 }
 
 // podmanVersion answers the `podman version` probe with v and every other probe with nothing.
-func podmanVersion(rr *capRunner, v string) {
-	rr.outFor = func(_ string, args []string) []byte {
+func podmanVersion(rr *runnertest.Fake, v string) {
+	capOutFor(rr, func(_ string, args []string) []byte {
 		if len(args) > 0 && args[0] == "version" {
 			return []byte(v + "\n")
 		}
 		return nil
-	}
+	})
 }
 
 // TestExtraHostsBelowThePodmanFloor: a podman older than 5.3 cannot load the AddHost= key a
@@ -81,10 +82,10 @@ func TestExtraHostsAtOrAboveThePodmanFloor(t *testing.T) {
 // fails, is a warning in both modes and never an error -- validate may run on a machine that
 // is not the deploy host.
 func TestExtraHostsWithAnUnreadablePodmanVersion(t *testing.T) {
-	for name, arrange := range map[string]func(*capRunner){
-		"garbage":     func(rr *capRunner) { podmanVersion(rr, "podman is not here") },
-		"empty":       func(rr *capRunner) { podmanVersion(rr, "") },
-		"probe fails": func(rr *capRunner) { rr.outErr = errors.New("no such file") },
+	for name, arrange := range map[string]func(*runnertest.Fake){
+		"garbage":     func(rr *runnertest.Fake) { podmanVersion(rr, "podman is not here") },
+		"empty":       func(rr *runnertest.Fake) { podmanVersion(rr, "") },
+		"probe fails": func(rr *runnertest.Fake) { capOutErr(rr, errors.New("no such file")) },
 	} {
 		for _, validating := range []bool{true, false} {
 			m, rr, buf := newCapMgr(hostsCfg(), config.Podman)
@@ -104,15 +105,15 @@ func TestExtraHostsWithAnUnreadablePodmanVersion(t *testing.T) {
 // (whose compose file takes extra_hosts on any release), or under the Echo runner.
 func TestExtraHostsFloorAsksOnlyWhenItMatters(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-	if err := m.checkExtraHostsFloor(context.Background(), true); err != nil || len(rr.calls) != 0 {
-		t.Errorf("no extraHosts: want no probe and no error, got %v after %d calls", err, len(rr.calls))
+	if err := m.checkExtraHostsFloor(context.Background(), true); err != nil || len(capCalls(rr)) != 0 {
+		t.Errorf("no extraHosts: want no probe and no error, got %v after %d calls", err, len(capCalls(rr)))
 	}
 
 	dcfg := ctrCfg(config.Docker, "false")
 	dcfg.ExtraHosts = hostsCfg().ExtraHosts
 	m, rr, _ = newCapMgr(dcfg, config.Docker)
-	if err := m.checkExtraHostsFloor(context.Background(), true); err != nil || len(rr.calls) != 0 {
-		t.Errorf("docker: want no probe and no error, got %v after %d calls", err, len(rr.calls))
+	if err := m.checkExtraHostsFloor(context.Background(), true); err != nil || len(capCalls(rr)) != 0 {
+		t.Errorf("docker: want no probe and no error, got %v after %d calls", err, len(capCalls(rr)))
 	}
 
 	m, buf := newEchoMgr(hostsCfg(), config.Podman)
@@ -150,7 +151,7 @@ func TestDeployStopsOnARefusedArtifact(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "cannot be written") {
 			t.Errorf("%s: the deploy should stop on the module's problems, got %v", p, err)
 		}
-		for _, c := range rr.calls {
+		for _, c := range capCalls(rr) {
 			if slices.Contains(c.args, "up") || slices.Contains(c.args, "daemon-reload") || slices.Contains(c.args, "restart") {
 				t.Errorf("%s: nothing may be started after a refused artifact: %s %v", p, c.name, c.args)
 			}

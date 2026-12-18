@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+	"github.com/hafio/go-deploy-utility/goldentest"
 
 	"solace/internal/config"
 	"solace/internal/render"
@@ -38,18 +39,8 @@ func loadK8s(t *testing.T) *config.Config {
 func checkGolden(t *testing.T, file string, got []byte) {
 	t.Helper()
 	golden := filepath.Join("testdata", file)
-	if *update {
-		if err := os.WriteFile(golden, got, 0o644); err != nil {
-			t.Fatalf("write golden %s: %v", golden, err)
-		}
-		return
-	}
-	want, err := os.ReadFile(golden)
-	if err != nil {
-		t.Fatalf("read golden %s (regenerate: go test ./internal/k8s -update): %v", golden, err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("%s mismatch\n--- got ---\n%s\n--- want ---\n%s", file, got, want)
+	if err := goldentest.File(golden, got, *update); err != nil {
+		t.Error(err, "-- regenerate with: go test ./internal/k8s -update")
 	}
 }
 

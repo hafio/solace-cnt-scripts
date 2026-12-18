@@ -15,7 +15,7 @@ import (
 // next command will actually do.
 //
 // It exists because the alternative failure mode is worse than a slow start: a
-// deploy that writes .broker.yaml, applies half a manifest set, and then stops on
+// deploy that applies half a manifest set and then stops on
 // an expired token leaves the operator to work out which half landed. Failing
 // before the first byte is written keeps "nothing happened" a true statement.
 //

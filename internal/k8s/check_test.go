@@ -21,18 +21,18 @@ func (exitFailure) ExitCode() int   { return 1 }
 
 func TestReachable(t *testing.T) {
 	t.Run("reachable", func(t *testing.T) {
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := newCluster(rr)
 		if err := c.Reachable(context.Background()); err != nil {
 			t.Fatalf("Reachable: %v", err)
 		}
-		got := rr.last()
-		if got.method != "Output" || !eqArgs(got.args, []string{"version", "-o", "json"}) {
+		got := lastCall(rr)
+		if !viaOutput(got) || !eqArgs(argsOf(got), []string{"version", "-o", "json"}) {
 			t.Errorf("Reachable argv = %+v, want Output kubectl [version -o json]", got)
 		}
 	})
 	t.Run("unreachable", func(t *testing.T) {
-		c := newCluster(&recRunner{outErr: errFake})
+		c := newCluster(fakeFrom(replies{outErr: errFake}))
 		if err := c.Reachable(context.Background()); err == nil {
 			t.Error("Reachable should fail when the API server errors")
 		}
@@ -45,7 +45,7 @@ func TestReachable(t *testing.T) {
 // no API server every one of them would fail for the same reason, and three
 // identical failures are less useful than one plus three honest skips.
 func TestCheckStopsProbingWhenUnreachable(t *testing.T) {
-	rr := &recRunner{outErr: errFake}
+	rr := fakeFrom(replies{outErr: errFake})
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, loadK8s(t), nil, buf)
 	c.Tally = &output.Tally{}
@@ -67,8 +67,8 @@ func TestCheckStopsProbingWhenUnreachable(t *testing.T) {
 			t.Errorf("report missing %q:\n%s", want, out)
 		}
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("Check should stop after the Reachable probe; got %d calls", len(rr.calls))
+	if len(rr.Calls()) != 1 {
+		t.Errorf("Check should stop after the Reachable probe; got %d calls", len(rr.Calls()))
 	}
 }
 
@@ -76,35 +76,35 @@ func TestResolveStorageClass(t *testing.T) {
 	t.Run("configured", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Storage.Class = "chosen"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		got, err := c.resolveStorageClass(context.Background())
 		if err != nil || got != "chosen" {
 			t.Fatalf("resolveStorageClass = (%q,%v), want (chosen,nil)", got, err)
 		}
-		if len(rr.calls) != 0 {
-			t.Errorf("a configured class must not query the cluster; got %d calls", len(rr.calls))
+		if len(rr.Calls()) != 0 {
+			t.Errorf("a configured class must not query the cluster; got %d calls", len(rr.Calls()))
 		}
 	})
 	t.Run("single default", func(t *testing.T) {
-		rr := &recRunner{out: []byte("standard\n")}
+		rr := fakeFrom(replies{out: []byte("standard\n")})
 		c := NewCluster(rr, haCfg(), nil, nil)
 		got, err := c.resolveStorageClass(context.Background())
 		if err != nil || got != "standard" {
 			t.Fatalf("resolveStorageClass = (%q,%v), want (standard,nil)", got, err)
 		}
-		if a := rr.last().args; a[0] != "get" || a[1] != "sc" || a[2] != "-o" || !strings.HasPrefix(a[3], "jsonpath=") {
+		if a := argsOf(lastCall(rr)); a[0] != "get" || a[1] != "sc" || a[2] != "-o" || !strings.HasPrefix(a[3], "jsonpath=") {
 			t.Errorf("default-resolution argv = %v", a)
 		}
 	})
 	t.Run("multiple defaults is an error", func(t *testing.T) {
-		c := NewCluster(&recRunner{out: []byte("a b\n")}, haCfg(), nil, nil)
+		c := NewCluster(fakeFrom(replies{out: []byte("a b\n")}), haCfg(), nil, nil)
 		if _, err := c.resolveStorageClass(context.Background()); err == nil {
 			t.Error("resolveStorageClass should reject multiple default classes")
 		}
 	})
 	t.Run("no default returns empty", func(t *testing.T) {
-		c := NewCluster(&recRunner{out: []byte("")}, haCfg(), nil, nil)
+		c := NewCluster(fakeFrom(replies{out: []byte("")}), haCfg(), nil, nil)
 		got, err := c.resolveStorageClass(context.Background())
 		if err != nil || got != "" {
 			t.Fatalf("resolveStorageClass = (%q,%v), want (\"\",nil)", got, err)

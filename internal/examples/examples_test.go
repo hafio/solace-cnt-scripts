@@ -1,13 +1,13 @@
 package examples
 
 import (
-	"bytes"
 	"flag"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/goldentest"
 
 	"solace/internal/config"
 )
@@ -31,40 +31,10 @@ func TestSampleYAMLMatchesTheFullExample(t *testing.T) {
 		t.Fatalf("Get(full): %v", err)
 	}
 
-	if *update {
-		if err := os.WriteFile(samplePath, full.Body, 0o644); err != nil {
-			t.Fatalf("write %s: %v", samplePath, err)
-		}
-		return
+	if err := goldentest.File(samplePath, full.Body, *update); err != nil {
+		t.Error(err, "-- it is GENERATED from internal/examples/assets/full.yaml: edit the asset, "+
+			"then regenerate with: go test ./internal/examples -update")
 	}
-	want, err := os.ReadFile(samplePath)
-	if err != nil {
-		t.Fatalf("read %s (regenerate: go test ./internal/examples -update): %v", samplePath, err)
-	}
-	if !bytes.Equal(full.Body, want) {
-		t.Errorf("%s is stale: it is GENERATED from internal/examples/assets/full.yaml -- "+
-			"edit the asset, then regenerate with: go test ./internal/examples -update\n%s",
-			samplePath, firstDiff(full.Body, want))
-	}
-}
-
-// firstDiff names the first line that differs, so the failure says what changed
-// instead of dumping two 340-line documents.
-func firstDiff(got, want []byte) string {
-	g, w := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
-	for i := 0; i < len(g) || i < len(w); i++ {
-		gl, wl := "", ""
-		if i < len(g) {
-			gl = g[i]
-		}
-		if i < len(w) {
-			wl = w[i]
-		}
-		if gl != wl {
-			return fmt.Sprintf("first difference at line %d:\n  asset:     %q\n  committed: %q", i+1, gl, wl)
-		}
-	}
-	return ""
 }
 
 // write puts an example's bytes on disk so the real loader can read it, which is

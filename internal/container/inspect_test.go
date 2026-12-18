@@ -107,7 +107,7 @@ func TestInspectContainerRejectsAnUnusableReply(t *testing.T) {
 		{"not json", "not a list of containers"},
 	} {
 		m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-		rr.out = []byte(tc.reply)
+		capOut(rr, []byte(tc.reply))
 		_, err := m.inspectContainer(context.Background(), "solace")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("reply %q: err = %v, want one containing %q", tc.reply, err, tc.want)
@@ -121,11 +121,11 @@ func TestInspectContainerRejectsAnUnusableReply(t *testing.T) {
 func TestInspectContainerArgv(t *testing.T) {
 	for _, p := range []config.Platform{config.Docker, config.Podman} {
 		m, rr, _ := newCapMgr(ctrCfg(p, "false"), p)
-		rr.out = inspectReply(m.name(), 0)
+		capOut(rr, inspectReply(m.name(), 0))
 		if _, err := m.inspectContainer(context.Background(), m.name()); err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
-		if got := rr.last(); got.method != "Output" || got.name != string(p) ||
+		if got := lastCall(rr); !viaOutput(got.call) || got.name != string(p) ||
 			!eqArgs(got.args, []string{"container", "inspect", m.name()}) {
 			t.Errorf("%s inspect argv = %+v, want `container inspect %s`", p, got, m.name())
 		}
@@ -163,12 +163,12 @@ func inspectReply(name string, engineRestarts int) []byte {
 func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	m, rr, _ := newCapMgr(cfg, config.Podman)
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if name == "systemctl" {
 			return []byte("LoadState=loaded\nNRestarts=12\n")
 		}
 		return inspectReply("sol-pod", 0) // the engine's counter: untouched by systemd
-	}
+	})
 
 	s, err := m.inspectContainer(context.Background(), m.name())
 	if err != nil {
@@ -180,7 +180,7 @@ func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 			"not the engine's %d", got, ok, s.RestartCount)
 	}
 	if !hasCall(rr, "systemctl", []string{"show", "sol-pod.service", "-p", "LoadState", "-p", "NRestarts"}) {
-		t.Errorf("expected systemd to be asked for NRestarts on the unit:\n%+v", rr.calls)
+		t.Errorf("expected systemd to be asked for NRestarts on the unit:\n%+v", capCalls(rr))
 	}
 }
 
@@ -188,7 +188,7 @@ func TestRestartCountComesFromSystemdOnPodman(t *testing.T) {
 // its own counter is the answer and there is no unit to ask.
 func TestRestartCountUsesTheEngineOnDocker(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outFor = func(string, []string) []byte { return inspectReply("/solace", 3) }
+	capOutFor(rr, func(string, []string) []byte { return inspectReply("/solace", 3) })
 
 	s, err := m.inspectContainer(context.Background(), m.name())
 	if err != nil {
@@ -198,7 +198,7 @@ func TestRestartCountUsesTheEngineOnDocker(t *testing.T) {
 	if !ok || got != 3 {
 		t.Fatalf("docker restart count = (%d, %v), want (3, true)", got, ok)
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "systemctl" {
 			t.Errorf("docker must not consult systemd: %+v", c)
 		}
@@ -211,12 +211,12 @@ func TestRestartCountUsesTheEngineOnDocker(t *testing.T) {
 // would put a confident wrong figure next to a container it does not describe.
 func TestRestartCountDoesNotAttributeOurUnitToAnotherContainer(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if name == "systemctl" {
 			return []byte("LoadState=loaded\nNRestarts=12\n")
 		}
 		return inspectReply("someone-elses-broker", 5)
-	}
+	})
 
 	s, err := m.inspectContainer(context.Background(), "someone-elses-broker")
 	if err != nil {
@@ -227,7 +227,7 @@ func TestRestartCountDoesNotAttributeOurUnitToAnotherContainer(t *testing.T) {
 		t.Fatalf("restart count for a foreign container = (%d, %v), want (5, true) -- the engine's own "+
 			"counter, never this env file's unit", got, ok)
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "systemctl" {
 			t.Errorf("systemd must not be asked about a container this config does not name: %+v", c)
 		}
@@ -247,12 +247,12 @@ func TestRestartCountUnknownRatherThanZero(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, rr, buf := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-			rr.outFor = func(name string, args []string) []byte {
+			capOutFor(rr, func(name string, args []string) []byte {
 				if name == "systemctl" {
 					return []byte(tc.reply)
 				}
 				return inspectReply("sol-pod", 0)
-			}
+			})
 			s, err := m.inspectContainer(context.Background(), m.name())
 			if err != nil {
 				t.Fatalf("inspectContainer: %v", err)
@@ -277,7 +277,7 @@ func TestReportStateNeverPrintsTheEnvironment(t *testing.T) {
 	  "Config": {"Image": "i", "Env": ["SOLACE_ADMIN_PASSWORD=super-secret-pw"]},
 	  "Mounts": [{"Source": "/opt/solace/secrets/admin", "Destination": "/mnt/secrets/admin_password", "RW": false}]}]`
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outFor = func(string, []string) []byte { return []byte(withSecrets) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(withSecrets) })
 
 	if err := m.inspectAndReport(context.Background(), m.name()); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
@@ -318,7 +318,7 @@ func TestReportStateOnAStoppedContainer(t *testing.T) {
 	  ]
 	}]`
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outFor = func(string, []string) []byte { return []byte(stopped) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(stopped) })
 
 	if err := m.inspectAndReport(context.Background(), m.name()); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
@@ -350,7 +350,7 @@ func TestReportStateOnAStoppedContainer(t *testing.T) {
 // container that has not exited.
 func TestReportStateOnAHealthyRunningContainer(t *testing.T) {
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outFor = func(string, []string) []byte { return []byte(dockerInspect) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(dockerInspect) })
 
 	if err := m.inspectAndReport(context.Background(), "solbroker"); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
@@ -385,7 +385,7 @@ func TestReportStateOnAHealthyRunningContainer(t *testing.T) {
 // looking for a malformed reply that was never sent.
 func TestInspectContainerSurfacesTheEngineError(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outErr = errListFailed
+	capOutErr(rr, errListFailed)
 
 	_, err := m.inspectContainer(context.Background(), m.name())
 	if err == nil {
@@ -405,8 +405,8 @@ func TestInspectContainerSurfacesTheEngineError(t *testing.T) {
 // read as unknown, never as zero.
 func TestRestartCountUnknownWhenSystemctlFails(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
-	rr.outFor = func(string, []string) []byte { return inspectReply("sol-pod", 0) }
-	rr.outFail = failOn("systemctl")
+	capOutFor(rr, func(string, []string) []byte { return inspectReply("sol-pod", 0) })
+	capOutFail(rr, failOn("systemctl"))
 
 	s, err := m.inspectContainer(context.Background(), m.name())
 	if err != nil {
@@ -448,7 +448,7 @@ func TestReportStatePrintsEngineTextThroughPrintable(t *testing.T) {
 	  "Config": {"Image": "img\u001b[31m"},
 	  "Mounts": [{"Source": "/src\u0085", "Destination": "/dst\u001b[0m", "RW": true}]}]`
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	rr.outFor = func(string, []string) []byte { return []byte(hostile) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(hostile) })
 	if err := m.inspectAndReport(context.Background(), m.name()); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
 	}

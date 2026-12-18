@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/kube"
@@ -16,21 +15,13 @@ import (
 	"solace/internal/render"
 )
 
-// brokerYAMLFile is where DeployBroker writes the rendered CR when keepYAML is set,
-// mirroring the bash `.broker.yaml` the operator deploy leaves in the working
-// directory (020:206-210).
-const brokerYAMLFile = ".broker.yaml"
-
 // DeployBroker renders the PubSubPlusEventBroker CR (through the shared module's
 // kubernetes.Manifest) and applies it on stdin
-// (020:211). When keepYAML is set it also writes the manifest to .broker.yaml in
-// the current directory for inspection/version control (020:206-210). The CR
-// carries only secret *names*, never secret values, so applying on stdin -- rather
-// than the bash apply-from-file -- changes nothing about what lands on disk.
-func (c *Cluster) DeployBroker(ctx context.Context, keepYAML bool) error {
-	// Before the keepYAML write and before the apply: a deploy that cannot create
-	// the CR must not leave a manifest on disk suggesting it got further than it did.
-	// Only the write is probed. ConfirmBrokerApplied reads the CR back afterwards, but a
+// (020:211). The CR carries only secret *names*, never secret values, and nothing of it
+// is written to disk: it goes to kubectl on stdin.
+func (c *Cluster) DeployBroker(ctx context.Context) error {
+	// Before the apply: a deploy that cannot create the CR must stop before it does any
+	// work. Only the write is probed. ConfirmBrokerApplied reads the CR back afterwards, but a
 	// read-back is a confirmation, not a requirement: an identity that may create the CR
 	// and not get it still deploys, and is told the apply could not be confirmed.
 	if err := c.Preflight(ctx, "create", brokerResource); err != nil {
@@ -39,12 +30,6 @@ func (c *Cluster) DeployBroker(ctx context.Context, keepYAML bool) error {
 	manifest, err := render.BrokerCR(c.Cfg)
 	if err != nil {
 		return err
-	}
-	if keepYAML {
-		if err := os.WriteFile(brokerYAMLFile, manifest, 0o644); err != nil {
-			return fmt.Errorf("writing %s: %w", brokerYAMLFile, err)
-		}
-		c.logf("wrote broker manifest to %s", brokerYAMLFile)
 	}
 	c.logf("deploying broker %s in %s", c.Cfg.K8s.Name, c.ns())
 	return c.apply(ctx, manifest)

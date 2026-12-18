@@ -81,9 +81,9 @@ func runExample(a *App, platform string) error {
 	if err != nil {
 		return exitcode.AsUsage(err)
 	}
-	// emitOrWrite owns stdout-vs-file, the overwrite confirmation and the 0600 mode, so
-	// this command and `generate` cannot drift on any of the three. The file is a template
-	// now, but it is about to hold real credentials.
+	// emitOrWrite owns stdout-vs-file, the overwrite confirmation and the file's mode
+	// (the umask's), so this command and `generate` cannot drift on any of the three. The
+	// file is a template now, but it is about to hold real credentials.
 	if err := emitOrWrite(a, ex.Body, ex.Name+" example"); err != nil {
 		return err
 	}

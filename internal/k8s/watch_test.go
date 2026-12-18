@@ -12,6 +12,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/config"
 )
@@ -200,19 +201,25 @@ func deployJSON(watch string) []byte {
 		`{"image":"solace/pubsubplus-eventbroker-operator:1.4.2"` + env + `}]}}}}]}`)
 }
 
-func watchCluster(watch string, cfgWatch string) (*Cluster, *recRunner, *bytes.Buffer) {
+// watchCluster is a Cluster whose installed operator watches `watch` ("(none)" is no operator).
+// tweak changes the replies before the Fake is built, for a test that scripts more than that.
+func watchCluster(watch string, cfgWatch string, tweak ...func(*replies)) (*Cluster, *runnertest.Fake, *bytes.Buffer) {
 	cfg := &config.Config{}
 	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	cfg.K8s.Name = "dev-broker"
 	cfg.K8s.Operator.WatchNamespaces = cfgWatch
 	buf := &bytes.Buffer{}
-	rr := &recRunner{}
+	p := &replies{}
 	if watch != "(none)" {
-		rr.out = deployJSON(watch)
+		p.out = deployJSON(watch)
 	} else {
-		rr.out = []byte(`{"items":[]}`)
+		p.out = []byte(`{"items":[]}`)
 	}
+	for _, f := range tweak {
+		f(p)
+	}
+	rr := p.fake()
 	c := &Cluster{R: rr, Cfg: cfg, Out: buf,
 		Log: func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }}
 	return c, rr, buf
@@ -292,15 +299,15 @@ func TestFindOperatorDeploymentIsScopedByNamespace(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.K8s.CLI = "kubectl"
 			cfg.K8s.Namespace = "solace"
-			rr := &recRunner{out: []byte(`{"items":[` + strings.Join(tc.items, ",") + `]}`)}
+			rr := fakeFrom(replies{out: []byte(`{"items":[` + strings.Join(tc.items, ",") + `]}`)})
 			buf := &bytes.Buffer{}
 			c := &Cluster{R: rr, Cfg: cfg, Out: buf,
 				Log: func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }}
 			dep, onlyNS, err := c.findOperatorDeployment(context.Background())
 			// A list that answered is final, whatever it said -- including the ambiguity
 			// error: no namespace fallback, no warning, and the whole cluster searched.
-			if len(rr.calls) != 1 {
-				t.Errorf("made %d reads, want exactly the one cluster-wide list: %+v", len(rr.calls), rr.calls)
+			if len(rr.Calls()) != 1 {
+				t.Errorf("made %d reads, want exactly the one cluster-wide list: %+v", len(rr.Calls()), rr.Calls())
 			}
 			if onlyNS != "" || strings.Contains(buf.String(), "could not list") {
 				t.Errorf("onlyNS = %q, output %q: a list that answered must not read as a fallback", onlyNS, buf.String())
@@ -339,7 +346,7 @@ func TestAmbiguousOperatorAbortsTheDeploy(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
 	items := operatorItem("ns-a", "solace/op:1.4.2", "") + "," + operatorItem("ns-b", "solace/op:1.5.0", "")
-	rr := &recRunner{out: []byte(`{"items":[` + items + `]}`)}
+	rr := fakeFrom(replies{out: []byte(`{"items":[` + items + `]}`)})
 	c := NewCluster(rr, cfg, nil, nil)
 	asked := false
 	c.Confirm = func(string) (bool, error) { asked = true; return true, nil }
@@ -357,8 +364,8 @@ func TestAmbiguousOperatorAbortsTheDeploy(t *testing.T) {
 	if asked {
 		t.Error("an ambiguous install must stop the deploy, not reach a question")
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"})
-	if len(calls) != 1 || !eqArgs(calls[0].args, []string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"})
+	if len(calls) != 1 || !eqArgs(argsOf(calls[0]), []string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
 		t.Errorf("calls after the probe = %+v, want only the one cluster-wide read", calls)
 	}
 }
@@ -376,23 +383,27 @@ func namedOperatorJSON(ns, image, watch string) []byte {
 	return []byte(`{"kind":"Deployment",` + strings.TrimPrefix(operatorItem(ns, image, watch), "{"))
 }
 
-// deniedRunner is a recRunner for that identity: the cluster-wide list fails with
+// deniedRunner is a scripted Fake for that identity: the cluster-wide list fails with
 // errListDenied, and the by-name read in the operator namespace answers named -- nil
 // being what --ignore-not-found prints when nothing is there. `auth can-i` probes bypass
 // both queues, so a preflight never shifts them.
-func deniedRunner(named []byte) *recRunner {
-	return &recRunner{outQueue: [][]byte{nil, named}, outErrQueue: []error{errListDenied, nil}}
+func deniedRunner(named []byte, tweak ...func(*replies)) *runnertest.Fake {
+	p := &replies{outQueue: [][]byte{nil, named}, outErrQueue: []error{errListDenied, nil}}
+	for _, f := range tweak {
+		f(p)
+	}
+	return p.fake()
 }
 
 // deniedCluster is a Cluster over deniedRunner whose narration lands in the returned buffer.
 // opNS is kubernetes.operator.namespace; "" leaves it to the default.
-func deniedCluster(opNS string, named []byte) (*Cluster, *recRunner, *bytes.Buffer) {
+func deniedCluster(opNS string, named []byte, tweak ...func(*replies)) (*Cluster, *runnertest.Fake, *bytes.Buffer) {
 	cfg := &config.Config{}
 	cfg.K8s.CLI = "kubectl"
 	cfg.K8s.Namespace = "solace"
 	cfg.K8s.Name = "dev-broker"
 	cfg.K8s.Operator.Namespace = opNS
-	rr := deniedRunner(named)
+	rr := deniedRunner(named, tweak...)
 	buf := &bytes.Buffer{}
 	c := &Cluster{R: rr, Cfg: cfg, Out: buf,
 		Log: func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }}
@@ -443,12 +454,12 @@ func TestFindOperatorDeploymentFallsBackWhenTheClusterWideListFails(t *testing.T
 				{"get", "deployment", "--all-namespaces", "-o", "json"},
 				{"get", "deployment", operatorDeployment, "-n", tc.wantNS, "--ignore-not-found", "-o", "json"},
 			}
-			if len(rr.calls) != len(want) {
-				t.Fatalf("made %d reads, want %d: %+v", len(rr.calls), len(want), rr.calls)
+			if len(rr.Calls()) != len(want) {
+				t.Fatalf("made %d reads, want %d: %+v", len(rr.Calls()), len(want), rr.Calls())
 			}
 			for i, w := range want {
-				if rr.calls[i].method != "Output" || !eqArgs(rr.calls[i].args, w) {
-					t.Errorf("read %d = %+v, want Output %v", i, rr.calls[i], w)
+				if !viaOutput(rr.Calls()[i]) || !eqArgs(argsOf(rr.Calls()[i]), w) {
+					t.Errorf("read %d = %+v, want Output %v", i, rr.Calls()[i], w)
 				}
 			}
 			out := buf.String()
@@ -470,8 +481,7 @@ func TestFindOperatorDeploymentFallsBackWhenTheClusterWideListFails(t *testing.T
 // never the ambiguity error -- that one means the operator IS installed.
 func TestFindOperatorDeploymentNamesBothReadsWhenBothFail(t *testing.T) {
 	errNamed := errors.New("kubectl: exit status 1 (named read)")
-	c, rr, buf := deniedCluster("op-ns", nil)
-	rr.outErrQueue = []error{errListDenied, errNamed}
+	c, _, buf := deniedCluster("op-ns", nil, func(p *replies) { p.outErrQueue = []error{errListDenied, errNamed} })
 	dep, onlyNS, err := c.findOperatorDeployment(context.Background())
 	if dep != nil || onlyNS != "" || err == nil {
 		t.Fatalf("got (%+v, %q, %v), want (nil, \"\", an error)", dep, onlyNS, err)
@@ -523,12 +533,12 @@ func TestOperatorReleaseUnderADeniedList(t *testing.T) {
 			t.Fatalf("OperatorRelease: %v\n%s", err, buf.String())
 		}
 		var setEnv []string
-		for _, call := range rr.calls {
-			if call.method == "RunInput" {
+		for _, call := range rr.Calls() {
+			if viaRunInput(call) {
 				t.Fatalf("the operator was DELETED while team-a still needs it: %+v", call)
 			}
-			if len(call.args) > 1 && call.args[0] == "set" && call.args[1] == "env" {
-				setEnv = call.args
+			if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
+				setEnv = argsOf(call)
 			}
 		}
 		want := []string{"set", "env", operatorDeployRef, "-n", "op-ns", "WATCH_NAMESPACE=team-a"}
@@ -541,8 +551,8 @@ func TestOperatorReleaseUnderADeniedList(t *testing.T) {
 		if err := c.OperatorRelease(context.Background(), false); err != nil {
 			t.Fatalf("OperatorRelease: %v", err)
 		}
-		for _, call := range rr.calls {
-			if call.method != "Output" {
+		for _, call := range rr.Calls() {
+			if !viaOutput(call) {
 				t.Errorf("nothing was found, so nothing may be changed: %+v", call)
 			}
 		}
@@ -563,7 +573,7 @@ func TestReconcileWatchFlagsAWideningAsAQuestion(t *testing.T) {
 	cfg.K8s.Namespace = "solace"
 	no := false
 	cfg.K8s.Operator.WatchBrokerNamespace = &no // with no watchNamespaces: "watch everything"
-	rr := &recRunner{out: deployJSON("team-a")}
+	rr := fakeFrom(replies{out: deployJSON("team-a")})
 	buf := &bytes.Buffer{}
 	c := &Cluster{R: rr, Cfg: cfg, Out: buf,
 		Log: func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }}
@@ -593,22 +603,23 @@ func TestOperatorReleaseNarrowsInsteadOfRemoving(t *testing.T) {
 	if err := c.OperatorRelease(context.Background(), false); err != nil {
 		t.Fatalf("OperatorRelease: %v", err)
 	}
-	var setEnv *rrCall
-	for i := range rr.calls {
-		if len(rr.calls[i].args) > 1 && rr.calls[i].args[0] == "set" && rr.calls[i].args[1] == "env" {
-			setEnv = &rr.calls[i]
+	var setEnv *runnertest.Call
+	for _, call := range rr.Calls() {
+		if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
+			found := call
+			setEnv = &found
 		}
-		if rr.calls[i].method == "RunInput" {
-			t.Fatalf("the operator was DELETED while team-a still needs it: %+v", rr.calls[i])
+		if viaRunInput(call) {
+			t.Fatalf("the operator was DELETED while team-a still needs it: %+v", call)
 		}
 	}
 	if setEnv == nil {
 		t.Fatalf("no `set env` call: the watch list should have been narrowed.\ncalls: %+v\n%s",
-			rr.calls, buf.String())
+			rr.Calls(), buf.String())
 	}
-	joined := strings.Join(setEnv.args, " ")
+	joined := strings.Join(argsOf(*setEnv), " ")
 	if !strings.Contains(joined, "WATCH_NAMESPACE=team-a") || strings.Contains(joined, "solace") {
-		t.Errorf("set env argv = %v, want WATCH_NAMESPACE=team-a with our namespace dropped", setEnv.args)
+		t.Errorf("set env argv = %v, want WATCH_NAMESPACE=team-a with our namespace dropped", argsOf(*setEnv))
 	}
 }
 
@@ -627,9 +638,9 @@ func TestSetWatchRefusesAnEmptyList(t *testing.T) {
 			t.Errorf("error %q should explain the widening, not just refuse", err)
 		}
 	}
-	for _, call := range rr.calls {
-		if len(call.args) > 1 && call.args[0] == "set" {
-			t.Errorf("a refused setWatch still issued %v", call.args)
+	for _, call := range rr.Calls() {
+		if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" {
+			t.Errorf("a refused setWatch still issued %v", argsOf(call))
 		}
 	}
 }
@@ -654,8 +665,9 @@ func TestFindOperatorDeploymentIgnoresOtherDeployments(t *testing.T) {
 		{"neighbours only", []string{coredns, nginx}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, rr, _ := watchCluster("(none)", "")
-			rr.out = []byte(`{"items":[` + strings.Join(tc.items, ",") + `]}`)
+			c, _, _ := watchCluster("(none)", "", func(p *replies) {
+				p.out = []byte(`{"items":[` + strings.Join(tc.items, ",") + `]}`)
+			})
 			dep, onlyNS, err := c.findOperatorDeployment(context.Background())
 			if err != nil {
 				t.Fatalf("findOperatorDeployment: %v", err)
@@ -684,7 +696,7 @@ func TestOperatorApplyDoesNotAskForAFirstInstallThatWatchesEveryNamespace(t *tes
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.K8s.Operator.WatchNamespaces = ""
 	cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false)
-	rr := &recRunner{} // nothing installed
+	rr := fakeFrom(replies{}) // nothing installed
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, buf)
 	asked := false
@@ -700,9 +712,9 @@ func TestOperatorApplyDoesNotAskForAFirstInstallThatWatchesEveryNamespace(t *tes
 		t.Errorf("a cluster-wide first install should be said out loud:\n%s", buf.String())
 	}
 	var bundle string
-	for _, call := range rr.calls {
-		if call.method == "RunInput" {
-			bundle = call.stdin // the last apply is the rest of the bundle, Deployment included
+	for _, call := range rr.Calls() {
+		if viaRunInput(call) {
+			bundle = string(call.Stdin) // the last apply is the rest of the bundle, Deployment included
 		}
 	}
 	if !strings.Contains(bundle, `value: ""`) {
@@ -716,20 +728,18 @@ func TestOperatorApplyDoesNotAskForAFirstInstallThatWatchesEveryNamespace(t *tes
 // with the cause: two operators that cannot be told apart, and neither the cluster-wide list nor
 // the read in the operator namespace answering. Nothing is changed either way.
 func TestOperatorReleaseStopsWhenTheInstalledOperatorCannotBeRead(t *testing.T) {
-	ambiguous := func() (*Cluster, *recRunner) {
-		c, rr, _ := watchCluster("(none)", "")
+	ambiguous := func() (*Cluster, *runnertest.Fake) {
 		items := operatorItem("ns-a", "solace/op:1.4.2", "") + "," + operatorItem("ns-b", "solace/op:1.5.0", "")
-		rr.out = []byte(`{"items":[` + items + `]}`)
+		c, rr, _ := watchCluster("(none)", "", func(p *replies) { p.out = []byte(`{"items":[` + items + `]}`) })
 		return c, rr
 	}
-	unreadable := func() (*Cluster, *recRunner) {
-		c, rr, _ := deniedCluster("op-ns", nil)
-		rr.outErrQueue = []error{errListDenied, errFake}
+	unreadable := func() (*Cluster, *runnertest.Fake) {
+		c, rr, _ := deniedCluster("op-ns", nil, func(p *replies) { p.outErrQueue = []error{errListDenied, errFake} })
 		return c, rr
 	}
 	for _, tc := range []struct {
 		name    string
-		cluster func() (*Cluster, *recRunner)
+		cluster func() (*Cluster, *runnertest.Fake)
 		cause   error
 	}{
 		{"two operators that cannot be told apart", ambiguous, errAmbiguousOperator},
@@ -744,8 +754,8 @@ func TestOperatorReleaseStopsWhenTheInstalledOperatorCannotBeRead(t *testing.T) 
 			if !strings.Contains(err.Error(), "reading the installed operator's watch scope") {
 				t.Errorf("error = %v, want it to say what could not be read", err)
 			}
-			for _, call := range rr.calls {
-				if call.method != "Output" {
+			for _, call := range rr.Calls() {
+				if !viaOutput(call) {
 					t.Errorf("an operator that could not be read must leave the cluster alone, got %+v", call)
 				}
 			}
@@ -771,8 +781,8 @@ func TestOperatorReleaseLeavesAnOperatorThatWatchesEverything(t *testing.T) {
 			if err := c.OperatorRelease(context.Background(), true); err != nil {
 				t.Fatalf("OperatorRelease: %v\n%s", err, buf.String())
 			}
-			for _, call := range rr.calls {
-				if call.method != "Output" {
+			for _, call := range rr.Calls() {
+				if !viaOutput(call) {
 					t.Errorf("an all-namespaces operator must be left alone, got %+v", call)
 				}
 			}
@@ -798,21 +808,21 @@ func TestOperatorReleaseDeletesTheOperatorWhenTheEnvFileCoversEveryNamespace(t *
 		if err := c.OperatorRelease(context.Background(), false); err != nil {
 			t.Fatalf("OperatorRelease: %v\n%s", err, buf.String())
 		}
-		var deletes []rrCall
-		for _, call := range rr.calls {
-			if len(call.args) > 1 && call.args[0] == "set" && call.args[1] == "env" {
-				t.Errorf("the watch list was narrowed instead of the operator being removed: %v", call.args)
+		var deletes []runnertest.Call
+		for _, call := range rr.Calls() {
+			if len(argsOf(call)) > 1 && argsOf(call)[0] == "set" && argsOf(call)[1] == "env" {
+				t.Errorf("the watch list was narrowed instead of the operator being removed: %v", argsOf(call))
 			}
-			if call.method == "RunInput" {
+			if viaRunInput(call) {
 				deletes = append(deletes, call)
 			}
 		}
-		if len(deletes) != 1 || !eqArgs(deletes[0].args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+		if len(deletes) != 1 || !eqArgs(argsOf(deletes[0]), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 			t.Fatalf("RunInput calls = %+v, want exactly one `delete -f - --ignore-not-found --timeout=300s`", deletes)
 		}
-		if !strings.Contains(deletes[0].stdin, "kind: Deployment") ||
-			strings.Contains(deletes[0].stdin, "kind: CustomResourceDefinition") {
-			t.Errorf("the delete should carry the operator's Deployment and no CRD:\n%s", deletes[0].stdin)
+		if !strings.Contains(string(deletes[0].Stdin), "kind: Deployment") ||
+			strings.Contains(string(deletes[0].Stdin), "kind: CustomResourceDefinition") {
+			t.Errorf("the delete should carry the operator's Deployment and no CRD:\n%s", string(deletes[0].Stdin))
 		}
 		why := "this env file accounts for every namespace the operator watches (solace); removing the operator"
 		if !strings.Contains(buf.String(), why) {
@@ -820,21 +830,22 @@ func TestOperatorReleaseDeletesTheOperatorWhenTheEnvFileCoversEveryNamespace(t *
 		}
 	})
 	t.Run("--delete-crd reaches the delete", func(t *testing.T) {
-		c, rr, buf := watchCluster("solace", "")
 		// The first read is the installed operator; the second is the broker listing that guards the
 		// CRDs before anything is deleted, and the repeat of it right before they go reads empty too.
-		rr.out = nil
-		rr.outQueue = [][]byte{deployJSON("solace"), []byte(`{"items":[]}`)}
+		c, rr, buf := watchCluster("solace", "", func(p *replies) {
+			p.out = nil
+			p.outQueue = [][]byte{deployJSON("solace"), []byte(`{"items":[]}`)}
+		})
 		if err := c.OperatorRelease(context.Background(), true); err != nil {
 			t.Fatalf("OperatorRelease: %v\n%s", err, buf.String())
 		}
-		var deletes []rrCall
-		for _, call := range rr.calls {
-			if call.method == "RunInput" {
+		var deletes []runnertest.Call
+		for _, call := range rr.Calls() {
+			if viaRunInput(call) {
 				deletes = append(deletes, call)
 			}
 		}
-		if len(deletes) != 2 || !strings.Contains(deletes[1].stdin, "kind: CustomResourceDefinition") {
+		if len(deletes) != 2 || !strings.Contains(string(deletes[1].Stdin), "kind: CustomResourceDefinition") {
 			t.Fatalf("RunInput calls = %+v, want the operator delete and then the CRD delete", deletes)
 		}
 	})
@@ -868,15 +879,15 @@ func TestOperatorReleasePreviewShowsTheFullDelete(t *testing.T) {
 // preflight's own and the operator is left exactly as it was -- the `set env` is never issued, so
 // another env file's namespace cannot be dropped by a half-finished removal.
 func TestOperatorReleaseNarrowingNeedsPermissionToPatch(t *testing.T) {
-	c, rr, _ := watchCluster("team-a,solace", "") // team-a still depends on it, so the list is narrowed
-	rr.canI = "no"
+	// team-a still depends on it, so the list is narrowed
+	c, rr, _ := watchCluster("team-a,solace", "", func(p *replies) { p.canI = "no" })
 	err := c.OperatorRelease(context.Background(), false)
 	want := `not allowed to patch deployments in namespace "` + defaultOperatorNS + `"`
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("OperatorRelease err = %v, want it to say %q", err, want)
 	}
-	for _, call := range rr.calls {
-		if call.method != "Output" {
+	for _, call := range rr.Calls() {
+		if !viaOutput(call) {
 			t.Errorf("a refused narrowing must change nothing, got %+v", call)
 		}
 	}

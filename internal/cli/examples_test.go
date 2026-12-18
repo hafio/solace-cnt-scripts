@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -136,6 +137,55 @@ func TestExamplesRefusesToOverwrite(t *testing.T) {
 	if _, err := runRoot(t, []string{"examples", "--platform", "docker", "-o", path, "--force"}); err == nil {
 		t.Error("--force was removed; it must be an unknown flag, not a silent no-op")
 	}
+}
+
+// TestOutRefusesWhatCannotBeWritten: --out names something atomicfile will not replace, and
+// the command fails with the reason and without asking anything. A symbolic link is refused
+// before the overwrite question (a run with no terminal would otherwise answer with the
+// --no-prompt hint) and what it points at is left alone; a directory is refused the same
+// way; a missing directory on the way is an error that says so, and nothing is created.
+func TestOutRefusesWhatCannotBeWritten(t *testing.T) {
+	args := func(path string) []string {
+		return []string{"examples", "--platform", "docker", "-o", path}
+	}
+	t.Run("a symbolic link", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symbolic links need privilege on Windows")
+		}
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.yaml")
+		if err := os.WriteFile(target, []byte("keep me\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "dev.yaml")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot make a symbolic link here: %v", err)
+		}
+		_, err := runRoot(t, append(args(link), "--no-prompt"))
+		if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("--out over a link err = %v, want the symbolic link refusal even under --no-prompt", err)
+		}
+		if body, _ := os.ReadFile(target); string(body) != "keep me\n" {
+			t.Errorf("the link's target = %q, want it untouched", body)
+		}
+	})
+	t.Run("a directory", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := runRoot(t, append(args(dir), "--no-prompt"))
+		if err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("--out over a directory err = %v, want it refused as a directory", err)
+		}
+	})
+	t.Run("a missing directory", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "no", "such", "dev.yaml")
+		_, err := runRoot(t, args(missing))
+		if err == nil || !strings.Contains(err.Error(), "does not exist") {
+			t.Fatalf("--out into a missing directory err = %v, want it to say the directory is missing", err)
+		}
+		if _, statErr := os.Stat(filepath.Dir(missing)); statErr == nil {
+			t.Error("the missing directory was created; --out makes none")
+		}
+	})
 }
 
 // TestExamplesRejectsAnUnknownPlatform covers the error boundary: an unknown word is

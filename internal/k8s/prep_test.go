@@ -40,7 +40,7 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 		{"missingNamespace", func(c *Cluster) error { return c.missingNamespace("solace", refusal) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := newCluster(rr)
 			c.Cfg.K8s.CLI = "sudo"
 			err := tc.call(c)
@@ -48,8 +48,8 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 			if err == nil || errors.As(err, &refused) {
 				t.Fatalf("err = %v, want the guard's refusal of the command", err)
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("the guard must stop before anything runs, but %d call(s) ran: %+v", len(rr.calls), rr.calls)
+			if len(rr.Calls()) != 0 {
+				t.Errorf("the guard must stop before anything runs, but %d call(s) ran: %+v", len(rr.Calls()), rr.Calls())
 			}
 		})
 	}
@@ -59,15 +59,15 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 // first; a Config that skipped Load still gets no manifest, since kube.NamespaceManifest
 // refuses the name before any apply (and the client's namespace read refuses it before it runs).
 func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := newCluster(rr)
 	c.Cfg.K8s.Namespace = "Bad_NS"
 	if err := c.CreateNamespace(context.Background()); err == nil || !strings.Contains(err.Error(), `"Bad_NS"`) {
 		t.Fatalf("CreateNamespace = %v, want an error naming the namespace", err)
 	}
 	// The client refuses the name before the read runs, so the probe is the one call.
-	if len(rr.calls) != 1 || !isCanI(rr.calls[0].args) {
-		t.Errorf("calls = %+v, want the probe alone, and no read or apply", rr.calls)
+	if len(rr.Calls()) != 1 || !isCanI(argsOf(rr.Calls()[0])) {
+		t.Errorf("calls = %+v, want the probe alone, and no read or apply", rr.Calls())
 	}
 }
 
@@ -91,26 +91,26 @@ func adminCfg() *config.Config {
 }
 
 func TestCreateNamespace(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := newCluster(rr)
 	if err := c.CreateNamespace(context.Background()); err != nil {
 		t.Fatalf("CreateNamespace: %v", err)
 	}
-	got := rr.last()
-	if got.method != "RunInput" || got.name != "kubectl" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
+	got := lastCall(rr)
+	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateNamespace argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(got.stdin, "kind: Namespace") || !strings.Contains(got.stdin, "name: solace") {
-		t.Errorf("CreateNamespace manifest on stdin =\n%s", got.stdin)
+	if !strings.Contains(string(got.Stdin), "kind: Namespace") || !strings.Contains(string(got.Stdin), "name: solace") {
+		t.Errorf("CreateNamespace manifest on stdin =\n%s", string(got.Stdin))
 	}
 }
 
 // TestCreateNamespaceApplyFails proves a failing apply (RBAC denial, etc.) surfaces
-// instead of being silently swallowed. This branch was untestable before recRunner
+// instead of being silently swallowed. This branch was untestable before replies
 // grew runInputErr: RunInput unconditionally returned nil, so no RunInput-backed
 // call (apply/deleteStdin) anywhere in the suite could ever be made to fail.
 func TestCreateNamespaceApplyFails(t *testing.T) {
-	rr := &recRunner{runInputErr: errFake}
+	rr := fakeFrom(replies{runInputErr: errFake})
 	c := newCluster(rr)
 	if err := c.CreateNamespace(context.Background()); err == nil {
 		t.Error("CreateNamespace should fail when the apply fails")
@@ -122,17 +122,17 @@ func TestCreateNamespaceApplyFails(t *testing.T) {
 // the gate in internal/cli ran both (NamespaceOccupants, then the delete probe) before the
 // question that precedes this call.
 func TestDeleteNamespace(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := newCluster(rr)
 	if err := c.DeleteNamespace(context.Background()); err != nil {
 		t.Fatalf("DeleteNamespace: %v", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Fatalf("DeleteNamespace made %d calls, want 1 delete and nothing else: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Fatalf("DeleteNamespace made %d calls, want 1 delete and nothing else: %+v", len(rr.Calls()), rr.Calls())
 	}
-	got := rr.calls[0]
+	got := rr.Calls()[0]
 	want := []string{"delete", "namespace", "solace", "--ignore-not-found", "--timeout=300s"}
-	if got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
 		t.Errorf("DeleteNamespace argv = %+v, want Run kubectl %v", got, want)
 	}
 }
@@ -140,7 +140,7 @@ func TestDeleteNamespace(t *testing.T) {
 // TestDeleteNamespaceReturnsAFailedDelete: the delete's failure is returned as it is, for
 // the gate to word as a warning -- it is not swallowed here.
 func TestDeleteNamespaceReturnsAFailedDelete(t *testing.T) {
-	c := newCluster(&recRunner{runErr: errFake})
+	c := newCluster(fakeFrom(replies{runErr: errFake}))
 	if err := c.DeleteNamespace(context.Background()); !errors.Is(err, errFake) {
 		t.Errorf("DeleteNamespace err = %v, want the runner's failure", err)
 	}
@@ -149,25 +149,25 @@ func TestDeleteNamespaceReturnsAFailedDelete(t *testing.T) {
 // TestCreateSecretsAdminOnly: with no TLS and no pull secret, only the admin secret
 // is applied, as a single (unseparated) manifest.
 func TestCreateSecretsAdminOnly(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, adminCfg(), nil, nil)
 	if err := c.CreateSecrets(context.Background()); err != nil {
 		t.Fatalf("CreateSecrets: %v", err)
 	}
-	if calls := rr.afterPreflight(t, "create", "secrets"); len(calls) != 1 {
+	if calls := afterPreflight(t, rr, "create", "secrets"); len(calls) != 1 {
 		t.Fatalf("CreateSecrets made %d calls after the probe, want 1 apply", len(calls))
 	}
-	got := rr.last()
-	if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
+	got := lastCall(rr)
+	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(got.stdin, "name: \"dev-broker-admin\"") || !strings.Contains(got.stdin, "type: Opaque") {
-		t.Errorf("admin secret missing from stdin:\n%s", got.stdin)
+	if !strings.Contains(string(got.Stdin), "name: \"dev-broker-admin\"") || !strings.Contains(string(got.Stdin), "type: Opaque") {
+		t.Errorf("admin secret missing from stdin:\n%s", string(got.Stdin))
 	}
-	if strings.Contains(got.stdin, "kubernetes.io/tls") || strings.Contains(got.stdin, ".dockerconfigjson") {
+	if strings.Contains(string(got.Stdin), "kubernetes.io/tls") || strings.Contains(string(got.Stdin), ".dockerconfigjson") {
 		t.Error("admin-only CreateSecrets should not emit a TLS or pull secret")
 	}
-	if strings.Contains(got.stdin, "---") {
+	if strings.Contains(string(got.Stdin), "---") {
 		t.Error("a single secret must not carry a document separator")
 	}
 }
@@ -188,30 +188,30 @@ func TestCreateSecretsAllThree(t *testing.T) {
 	cfg.Image.Pass = "SECRET-REG-PASS"
 	cfg.Image.Registry = "registry.example.com"
 
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.CreateSecrets(context.Background()); err != nil {
 		t.Fatalf("CreateSecrets: %v", err)
 	}
-	if calls := rr.afterPreflight(t, "create", "secrets"); len(calls) != 1 {
+	if calls := afterPreflight(t, rr, "create", "secrets"); len(calls) != 1 {
 		t.Fatalf("CreateSecrets made %d calls after the probe, want 1 apply", len(calls))
 	}
-	got := rr.last()
-	if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
+	got := lastCall(rr)
+	if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateSecrets argv = %+v", got)
 	}
-	if strings.Count(got.stdin, "---") != 2 {
-		t.Errorf("expected 3 joined docs (2 separators):\n%s", got.stdin)
+	if strings.Count(string(got.Stdin), "---") != 2 {
+		t.Errorf("expected 3 joined docs (2 separators):\n%s", string(got.Stdin))
 	}
 	for _, want := range []string{"name: \"dev-broker-admin\"", "name: \"dev-broker-tls\"", "name: \"dev-broker-image-pull\""} {
-		if !strings.Contains(got.stdin, want) {
+		if !strings.Contains(string(got.Stdin), want) {
 			t.Errorf("stdin missing %q", want)
 		}
 	}
-	if strings.Contains(strings.Join(got.args, " "), "SECRET-REG-PASS") {
+	if strings.Contains(strings.Join(argsOf(got), " "), "SECRET-REG-PASS") {
 		t.Error("registry password leaked into the argv")
 	}
-	if strings.Contains(got.stdin, "SECRET-REG-PASS") {
+	if strings.Contains(string(got.Stdin), "SECRET-REG-PASS") {
 		t.Error("registry password appears in plaintext on stdin (must be base64 in the secret data)")
 	}
 }
@@ -238,13 +238,13 @@ func TestCreateSecretsPreflight(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := adminCfg()
 			tc.mutate(cfg)
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := NewCluster(rr, cfg, nil, nil)
 			if err := c.CreateSecrets(context.Background()); err == nil {
 				t.Error("CreateSecrets should fail the preflight")
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("no apply must run when the preflight fails; got %d calls", len(rr.calls))
+			if len(rr.Calls()) != 0 {
+				t.Errorf("no apply must run when the preflight fails; got %d calls", len(rr.Calls()))
 			}
 		})
 	}
@@ -254,13 +254,13 @@ func TestCreateSecretsPreflight(t *testing.T) {
 	t.Run("a named secret with no files is not preflighted", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.CreateSecrets(context.Background()); err != nil {
 			t.Fatalf("an existing Secret needs no certificate on this host: %v", err)
 		}
-		if strings.Contains(rr.last().stdin, "kubernetes.io/tls") {
-			t.Errorf("no TLS Secret may be applied when none was built:\n%s", rr.last().stdin)
+		if strings.Contains(string(lastCall(rr).Stdin), "kubernetes.io/tls") {
+			t.Errorf("no TLS Secret may be applied when none was built:\n%s", string(lastCall(rr).Stdin))
 		}
 	})
 }
@@ -274,12 +274,12 @@ func TestCreateSecretsWithNothingToBuildDoesNothing(t *testing.T) {
 	for _, adminSecret := range []string{"", "byo-admin"} {
 		cfg := haCfg() // no semp.adminPass
 		cfg.K8s.Secrets.Credentials.Existing = adminSecret
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		if err := NewCluster(rr, cfg, nil, nil).CreateSecrets(context.Background()); err != nil {
 			t.Errorf("credentials.existing=%q: nothing to build must not be an error: %v", adminSecret, err)
 		}
-		if len(rr.calls) != 0 {
-			t.Errorf("credentials.existing=%q: no call may run with nothing to create; got %+v", adminSecret, rr.calls)
+		if len(rr.Calls()) != 0 {
+			t.Errorf("credentials.existing=%q: no call may run with nothing to create; got %+v", adminSecret, rr.Calls())
 		}
 	}
 }
@@ -288,7 +288,7 @@ func TestCreateSecretsWithNothingToBuildDoesNothing(t *testing.T) {
 // before GenSecrets reads the TLS private key off disk. Loading key material into
 // this process for a cluster that will not accept it is work worth not doing.
 func TestCreateSecretsStopsOnPreflightFailure(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, adminCfg(), nil, nil)
 	err := c.CreateSecrets(context.Background())
 	if err == nil {
@@ -297,8 +297,8 @@ func TestCreateSecretsStopsOnPreflightFailure(t *testing.T) {
 	if !strings.Contains(err.Error(), "not allowed to create secrets") {
 		t.Errorf("error = %v, want it to name the refused permission", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls made after a failed probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls made after a failed probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -329,30 +329,30 @@ func TestDeleteSecrets(t *testing.T) {
 		// what put it in the delete set, under <kubernetes.name>-image-pull -- see the
 		// bring-your-own subtest below.
 		cfg.Image.User, cfg.Image.Pass = "u", "SECRET-REG-PASS"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
 		wantNames := []string{"dev-broker-admin", "dev-broker-tls", "dev-broker-image-pull"}
-		calls := rr.afterPreflight(t, "delete", "secrets")
+		calls := afterPreflight(t, rr, "delete", "secrets")
 		if len(calls) != len(wantNames) {
 			t.Fatalf("DeleteSecrets made %d calls after the probe, want %d", len(calls), len(wantNames))
 		}
 		for i, name := range wantNames {
 			want := []string{"delete", "secret", name, "-n", "solace", "--ignore-not-found", "--timeout=300s"}
-			if got := calls[i]; got.method != "Run" || !eqArgs(got.args, want) {
+			if got := calls[i]; !viaRun(got) || !eqArgs(argsOf(got), want) {
 				t.Errorf("delete[%d] = %+v, want Run kubectl %v", i, got, want)
 			}
 		}
 	})
 	t.Run("admin only", func(t *testing.T) {
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, adminCfg(), nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		if calls := rr.afterPreflight(t, "delete", "secrets"); len(calls) != 1 {
+		if calls := afterPreflight(t, rr, "delete", "secrets"); len(calls) != 1 {
 			t.Fatalf("DeleteSecrets (admin only) made %d calls after the probe, want 1", len(calls))
 		}
 	})
@@ -363,13 +363,13 @@ func TestDeleteSecrets(t *testing.T) {
 		cfg := adminCfg()
 		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret"
 		cfg.TLS.Cert, cfg.TLS.CertKey = "", ""
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		for _, call := range rr.afterPreflight(t, "delete", "secrets") {
-			for _, a := range call.args {
+		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
+			for _, a := range argsOf(call) {
 				if a == "byo-tls-secret" {
 					t.Fatalf("a Secret this tool did not build must not be deleted: %+v", call)
 				}
@@ -382,13 +382,13 @@ func TestDeleteSecrets(t *testing.T) {
 	t.Run("an image-pull secret we did not create survives", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.K8s.Secrets.ImagePull.Existing = "byo-image-pull"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		for _, call := range rr.afterPreflight(t, "delete", "secrets") {
-			for _, a := range call.args {
+		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
+			for _, a := range argsOf(call) {
 				if a == "byo-image-pull" {
 					t.Fatalf("a Secret this tool did not build must not be deleted: %+v", call)
 				}
@@ -401,20 +401,20 @@ func TestDeleteSecrets(t *testing.T) {
 	t.Run("derived TLS name when files are supplied", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
 		want := []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
-		for _, call := range rr.afterPreflight(t, "delete", "secrets") {
-			if eqArgs(call.args, want) {
+		for _, call := range afterPreflight(t, rr, "delete", "secrets") {
+			if eqArgs(argsOf(call), want) {
 				saw = true
 			}
 		}
 		if !saw {
-			t.Errorf("DeleteSecrets calls = %+v, want one deleting the derived TLS name %v", rr.calls, want)
+			t.Errorf("DeleteSecrets calls = %+v, want one deleting the derived TLS name %v", rr.Calls(), want)
 		}
 	})
 	// With credentials present, DeleteSecrets must name the same DERIVED name
@@ -422,16 +422,16 @@ func TestDeleteSecrets(t *testing.T) {
 	t.Run("derived name when credentials are present", func(t *testing.T) {
 		cfg := adminCfg()
 		cfg.Image.User, cfg.Image.Pass = "u", "SECRET-REG-PASS"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.DeleteSecrets(context.Background()); err != nil {
 			t.Fatalf("DeleteSecrets: %v", err)
 		}
-		calls := rr.afterPreflight(t, "delete", "secrets")
+		calls := afterPreflight(t, rr, "delete", "secrets")
 		want := []string{"delete", "secret", "dev-broker-image-pull", "-n", "solace", "--ignore-not-found", "--timeout=300s"}
 		var saw bool
 		for _, call := range calls {
-			if eqArgs(call.args, want) {
+			if eqArgs(argsOf(call), want) {
 				saw = true
 			}
 		}
@@ -445,7 +445,7 @@ func TestDeleteSecrets(t *testing.T) {
 // DeleteSecrets before any `kubectl delete secret` is issued -- the same shape as
 // TestCreateSecretsStopsOnPreflightFailure, but for the secret teardown.
 func TestDeleteSecretsStopsOnPreflightFailure(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, adminCfg(), nil, nil)
 	err := c.DeleteSecrets(context.Background())
 	if err == nil {
@@ -454,8 +454,8 @@ func TestDeleteSecretsStopsOnPreflightFailure(t *testing.T) {
 	if !strings.Contains(err.Error(), "not allowed to delete secrets") {
 		t.Errorf("error = %v, want it to name the refused permission", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls made after a failed probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls made after a failed probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -464,13 +464,13 @@ func TestDeleteSecretsStopsOnPreflightFailure(t *testing.T) {
 // owned by the broker CR and goes with it.
 func TestDeleteSecretsSkipsUnconfiguredAdminSecret(t *testing.T) {
 	cfg := haCfg() // no semp.adminPass, no existing credentials Secret, no TLS/pull secret
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteSecrets(context.Background()); err != nil {
 		t.Fatalf("DeleteSecrets: %v", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("DeleteSecrets with nothing to delete must run nothing; got %+v", rr.calls)
+	if len(rr.Calls()) != 0 {
+		t.Errorf("DeleteSecrets with nothing to delete must run nothing; got %+v", rr.Calls())
 	}
 }
 
@@ -483,21 +483,21 @@ func TestDeleteSecretsLeavesAReferencedAdminSecret(t *testing.T) {
 	cfg.K8s.Secrets.Credentials.Existing = "byo-admin"
 	// Built by this env file: TLS files derive dev-broker-tls.
 	cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	if err := NewCluster(rr, cfg, nil, nil).DeleteSecrets(context.Background()); err != nil {
 		t.Fatalf("DeleteSecrets: %v", err)
 	}
 	var sawTLS bool
-	for _, call := range rr.afterPreflight(t, "delete", "secrets") {
-		if strings.Contains(strings.Join(call.args, " "), "byo-admin") {
+	for _, call := range afterPreflight(t, rr, "delete", "secrets") {
+		if strings.Contains(strings.Join(argsOf(call), " "), "byo-admin") {
 			t.Fatalf("a referenced admin Secret must never be deleted: %+v", call)
 		}
-		if eqArgs(call.args, []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}) {
+		if eqArgs(argsOf(call), []string{"delete", "secret", "dev-broker-tls", "-n", "solace", "--ignore-not-found", "--timeout=300s"}) {
 			sawTLS = true
 		}
 	}
 	if !sawTLS {
-		t.Errorf("the TLS Secret this env file built must still be deleted: %+v", rr.calls)
+		t.Errorf("the TLS Secret this env file built must still be deleted: %+v", rr.Calls())
 	}
 }
 
@@ -514,12 +514,12 @@ func TestDeleteSecretsNeverTouchesSecretsTheFileOnlyNames(t *testing.T) {
 	if names := ownedSecretNames(cfg); len(names) != 0 {
 		t.Fatalf("ownedSecretNames = %v, want none: the file builds no Secret", names)
 	}
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	if err := NewCluster(rr, cfg, nil, nil).DeleteSecrets(context.Background()); err != nil {
 		t.Fatalf("DeleteSecrets: %v", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("no probe and no delete may run for Secrets the file only names; got %+v", rr.calls)
+	if len(rr.Calls()) != 0 {
+		t.Errorf("no probe and no delete may run for Secrets the file only names; got %+v", rr.Calls())
 	}
 }
 
@@ -531,12 +531,12 @@ func TestDeleteSecretsStopsOnError(t *testing.T) {
 	// Supplied, so the TLS secret really is in the delete set and "stopped before it"
 	// means something -- without the pair it would not be queued at all.
 	cfg.TLS.Cert, cfg.TLS.CertKey = "certs/tls.crt", "certs/tls.key"
-	rr := &recRunner{runErr: errFake}
+	rr := fakeFrom(replies{runErr: errFake})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.DeleteSecrets(context.Background()); err == nil {
 		t.Error("DeleteSecrets should fail loud when a delete errors")
 	}
-	if calls := rr.afterPreflight(t, "delete", "secrets"); len(calls) != 1 {
+	if calls := afterPreflight(t, rr, "delete", "secrets"); len(calls) != 1 {
 		t.Errorf("DeleteSecrets should stop before the TLS secret; got %d calls after the probe", len(calls))
 	}
 }
@@ -551,27 +551,27 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		cfg := haCfg()
 		cfg.TLS.Cert = crt
 		cfg.TLS.CertKey = key
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		got := rr.last()
-		if got.method != "RunInput" || !eqArgs(got.args, []string{"apply", "-f", "-"}) {
+		got := lastCall(rr)
+		if !viaRunInput(got) || !eqArgs(argsOf(got), []string{"apply", "-f", "-"}) {
 			t.Fatalf("UpdateServerCertSecret argv = %+v", got)
 		}
-		if !strings.Contains(got.stdin, "kubernetes.io/tls") || !strings.Contains(got.stdin, "name: \"dev-broker-tls\"") {
-			t.Errorf("stdin is not the TLS secret:\n%s", got.stdin)
+		if !strings.Contains(string(got.Stdin), "kubernetes.io/tls") || !strings.Contains(string(got.Stdin), "name: \"dev-broker-tls\"") {
+			t.Errorf("stdin is not the TLS secret:\n%s", string(got.Stdin))
 		}
 	})
 	t.Run("errors with no TLS Secret at all", func(t *testing.T) {
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, haCfg(), nil, nil) // no existing name and no files: nothing to update
 		if err := c.UpdateServerCertSecret(context.Background()); err == nil {
 			t.Error("UpdateServerCertSecret should fail when there is neither a TLS Secret name nor files")
 		}
-		if len(rr.calls) != 0 {
-			t.Errorf("no call may run with nothing to update; got %+v", rr.calls)
+		if len(rr.Calls()) != 0 {
+			t.Errorf("no call may run with nothing to update; got %+v", rr.Calls())
 		}
 	})
 	t.Run("rotates the derived name", func(t *testing.T) {
@@ -582,13 +582,13 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		writeFile(t, key, "KEY\n")
 		cfg := haCfg()
 		cfg.TLS.Cert, cfg.TLS.CertKey = crt, key
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 			t.Fatalf("UpdateServerCertSecret: %v", err)
 		}
-		if got := rr.last(); !strings.Contains(got.stdin, "name: \"dev-broker-tls\"") {
-			t.Errorf("the rotation must apply the Secret under the derived name the CR references:\n%s", got.stdin)
+		if got := lastCall(rr); !strings.Contains(string(got.Stdin), "name: \"dev-broker-tls\"") {
+			t.Errorf("the rotation must apply the Secret under the derived name the CR references:\n%s", string(got.Stdin))
 		}
 	})
 	// A named Secret with no files behind it cannot be rebuilt here -- there is nothing
@@ -598,7 +598,7 @@ func TestUpdateServerCertSecret(t *testing.T) {
 	t.Run("a secret we did not build cannot be rotated here", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret" // Cert/CertKey left unset
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		err := c.UpdateServerCertSecret(context.Background())
 		if err == nil {
@@ -611,8 +611,8 @@ func TestUpdateServerCertSecret(t *testing.T) {
 		}
 		// It refuses BEFORE the permission probe: nothing about the cluster is asked,
 		// because nothing was ever going to be written.
-		if len(rr.calls) != 0 {
-			t.Errorf("no call may run at all; got %+v", rr.calls)
+		if len(rr.Calls()) != 0 {
+			t.Errorf("no call may run at all; got %+v", rr.Calls())
 		}
 	})
 	// The half-supplied pair still fails, and still after the probe -- that one is a
@@ -620,12 +620,12 @@ func TestUpdateServerCertSecret(t *testing.T) {
 	t.Run("a half-supplied pair fails before any apply", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.TLS.Cert = filepath.Join(t.TempDir(), "tls.crt") // no certKey
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.UpdateServerCertSecret(context.Background()); err == nil {
 			t.Error("UpdateServerCertSecret should fail when tls.certKey is not configured")
 		}
-		if calls := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "secrets"}); len(calls) != 0 {
+		if calls := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "secrets"}); len(calls) != 0 {
 			t.Errorf("no apply should run when TLSSecret fails to build; got %d calls after the probe", len(calls))
 		}
 	})
@@ -693,7 +693,7 @@ func TestGenBrokerMatchesWhatDeployApplies(t *testing.T) {
 		t.Fatalf("GenBroker: %v", err)
 	}
 
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	ctx := context.Background()
 	if err := c.CreateNamespace(ctx); err != nil {
@@ -702,18 +702,18 @@ func TestGenBrokerMatchesWhatDeployApplies(t *testing.T) {
 	if err := c.CreateSecrets(ctx); err != nil {
 		t.Fatalf("CreateSecrets: %v", err)
 	}
-	if err := c.DeployBroker(ctx, false); err != nil {
+	if err := c.DeployBroker(ctx); err != nil {
 		t.Fatalf("DeployBroker: %v", err)
 	}
 
 	var applied int
-	for _, call := range rr.calls {
-		if call.method != "RunInput" || call.stdin == "" {
+	for _, call := range rr.Calls() {
+		if !viaRunInput(call) || string(call.Stdin) == "" {
 			continue
 		}
 		applied++
-		if !strings.Contains(string(stream), strings.Trim(call.stdin, "\n")) {
-			t.Errorf("the deploy applies a manifest `broker generate` does not print:\n%s", call.stdin)
+		if !strings.Contains(string(stream), strings.Trim(string(call.Stdin), "\n")) {
+			t.Errorf("the deploy applies a manifest `broker generate` does not print:\n%s", string(call.Stdin))
 		}
 	}
 	if applied != 3 {
@@ -724,7 +724,7 @@ func TestGenBrokerMatchesWhatDeployApplies(t *testing.T) {
 // TestGenBrokerWithNoSecretsIsNamespaceAndCR is the operator-managed shape: no Secret of
 // this tool's to build, so `broker generate` prints the Namespace and the CR with nothing
 // between them -- no blank document -- and the deploy applies exactly those two, each a
-// real manifest. The recRunner-based sibling above could not tell a blank apply from a
+// real manifest. The replies-based sibling above could not tell a blank apply from a
 // real one, which is how an empty `kubectl apply -f -` would have slipped through.
 func TestGenBrokerWithNoSecretsIsNamespaceAndCR(t *testing.T) {
 	cfg := haCfg() // no semp.adminPass, no existing credentials Secret, no TLS, pull or users
@@ -739,7 +739,7 @@ func TestGenBrokerWithNoSecretsIsNamespaceAndCR(t *testing.T) {
 		t.Errorf("no Secret is built, so none may be printed:\n%s", stream)
 	}
 
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	ctx := context.Background()
 	for _, step := range []func(context.Context) error{c.CreateNamespace, c.CreateSecrets} {
@@ -747,15 +747,15 @@ func TestGenBrokerWithNoSecretsIsNamespaceAndCR(t *testing.T) {
 			t.Fatalf("deploy step: %v", err)
 		}
 	}
-	if err := c.DeployBroker(ctx, false); err != nil {
+	if err := c.DeployBroker(ctx); err != nil {
 		t.Fatalf("DeployBroker: %v", err)
 	}
 	var applied int
-	for _, call := range rr.calls {
-		if call.method != "RunInput" {
+	for _, call := range rr.Calls() {
+		if !viaRunInput(call) {
 			continue
 		}
-		if strings.TrimSpace(call.stdin) == "" {
+		if strings.TrimSpace(string(call.Stdin)) == "" {
 			t.Errorf("a blank manifest reached `kubectl apply`: %+v", call)
 			continue
 		}
@@ -829,7 +829,7 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 			}
 
 			// broker deploy: exactly the printed documents, none blank
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := NewCluster(rr, cfg, nil, nil)
 			ctx := context.Background()
 			for _, step := range []func(context.Context) error{c.CreateNamespace, c.CreateSecrets} {
@@ -837,25 +837,25 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 					t.Fatalf("deploy step: %v", err)
 				}
 			}
-			if err := c.DeployBroker(ctx, false); err != nil {
+			if err := c.DeployBroker(ctx); err != nil {
 				t.Fatalf("DeployBroker: %v", err)
 			}
 			var applied []string
 			var appliedSecrets []string
-			for _, call := range rr.calls {
-				if call.method != "RunInput" {
+			for _, call := range rr.Calls() {
+				if !viaRunInput(call) {
 					continue
 				}
-				body := strings.Trim(call.stdin, "\n")
+				body := strings.Trim(string(call.Stdin), "\n")
 				if strings.TrimSpace(body) == "" {
 					t.Errorf("a blank manifest reached `kubectl apply`: %+v", call)
 					continue
 				}
 				if !strings.Contains(string(stream), body) {
-					t.Errorf("deploy applies a manifest generate does not print:\n%s", call.stdin)
+					t.Errorf("deploy applies a manifest generate does not print:\n%s", string(call.Stdin))
 				}
 				applied = append(applied, body)
-				appliedSecrets = append(appliedSecrets, secretNamesIn(call.stdin)...)
+				appliedSecrets = append(appliedSecrets, secretNamesIn(string(call.Stdin))...)
 			}
 			sort.Strings(appliedSecrets)
 			if !eqArgs(appliedSecrets, tc.secrets) {
@@ -870,14 +870,14 @@ func TestAdminSecretStatesEmitTheirArtifacts(t *testing.T) {
 			}
 
 			// broker remove: exactly the Secrets this tool built
-			rr = &recRunner{}
+			rr = fakeFrom(replies{})
 			if err := NewCluster(rr, cfg, nil, nil).DeleteSecrets(ctx); err != nil {
 				t.Fatalf("DeleteSecrets: %v", err)
 			}
 			var deleted []string
-			for _, call := range rr.calls {
-				if len(call.args) > 2 && call.args[0] == "delete" && call.args[1] == "secret" {
-					deleted = append(deleted, call.args[2])
+			for _, call := range rr.Calls() {
+				if len(argsOf(call)) > 2 && argsOf(call)[0] == "delete" && argsOf(call)[1] == "secret" {
+					deleted = append(deleted, argsOf(call)[2])
 				}
 			}
 			sort.Strings(deleted)
@@ -966,7 +966,7 @@ func TestServerCertChanged(t *testing.T) {
 		{"unreadable", "", errors.New("forbidden"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &recRunner{out: []byte(tc.out), outErr: tc.err}
+			rr := fakeFrom(replies{out: []byte(tc.out), outErr: tc.err})
 			c := NewCluster(rr, tlsCfg(t), nil, nil)
 			got, err := c.ServerCertChanged(context.Background())
 			if err != nil {
@@ -975,13 +975,13 @@ func TestServerCertChanged(t *testing.T) {
 			if got != tc.want {
 				t.Errorf("changed = %t, want %t", got, tc.want)
 			}
-			call := rr.last()
-			if !slices.Contains(call.args, "dev-broker-tls") || !slices.Contains(call.args, "--ignore-not-found") {
-				t.Errorf("argv = %v, want a get of the derived Secret that tolerates its absence", call.args)
+			call := lastCall(rr)
+			if !slices.Contains(argsOf(call), "dev-broker-tls") || !slices.Contains(argsOf(call), "--ignore-not-found") {
+				t.Errorf("argv = %v, want a get of the derived Secret that tolerates its absence", argsOf(call))
 			}
-			for _, a := range call.args {
+			for _, a := range argsOf(call) {
 				if a == "json" || a == "yaml" || (strings.HasPrefix(a, "jsonpath=") && strings.Contains(a, ".data")) {
-					t.Errorf("argv = %v must read only the name and the annotation, never the data", call.args)
+					t.Errorf("argv = %v must read only the name and the annotation, never the data", argsOf(call))
 				}
 			}
 		})
@@ -989,10 +989,10 @@ func TestServerCertChanged(t *testing.T) {
 	t.Run("a Secret this env file does not build", func(t *testing.T) {
 		cfg := haCfg()
 		cfg.K8s.Secrets.TLS.Existing = "byo-tls-secret" // no files
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		got, err := NewCluster(rr, cfg, nil, nil).ServerCertChanged(context.Background())
-		if err != nil || got || len(rr.calls) != 0 {
-			t.Errorf("changed=%t err=%v calls=%v, want an unchanged answer without asking the cluster", got, err, rr.calls)
+		if err != nil || got || len(rr.Calls()) != 0 {
+			t.Errorf("changed=%t err=%v calls=%v, want an unchanged answer without asking the cluster", got, err, rr.Calls())
 		}
 	})
 }
@@ -1010,14 +1010,14 @@ func TestBrokerPodsExist(t *testing.T) {
 		{"", nil, false},
 		{"", errors.New("unreachable"), false},
 	} {
-		rr := &recRunner{out: []byte(tc.out), outErr: tc.err}
+		rr := fakeFrom(replies{out: []byte(tc.out), outErr: tc.err})
 		log, narration := logBuf()
 		c := NewCluster(rr, haCfg(), log, nil)
 		if got := c.BrokerPodsExist(context.Background()); got != tc.want {
 			t.Errorf("out=%q err=%v: BrokerPodsExist = %t, want %t", tc.out, tc.err, got, tc.want)
 		}
-		if call := rr.last(); !slices.Contains(call.args, "dev-broker-pubsubplus-p-0") {
-			t.Errorf("argv = %v, want the primary pod", call.args)
+		if call := lastCall(rr); !slices.Contains(argsOf(call), "dev-broker-pubsubplus-p-0") {
+			t.Errorf("argv = %v, want the primary pod", argsOf(call))
 		}
 		// A failed read answers false, but never silently: the renewed certificate is in
 		// the Secret while a running broker serves the old one, so the way to finish is named.
@@ -1047,7 +1047,7 @@ func TestClusterOutDefaultsToStdout(t *testing.T) {
 // operations, and the one that matters on a first deploy, where the namespace is the first write
 // of everything that follows.
 func TestCreateNamespaceStopsOnPreflightFailure(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := newCluster(rr)
 	err := c.CreateNamespace(context.Background())
 	if err == nil {
@@ -1058,8 +1058,8 @@ func TestCreateNamespaceStopsOnPreflightFailure(t *testing.T) {
 			t.Errorf("error = %v, want it to contain %q", err, want)
 		}
 	}
-	for _, call := range rr.calls {
-		if call.method == "RunInput" {
+	for _, call := range rr.Calls() {
+		if viaRunInput(call) {
 			t.Errorf("a refused create still applied a manifest: %+v", call)
 		}
 	}
@@ -1069,7 +1069,7 @@ func TestCreateNamespaceStopsOnPreflightFailure(t *testing.T) {
 // probe got no readable answer stops the deploy with the probe's own error -- what to check,
 // not a claim that the namespace may not be created -- and applies nothing.
 func TestCreateNamespaceStopsWhenTheCreateProbeIsUnanswered(t *testing.T) {
-	rr := &recRunner{canIByResource: map[string]string{"namespaces": "maybe"}}
+	rr := fakeFrom(replies{canIByResource: map[string]string{"namespaces": "maybe"}})
 	err := newCluster(rr).CreateNamespace(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "could not read the answer") {
 		t.Fatalf("CreateNamespace err = %v, want the unreadable probe answer", err)
@@ -1077,8 +1077,8 @@ func TestCreateNamespaceStopsWhenTheCreateProbeIsUnanswered(t *testing.T) {
 	if strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("an unanswered probe is not a refusal: %v", err)
 	}
-	if rr.last().method == "RunInput" {
-		t.Errorf("nothing may be applied: %+v", rr.calls)
+	if viaRunInput(lastCall(rr)) {
+		t.Errorf("nothing may be applied: %+v", rr.Calls())
 	}
 }
 
@@ -1087,30 +1087,30 @@ func TestCreateNamespaceStopsWhenTheCreateProbeIsUnanswered(t *testing.T) {
 // namespace would PATCH it. So a namespace that is there is neither probed for nor applied
 // -- the one read is the whole step, even when `create namespaces` would be refused.
 func TestCreateNamespaceSkipsANamespaceThatExists(t *testing.T) {
-	rr := &recRunner{out: []byte("namespace/solace\n"), canI: "no"}
+	rr := fakeFrom(replies{out: []byte("namespace/solace\n"), canI: "no"})
 	c := newCluster(rr)
 	if err := c.CreateNamespace(context.Background()); err != nil {
 		t.Fatalf("an existing namespace must not need create on namespaces: %v", err)
 	}
 	want := []string{"get", "namespace", "solace", "--ignore-not-found", "-o", "name"}
-	if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, want) {
-		t.Errorf("calls = %+v, want only the read %v", rr.calls, want)
+	if len(rr.Calls()) != 1 || !eqArgs(argsOf(rr.Calls()[0]), want) {
+		t.Errorf("calls = %+v, want only the read %v", rr.Calls(), want)
 	}
 }
 
 // TestCreateNamespaceCreatesAnAbsentNamespace: an empty read is a namespace that is not
 // there, and creating it is genuinely needed -- so the read, then the probe, then the apply.
 func TestCreateNamespaceCreatesAnAbsentNamespace(t *testing.T) {
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := newCluster(rr)
 	if err := c.CreateNamespace(context.Background()); err != nil {
 		t.Fatalf("CreateNamespace: %v", err)
 	}
-	if len(rr.calls) != 3 {
-		t.Fatalf("calls = %+v, want the read, the probe and the apply", rr.calls)
+	if len(rr.Calls()) != 3 {
+		t.Fatalf("calls = %+v, want the read, the probe and the apply", rr.Calls())
 	}
-	if rr.calls[0].args[0] != "get" || !isCanI(rr.calls[1].args) || rr.calls[2].method != "RunInput" {
-		t.Errorf("order = %+v, want the read, then `auth can-i create namespaces`, then the apply", rr.calls)
+	if argsOf(rr.Calls()[0])[0] != "get" || !isCanI(argsOf(rr.Calls()[1])) || !viaRunInput(rr.Calls()[2]) {
+		t.Errorf("order = %+v, want the read, then `auth can-i create namespaces`, then the apply", rr.Calls())
 	}
 }
 
@@ -1133,15 +1133,15 @@ func TestCreateNamespaceDecidesByTheProbeWhenTheReadFails(t *testing.T) {
 		{"no answer", "", errFake, true, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &recRunner{outErrQueue: []error{errFake}, canI: tc.canI, canIErr: tc.canIErr}
+			rr := fakeFrom(replies{outErrQueue: []error{errFake}, canI: tc.canI, canIErr: tc.canIErr})
 			log, narration := logBuf()
 			c := NewCluster(rr, haCfg(), log, nil)
 			err := c.CreateNamespace(context.Background())
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, want an error: %v", err, tc.wantErr)
 			}
-			if applied := rr.last().method == "RunInput"; applied != tc.wantApply {
-				t.Errorf("applied = %v, want %v (calls %+v)", applied, tc.wantApply, rr.calls)
+			if applied := viaRunInput(lastCall(rr)); applied != tc.wantApply {
+				t.Errorf("applied = %v, want %v (calls %+v)", applied, tc.wantApply, rr.Calls())
 			}
 			if tc.wantWarn != "" && !strings.Contains(narration.String(), tc.wantWarn) {
 				t.Errorf("narration = %q, want a warning naming %q", narration.String(), tc.wantWarn)
@@ -1190,12 +1190,12 @@ func TestGenSecretsStopsAtASecretItCannotBuild(t *testing.T) {
 func TestCreateSecretsStopsWhenASecretCannotBeBuilt(t *testing.T) {
 	cfg := haCfg()
 	cfg.SEMP.AdditionalUsers = []config.AdditionalUser{{Username: "ops", AccessLevel: "read-only"}}
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	err := NewCluster(rr, cfg, nil, nil).CreateSecrets(context.Background())
 	if err == nil || !strings.Contains(err.Error(), `"ops" has no password`) {
 		t.Fatalf("CreateSecrets err = %v, want the additional user with no password named", err)
 	}
-	if calls := rr.afterPreflight(t, "create", "secrets"); len(calls) != 0 {
+	if calls := afterPreflight(t, rr, "create", "secrets"); len(calls) != 0 {
 		t.Errorf("a Secret that could not be built must leave nothing applied, got %+v", calls)
 	}
 }
@@ -1219,14 +1219,14 @@ func TestGenBrokerStopsWhenASecretCannotBeBuilt(t *testing.T) {
 // rotation before it reads the certificate and private key off disk -- loading key material for a
 // cluster that will not accept it is work not worth doing -- and before any apply.
 func TestUpdateServerCertSecretStopsOnPreflightFailure(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, tlsCfg(t), nil, nil)
 	err := c.UpdateServerCertSecret(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not allowed to patch secrets") {
 		t.Fatalf("UpdateServerCertSecret err = %v, want the refused permission named", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls after a refused probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls after a refused probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -1236,16 +1236,16 @@ func TestUpdateServerCertSecretStopsOnPreflightFailure(t *testing.T) {
 // refused a Role granting exactly get and patch, and passed one granting update alone,
 // which then failed inside the apply.
 func TestUpdateServerCertSecretProbesWhatApplyUses(t *testing.T) {
-	rr := &recRunner{canIByVerb: map[string]string{"update": "no"}}
+	rr := fakeFrom(replies{canIByVerb: map[string]string{"update": "no"}})
 	c := NewCluster(rr, tlsCfg(t), nil, nil)
 	if err := c.UpdateServerCertSecret(context.Background()); err != nil {
 		t.Fatalf("a get+patch identity must be able to rotate the Secret: %v", err)
 	}
-	rest := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "secrets"})
-	if len(rest) != 1 || rest[0].method != "RunInput" {
+	rest := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "secrets"})
+	if len(rest) != 1 || !viaRunInput(rest[0]) {
 		t.Errorf("after the probe, want only the apply: %+v", rest)
 	}
-	if _, asked := rr.probedNamespace("get", "secrets"); asked {
+	if _, asked := probedNamespace(rr, "get", "secrets"); asked {
 		t.Error("get on secrets is a read, so it is not probed as a requirement")
 	}
 }
@@ -1258,7 +1258,7 @@ func TestServerCertChangedFailsWhenTheCertificateFilesCannotBeRead(t *testing.T)
 	cfg := haCfg()
 	cfg.TLS.Cert = filepath.Join(t.TempDir(), "gone.crt")
 	cfg.TLS.CertKey = filepath.Join(t.TempDir(), "gone.key")
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	changed, err := NewCluster(rr, cfg, nil, nil).ServerCertChanged(context.Background())
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ServerCertChanged err = %v, want the unreadable certificate file", err)
@@ -1269,8 +1269,8 @@ func TestServerCertChangedFailsWhenTheCertificateFilesCannotBeRead(t *testing.T)
 	if changed {
 		t.Error("a certificate that could not be read must not report as changed")
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing to compare means the cluster is not asked; got %+v", rr.calls)
+	if len(rr.Calls()) != 0 {
+		t.Errorf("nothing to compare means the cluster is not asked; got %+v", rr.Calls())
 	}
 }
 
@@ -1315,14 +1315,14 @@ func TestEveryClusterOperationRefusesAClientTheModuleRefuses(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := newCluster(rr)
 			c.Cfg.K8s.CLI = "sudo"
 			if err := tc.call(c); err == nil {
 				t.Fatal("a privilege-escalation kubernetes.cli must be refused")
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("nothing may run before the refusal: %+v", rr.calls)
+			if len(rr.Calls()) != 0 {
+				t.Errorf("nothing may run before the refusal: %+v", rr.Calls())
 			}
 		})
 	}

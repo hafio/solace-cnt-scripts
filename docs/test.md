@@ -66,27 +66,33 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-100 test files, 1819 test functions. One of those is not a test: `TestMain` in
-`internal/cli`, which points `os.Stdin` at an already-closed pipe for the whole package.
-That pipe is not a terminal under `confirm.StdinIsTerminal`, so a test that reaches a confirm
-helper without injecting `App.Interactive` gets the "pass --no-prompt instead" error at once
-instead of blocking on the console the suite was launched from. No test in `internal/engine`
-starts a child process any more: running commands is the shared `runner` package's, and its
-own tests carry the os/exec helper-process shim.
+101 test files, 1820 test functions. `TestMain` in `internal/cli` is not counted: it takes
+`*testing.M`, so it is not a test, and it points `os.Stdin` at an already-closed pipe for the
+whole package. That pipe is not a terminal under `confirm.StdinIsTerminal`, so a test that
+reaches a confirm helper without injecting `App.Interactive` gets the "pass --no-prompt instead"
+error at once instead of blocking on the console the suite was launched from. No test in
+`internal/engine` starts a child process any more: running commands is the shared `runner`
+package's, and its own tests carry the os/exec helper-process shim.
+
+The counts are the shared module's `cataloguetest` rules, which `TestCatalogueMatchesTheTests`
+(`catalogue_test.go`) holds this file to: every `_test.go` file counts, even behind a build
+constraint, and every top-level `Test` function with one `*testing.T` parameter, no receiver and
+no result counts. `tmp`, `testdata`, `vendor` and dot or underscore directories are not walked.
 
 | Package | Files | Tests |
 | --- | --- | --- |
-| internal/k8s | 19 | 326 |
+| root (`solace`) | 1 | 1 |
+| internal/k8s | 19 | 324 |
 | internal/broker | 24 | 510 |
 | internal/cli | 16 | 297 |
 | internal/config | 19 | 276 |
-| internal/container | 12 | 249 |
+| internal/container | 12 | 251 |
 | internal/convert | 1 | 51 |
 | internal/render | 5 | 77 |
 | internal/engine | 2 | 12 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **100** | **1819** |
+| **Total** | **101** | **1820** |
 
 
 ## Coverage
@@ -506,6 +512,14 @@ exactly why the classification lives in the shared `exitcode` package, which tes
 ---
 
 
+## Module root
+
+### catalogue_test.go
+
+| Test | What it pins |
+| --- | --- |
+| `TestCatalogueMatchesTheTests` | `cataloguetest.Assert` over the module root with `tmp` skipped: every test function has its row in this file, the summary sentence and the package table hold the counts of the tree, and a renamed or removed test fails the gate until this file follows |
+
 ## internal/config
 
 Config loading, defaults, validation, and env-file resolution, plus the shared module's
@@ -691,10 +705,12 @@ minimal `os.DirEntry` that lets it.
 | `TestResolveDomainCertsDuplicateAcrossDirs` | The likely real-world collision: `DeriveCAName` uses only a dir's last path element, so two dirs sharing one collide on every shared filename. The error names both source paths and the colliding CA name |
 | `TestResolveDomainCertsDuplicateAgainstExplicitFile` | The third collision shape: a directory-derived name colliding with an operator-chosen `files` key |
 | `TestResolveDomainCertsRefusesDotDot` | The gap `DeriveCAName`'s own charset does not close: `.` is CA-name-safe, so a stem ending in one derives a name containing `..`, which `broker.validName` (the in-broker-filename guard) would otherwise refuse at upload time. Caught here so the error names the source file |
-| `TestValidExplicitCANameRejects` / `TestValidExplicitCANameAccepts` | An explicit `files` key held to the same charset, length and `..` rules a derived name already satisfies by construction |
+| `TestValidExplicitCANameRejects` | An explicit `files` key held to the same charset, length and `..` rules a derived name already satisfies by construction |
+| `TestValidExplicitCANameAccepts` | An explicit `files` key held to the same charset, length and `..` rules a derived name already satisfies by construction |
 | `TestSplitFileExt` | The comma-separated `fileExt` parses into `MatchesCertExt`'s `[]string` form, and empty means "no override" (nil, not an empty non-nil slice, which would match nothing) |
 | `TestDefaultDirReaderReadsARealDirectory` | The one test touching a real filesystem, and it creates its own `t.TempDir()` rather than depending on one already existing |
-| `TestCertDirUnmarshalScalar` / `TestCertDirUnmarshalMapping` | The two accepted shapes: a bare path, or `{path, fileExt}` |
+| `TestCertDirUnmarshalScalar` | The two accepted shapes: a bare path, or `{path, fileExt}` |
+| `TestCertDirUnmarshalMapping` | The two accepted shapes: a bare path, or `{path, fileExt}` |
 | `TestCertDirUnmarshalMappingNeedsPath` | A mapping with no `path` fails to decode rather than silently walking nothing |
 | `TestCertDirUnmarshalRejectsUnknownKey` | The strictness `Command.UnmarshalYAML` does not need: a custom `UnmarshalYAML` takes over decoding for the node, so `KnownFields(true)` never reaches inside it -- a typo'd `fileExts:` must fail loud rather than silently keep the default extensions |
 | `TestCertDirUnmarshalRejectsOtherKinds` | A `dirs` entry that is neither a scalar nor a mapping (e.g. a nested list) fails to decode |
@@ -978,7 +994,7 @@ command would issue. Reach for `runRootWith(t, args, echoRunner)` (or the
 `runStandalone`/`runCtr` wrappers built on it) for that.
 
 `exportconfig_test.go` adds its own doubles for `broker perform export-config`/
-`import-config`: `exportconfigTransportOutput` cans `opRunner`'s (`cli_test.go`) output
+`import-config`: `exportconfigTransportOutput` cans `opFake`'s (`cli_test.go`) output
 hook to answer the three probes the CLI-over-exec channel makes (the login banner, which
 carries the broker type; `show message-vpn *`; and the broker-generated teardown script)
 without a live broker;
@@ -1266,6 +1282,7 @@ with no `--env` at all (and once with a deliberately missing one). It writes fil
 | `TestExamplesAcceptsAPlatformAbbreviation` | The CLI-wide rule that an abbreviation works wherever the word does. It is the same `--platform` every other command reads, but it resolves differently here and that is the point: everywhere else it must name a section the env file declares, while `examples` has no env file to check against and expands the word with `config.ParsePlatform` alone |
 | `TestExamplesWritesOutFile` | The `--out` branch: the file lands on disk and the confirmation goes to stderr, so stdout stays empty and pipe-safe |
 | `TestExamplesRefusesToOverwrite` | The destructive-path guard: an existing `--out` path is CONFIRMED rather than requiring a second flag. `--force` is gone -- the question is asked the way every other destructive question in this tree is, `--no-prompt` is the one silencer, and a run with no terminal keeps the file. It also asserts `--force` is now an UNKNOWN flag rather than a silent no-op |
+| `TestOutRefusesWhatCannotBeWritten` | `--out` over a symbolic link (even under `--no-prompt`, and the link's target is left alone) or a directory is refused with the reason before anything is asked; into a missing directory it fails saying so and creates none |
 | `TestExamplesRejectsAnUnknownPlatform` | The error boundary: an unknown word is refused naming every alternative and nothing is written. `k8s` is the interesting value -- the spelling people reach for, deliberately accepted nowhere, so the refusal has to list what is |
 | `TestExamplesNeedsNoEnvFile` | Why this command is a bare cobra literal rather than a `leaf`: it emits an env file, so it must work before one exists. A `wireExec` added here later fails this instead of failing a first-time user |
 
@@ -1275,7 +1292,7 @@ Fixtures and doubles for `broker perform export-config`/`import-config`
 (`exportconfig.go`, plus the wiring in `commands.go`/`flags.go`/`ops_k8s.go`/
 `ops_container.go`). Both commands talk to the broker over the CLI-over-exec channel
 (`broker.Ops`, `internal/broker/importops.go`): upload a script, run `cli -Apes`, read
-stdout. `exportconfigTransportOutput` cans `opRunner`'s (`cli_test.go`) output hook to
+stdout. `exportconfigTransportOutput` cans `opFake`'s (`cli_test.go`) output hook to
 answer the three probes that channel makes -- the CLI login banner (target broker type,
 read by `bannerType`), `show message-vpn *` (target's VPN list), and the broker-generated
 teardown script -- so
@@ -1295,8 +1312,8 @@ the command did not block.
 | `TestImportConfigLeafRunsOnAllPlatforms` | `import-config`'s counterpart, failing the same way for the same reason: reading a well-formed artifact succeeds, but the first thing `ImportPlan` asks the TARGET for is its own capture, and under `runner.Echo` that answer is empty -- so the empty-capture refusal comes back identically on all three platforms. It used to be the unknown-target-type refusal, from a dedicated banner probe that ran first; that probe is gone, so the empty capture is caught one refusal earlier |
 | `TestExportImportPodFlagPlatformScope` | `--pod` is accepted on Kubernetes (names the pod) and refused as a usage error on docker/podman (one container per host, so an accepted-and-ignored flag would be worse than a refused one), for both leaves |
 | `TestExportConfigWithoutOutWritesOnlyArtifactToStdout` | With no `--out` the artifact IS stdout: no report `"==="` section header may appear there (it would corrupt anything piping the output into `import-config` or a file), while narration still reaches stderr unconditionally |
-| `TestExportConfigWithOutWritesFile0600AndReportsOnStdout` | With `--out`, the report (Section + KVBlock) goes to stdout instead and the artifact -- as sensitive as the env file -- is written to a file mode 0600 |
-| `TestExportConfigOutOverwriteGate` | `--out` over an existing path, all four cases: refused (file left untouched) when there is nobody to ask, naming `--no-prompt`; replaced when the question is ASKED and answered yes; replaced under `--no-prompt`; and the replaced file is still mode 0600 (POSIX only) -- `os.WriteFile` honours its perm only when it CREATES the file, so overwriting an existing 0644 path left the credential-bearing capture world-readable |
+| `TestExportConfigWithOutWritesFileAndReportsOnStdout` | With `--out`, the report (Section + KVBlock) goes to stdout instead and the artifact -- as sensitive as the env file -- is written to a file that takes the umask's mode, as a shell redirect does (compared with a file made with 0666 beside it; POSIX only) |
+| `TestExportConfigOutOverwriteGate` | `--out` over an existing path, all four cases: refused (file left untouched) when there is nobody to ask, naming `--no-prompt`; replaced when the question is ASKED and answered yes; replaced under `--no-prompt`; and the replaced file takes the umask's mode, not the mode of the file it replaced (POSIX only) |
 | `TestImportConfigMissingFileIsUsageError` | A bad artifact path is the operator's own mistake: reading it fails as a usage error naming the read failure, and nothing is attempted against the broker over a file that was never read |
 | `TestImportConfigFailedApplySkipsVerification` | The sequencing rule: a rejected chunk stops the apply, reports, and the verification diff does NOT run -- asserted by the absence of the `.verify-export.cli` call. Diffing after a failure lists every chunk the run never reached as missing, which is true and useless, burying the one line naming the actual failure. It also pins that the broker's own words on the rejection reach the report |
 | `TestExportConfigRejectsABadVPNNameAsUsage` | An empty, whitespace or quote-bearing `--vpn` exits 2 (usage), not 1, and reaches the broker not at all. `--vpn "$VPN"` with VPN unset is a typo, and the name was validated only inside `broker.ExportConfig`, whose error came back unwrapped -- so a wrapper retrying on 1 retried a typo forever |
@@ -1323,7 +1340,7 @@ the command did not block.
 | `TestResolveSitesRefusesAFileWithNoReplication` | The refusal lands before the broker is asked anything -- with no `replication:` section, a router name matched against an empty list is a round trip whose answer cannot matter |
 | `TestResolveSitesIsDecidedByWhatTheBrokerReports` | The byte-identical block resolves by what the BROKER reports, never by the file's order: a broker answering `sg1` is site `v:sg1` with `v:dr1` as its mate, and the very same env file run at the DR broker (`dr1`) resolves to the opposite pair. The read goes to the node the role names (a backup role reads the backup pod, never the primary's) and the name the broker reported is narrated |
 | `TestResolveSitesRefusesAnUnreadableOrUnknownRouterName` | The two ways the broker's answer can fail to identify it, neither falling back to a guess: a router name that cannot be read stops the run with the read's own error, and a name that is in neither site's `routerNames` is refused with what was read printed beside every declared name |
-| `TestOpPerformReplicationMovesTheRoleDemoteFirst` | The whole switch through the op, over the REAL local channel (an `opRunner` that answers each script by name) and a scripted mate: ORDERS is demoted at the MATE and only then promoted at THIS broker, proved by one write log shared by both sites; the mate channel is requested once and for the mate; every read names exactly the listed VPN; a VPN the file does not list, active at both sites, is ignored rather than refused as a split brain; the question and each move are narrated and both sites' status pages print in name order |
+| `TestOpPerformReplicationMovesTheRoleDemoteFirst` | The whole switch through the op, over the REAL local channel (an `opFake` that answers each script by name) and a scripted mate: ORDERS is demoted at the MATE and only then promoted at THIS broker, proved by one write log shared by both sites; the mate channel is requested once and for the mate; every read names exactly the listed VPN; a VPN the file does not list, active at both sites, is ignored rather than refused as a split brain; the question and each move are narrated and both sites' status pages print in name order |
 | `TestOpPerformReplicationAsksNothingWhenThePairAlreadyMatches` | The no-op: a pair already where the file says it should be names the VPNs it found already correct, says nothing is left to move, prints both status pages, writes nothing and never asks the exact-`yes` question -- a destructive question about a run that destroys nothing teaches an operator to answer without reading |
 | `TestOpPerformReplicationDeclinedConfirmationWritesNothing` | The op honours the gate it asks: a lenient `y` and an explicit `no` return clean, and a stdin that ends unanswered is an error ("reading input: EOF", naming `--no-prompt`); all three leave no role written at either site and no status page. Judged by the mate's call log, the local runner and the shared write log, not by the return value |
 | `TestOpPerformReplicationNoPromptSkipsOnlyTheQuestion` | `--no-prompt` answers the confirmation and nothing else: the switch proceeds without reading stdin, but a site running on its backup is still refused with nothing written -- an unattended run is not an unchecked one |
@@ -1355,7 +1372,7 @@ and `broker perform *` -- reach the broker over `podman exec` and never build a 
 all, and because the engine check (`podman info`) would otherwise already have run as the
 wrong account.
 
-Every case drives a NON-Echo `opRunner`, since the property under test is that the runner is
+Every case drives a NON-Echo `opFake`, since the property under test is that the runner is
 never reached; an Echo runner would pass the guard for its own reason and prove nothing. That
 is also why `App.Geteuid` exists -- without it these would pass or fail on whichever account
 runs `go test`. `writeRootlessPodmanEnv` is the podman-only fixture that leaves `podman.rootful` unset (rootless) so the
@@ -1385,13 +1402,13 @@ here keep what only this tree can prove.
 | `TestTheRootRefusesAWordThatIsNoCommand` | The root carries an `Args` validator and a `RunE`, so a mistyped command is a usage error (2) that suggests the near miss, and a bare root is the same error with the help on stderr -- never a printed help and a success |
 | `TestHelpForAnUnknownTopicIsAUsageError` | B's own `help` command refuses an unknown topic with a usage error instead of printing the root help and exiting 0, and prints a known topic's help |
 | `TestTheExitCodesFollowTheContract` | The shared `exitcodetest.Assert` over the situations it defines (no command, unknown command, flag and value, wrong argument count, help of an unknown command, help, missing env file), run against this tool's tree |
-| `TestChildExitStatusIsScopedToInteractiveSessions` | The property that matters about the passthrough: one child status becomes this tool's exit code from `broker shell` (the session's `Attach` reports 7, `ChildExit` passes it through) and does NOT from `broker logs` (a streamed `Run` failing with the same status as an unmarked `exitcode.Exited` error is exit 1). Without the scoping every command would start reporting whatever kubectl or the engine exited with, which is neither documentable nor scriptable |
+| `TestChildExitStatusIsScopedToInteractiveSessions` | The property that matters about the passthrough: one child status becomes this tool's exit code from `broker shell` (a Fake from `attachExits` whose `Attach` reports 7, `ChildExit` passes it through) and does NOT from `broker logs` (a Fake from `runFails` whose streamed `Run` fails with the same status as an unmarked `exitcode.Exited` error is exit 1). Without the scoping every command would start reporting whatever kubectl or the engine exited with, which is neither documentable nor scriptable |
 
 ---
 
 ### ops_k8s_test.go
 
-The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather than `runner.Echo`, for what the echo seam cannot reach: every confirmation gate in each of its outcomes, every refusal that has to land before anything is issued, and the failures a real cluster hands back mid-operation.
+The Kubernetes handlers of `ops_k8s.go`, driven directly over `opFake` rather than `runner.Echo`, for what the echo seam cannot reach: every confirmation gate in each of its outcomes, every refusal that has to land before anything is issued, and the failures a real cluster hands back mid-operation.
 
 | Test | What it covers |
 | --- | --- |
@@ -1445,7 +1462,7 @@ The Kubernetes handlers of `ops_k8s.go`, driven directly over `opRunner` rather 
 ### ops_container_test.go
 
 The engine check of the docker/podman commands that reach the broker through the exec transport
-(`engineUp`, `ops_container.go`), driven over `opRunner` and the Echo seam.
+(`engineUp`, `ops_container.go`), driven over `opFake` and the Echo seam.
 
 | Test | What it covers |
 | --- | --- |
@@ -2542,7 +2559,6 @@ instead of the first.
 | Test | What it covers |
 | --- | --- |
 | `TestDeployBrokerApply` | One apply on stdin carrying the rendered CR |
-| `TestDeployBrokerKeepYAML` | `--keep-yaml` writes `.broker.yaml` byte-identical to what was applied |
 | `TestDeleteBrokerNoPurge` | Without purge only the CR is deleted, no PVCs |
 | `TestDeleteBrokerPurgeHA` | Purge deletes the CR plus all three role PVCs |
 | `TestDeleteBrokerPurgeStandalone` | Purge on standalone deletes the CR plus the single PVC |
@@ -2550,9 +2566,8 @@ instead of the first.
 | `TestDeleteBrokerPurgeAllSucceed` | When every PVC delete succeeds, DeleteBroker issues one delete per HA role, returns nil, and logs the "PVCs deleted" success line |
 | `TestDeleteBrokerNoPurgeIssuesNoPVCDeletes` | `purge=false` touches no PVCs at all -- only the CR delete runs, and the "PVCs kept" line is logged |
 | `TestDeleteBrokerLogsPVCOutcome` | DeleteBroker states which layer survived rather than leaving it to be inferred from the argv: `purge=false` logs "PVCs kept" naming `--delete-data`, with no per-PVC line; `purge=true` logs "deleting PVC \<name\>" for every role plus a final "PVCs deleted" |
-| `TestDeployBrokerKeepYAMLWriteError` | DeployBroker fails loud and never applies the manifest when writing .broker.yaml fails, instead of silently proceeding as if the file were saved |
 | `TestBrokerVerbsStopOnARefusedResource` | A resource name the shared module refuses stops deploy, remove and generate with the module's problems, and nothing is applied or deleted |
-| `TestDeployBrokerStopsOnPreflightFailure` | The preflight ordering guarantee: when `auth can-i` answers no, no manifest is written and no call follows the probe -- without this the probe would be decoration |
+| `TestDeployBrokerStopsOnPreflightFailure` | The preflight ordering guarantee: when `auth can-i` answers no, nothing is applied and no call follows the probe -- without this the probe would be decoration |
 | `TestDeleteBrokerProbesClaimsOnlyWhenPurging` | Both halves of the claim probe: a removal that will delete PersistentVolumeClaims asks permission to, and one that keeps them -- or purges with every node on a custom volume mount, which deletes none -- does not demand a permission it never uses |
 | `TestPreflightDeployAsksForEveryWriteUpFront` | `broker deploy`'s up-front preflight asks about every kind it will write -- create on the broker resource always, create on Secrets only when this env file builds one -- and issues nothing but probes, so an identity bound to `edit` but not to the broker resource is refused before its Secrets are applied. Writes only: `get` on the broker resource, which the read-back needs, is not probed |
 | `TestPreflightRemovalAsksForEveryDeleteUpFront` | `broker remove`'s up-front preflight asks about every kind it will delete -- the CR always, claims only when the purge deletes one, Secrets only when this env file owns one -- and issues nothing but probes, so a refused `delete secrets` stops it before the first delete |
@@ -2582,7 +2597,7 @@ instead of the first.
 | `TestOperatorApplyNoCredentialsSkipsRegcred` | Covers the branch where no registry credentials are configured: the regcred apply is skipped entirely, leaving namespace + bundle, and the preflight itself never probes the `secrets` permission it does not need. This used to clear `kubernetes.secrets.imagePull.existing` (the name) to reach that branch; the gate moved to the CREDENTIALS (`config.Config.ManagesImagePullSecret`), so clearing the name alone no longer suppresses anything -- see the next row for the state that replaces it |
 | `TestOperatorApplyNamedPullSecretWithoutCredentials` | The state that had no coverage before the credentials gate existed: `kubernetes.secrets.imagePull.existing` names a Secret this env file supplies no `image.user`/`image.pass` for. `render.BrokerCR` still references it by name (the broker CR side of the bring-your-own case), but the operator bundle can only ever reference its OWN fixed-name regcred -- and there are no credentials here to build one from, so `OperatorApply` must build, probe for and apply nothing extra, identical to no name being configured at all |
 | `TestOperatorApplyProceedsWhenTheClusterWideListIsDenied` | The reported failure: an identity that may not list Deployments cluster-wide got kubectl's Forbidden and the deploy stopped. Now the refused list is followed by the by-name read in the operator namespace and the deploy carries on -- on a first install with the two escalation probes before the applies (`escalate` on the kind, since a create is authorized before the new role's name is known; `bind` on the named role), on a re-deploy (operator found there) without them and with the applied `WATCH_NAMESPACE` the union with what was found. Every call after the create probes is pinned in order, and the fallback warning prints exactly once |
-| `TestOperatorApplyRefusesAFallbackFirstInstallWithoutEscalateOrBind` | The half-install the escalation probes prevent: such an identity does not hold every permission the operator's ClusterRole grants, so creating it needs `escalate` and binding it `bind`, which the `create` probes cannot see. Either refused (`recRunner.canIByVerb`), nothing is applied, nothing is asked, and the error names the verb, the ClusterRole and why |
+| `TestOperatorApplyRefusesAFallbackFirstInstallWithoutEscalateOrBind` | The half-install the escalation probes prevent: such an identity does not hold every permission the operator's ClusterRole grants, so creating it needs `escalate` and binding it `bind`, which the `create` probes cannot see. Either refused (`replies.canIByVerb`), nothing is applied, nothing is asked, and the error names the verb, the ClusterRole and why |
 | `TestOperatorApplyPreviewReadsTheOperatorOnce` | Under Echo the read fails nothing, so a preview shows the one cluster-wide read where it always stood -- and neither the by-name fallback read of the operator Deployment nor the escalation probes, which belong to a refused list a preview cannot have |
 | `TestOperatorClusterRoleNameMatchesTheBundle` | `operatorClusterRole`, the name the `bind` escalation probe asks about, equals the ClusterRole the rendered bundle creates and its ClusterRoleBinding's `roleRef` -- a renamed role would leave the probes answering for the wrong grant |
 | `TestOperatorDelete` | With `deleteCRDs=false`, teardown deletes only the non-CRD documents (Deployment, RBAC, ...) with `--ignore-not-found`, and the piped manifest carries no `kind: CustomResourceDefinition` document at all |
@@ -2610,7 +2625,7 @@ instead of the first.
 | `TestOperatorApplyAsksBeforeWideningTheWatchList` | An env file asking for every namespace against a shared operator that watches a named list is a privilege increase, so it is a question: an unattended run (nil `ConfirmScope`) and a "no" both apply nothing and say "declined" and "nothing was applied"; only a yes applies (namespace, regcred, bundle), and the applied `WATCH_NAMESPACE` is then empty, not the installed list. The installed operator is at the version the env file would apply, so the downgrade seam (`Confirm`) asks nothing and the widening is the only question |
 | `TestOperatorApplyReturnsAWideningQuestionThatCouldNotBePut` | A `ConfirmScope` that cannot ask returns its own error from `OperatorApply`, carried through `errors.Is`, with nothing applied and the downgrade seam never consulted |
 | `TestOperatorApplyAppliesNothingFromABundleItCannotUse` | Both refusals come before the first write, so "nothing was applied" stays true: a bundle that does not render stops there, and one with no Namespace document would apply the regcred into a namespace that does not exist yet -- the first-install failure the namespace-first ordering exists to prevent. No `RunInput` is issued in either case |
-| `TestOperatorApplyNamesTheApplyThatFailed` | The install is three applies, and a failure of any one names which (`apply operator namespace`, `apply operator image-pull secret`, `apply operator bundle`), carries the cause (`errors.Is`) and stops what would have followed -- one, two or three applies made. Driven by `covApplyRunner`, which fails by manifest where `recRunner.runInputErr` could only ever fail the first |
+| `TestOperatorApplyNamesTheApplyThatFailed` | The install is three applies, and a failure of any one names which (`apply operator namespace`, `apply operator image-pull secret`, `apply operator bundle`), carries the cause (`errors.Is`) and stops what would have followed -- one, two or three applies made. Driven by `failApplies`, which fails by manifest where `replies.runInputErr` could only ever fail the first |
 | `TestOperatorDeleteStopsAtARefusedPermission` | The first `delete` probe answering no stops `OperatorDelete` after one call, even with `--delete-crd`: neither the bundle delete nor the broker listing that guards the CRDs is reached, so a refusal cannot leave an operator half removed |
 | `TestOperatorDeleteDeletesNothingFromABundleItCannotRender` | The document set to delete is the rendered bundle, so one that does not render leaves nothing to delete: the render error is returned and nothing follows the permission probes -- not a partial stream, not the CRD layer |
 | `TestOperatorDeleteNamesTheDeleteThatFailed` | The teardown's two deletes each name themselves on failure (`delete operator bundle`, `delete operator CRDs`) and carry the cause. The broker listing that guards the CRDs runs before either delete. A failed bundle delete never reaches the CRD delete (one delete); a failed CRD delete made both deletes, and the line saying the CRDs were deleted is not logged |
@@ -2696,7 +2711,7 @@ guess would not.
 The rendered `broker status`/`status cluster`/`operator status` reports (`statusreport.go`)
 that replaced the old kubectl-passthrough survey `ops_test.go` used to cover: this tool
 now decodes and grades the objects itself rather than reprinting kubectl's own columns,
-driven by the `fixtureRunner` double over the same live-captured `testdata/` fixtures
+driven by the `fixtureFake` double over the same live-captured `testdata/` fixtures
 `inspect_test.go` decodes directly, with the clock fixed via the `Cluster.Now` seam so the
 AGE column is reproducible.
 
@@ -2722,7 +2737,7 @@ AGE column is reproducible.
 | `TestOperatorRunningImageWithNoContainers` | A Deployment spec with no containers reports "no container" rather than a blank image string |
 | `TestNowDefaultsToTheWallClock` | The injectable `Cluster.Now` clock seam defaults to the real wall clock, not the zero time |
 | `TestBrokerReportReadsEachKindOnce` | Pins the read budget: each kind (broker CR, pods, svc, statefulsets, pvc) is read exactly once per report even though the broker CR feeds both conditions and podsList, and the pvc read is skipped entirely without `--detail` |
-| `TestBrokerReportOmitsWorkloadsThatAreNotTheBrokers` | In a shared namespace every list holds objects that are not this broker's and none may appear: a pod is the broker's only when the CR's `podsList` claims it (a name carrying the `-pubsubplus-` infix is still not one), while services, StatefulSets and claims are told by name. One impostor per section, served through `fixtureRunner.raw` |
+| `TestBrokerReportOmitsWorkloadsThatAreNotTheBrokers` | In a shared namespace every list holds objects that are not this broker's and none may appear: a pod is the broker's only when the CR's `podsList` claims it (a name carrying the `-pubsubplus-` infix is still not one), while services, StatefulSets and claims are told by name. One impostor per section, served through `fixtureFake.raw` |
 | `TestBrokerReportOrdersPodsOfTheSameRoleByName` | Two broker resources sharing a namespace each have a primary, which role order cannot sort: the tie breaks by name, so the listing is stable whatever order the cluster returned the pods in |
 | `TestOperatorReportWhenTheDeploymentListIsEmpty` | A read that succeeds with nothing in it is a different answer from one that fails: `[warn] installed` naming the namespace that was looked in ("not found in namespace ...") and `operator deploy` as what installs it, no controller row, and no error |
 | `TestBrokerReportPreviewStopsAtARefusedKey` | A preview echoes the reads it would make, and the client's own refusal of kubernetes.cli still applies to them -- an env file naming a program of two words fails the preview with the client's message and echoes nothing, rather than printing a line that reads as something this tool would have run. |
@@ -2930,6 +2945,8 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerNilSinks` | Nil log and output sinks fall back to discard and stdout without erroring |
 | `TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames` | The unit on the host is read before it is removed, and the secrets its Secret= lines name are the ones removed -- so one the env file no longer derives (a certificate dropped since the deploy) goes too, one that is not this deployment's own is left, and a dropped certificate that cannot be removed still fails the teardown because it holds the private key. |
 | `TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives` | No unit on the host to read (never deployed, or removed by hand), so the names are the ones the current env file derives, each by name with --ignore. |
+| `TestWriteArtifactReplacesAnOlderFileAtOwnerOnly` | The unit and the sysctl drop-in are installed 0600 whatever the umask is, the missing directories made; an unchanged file is not rewritten and keeps its mode; a changed text replaces an old 0644 file with a new 0600 one |
+| `TestWriteArtifactRefusesASymbolicLink` | A symbolic link at the target is refused with an error naming the artifact, the path and the link, and what the link points at is left untouched |
 
 ### rootless_test.go
 
@@ -3391,7 +3408,7 @@ new fake.
   (`kubernetes.cli`), for driving one hostile or wrapped program through the whole CLI.
 - **`opNsRead`**, **`opNsList`** and **`opNsItem`** (`internal/cli/cli_test.go`) answer the two
   calls `nsgate.Read` makes (`api-resources`, then the templated `get`) for the namespace gate's
-  tests, over `opRunner`; **`nsList`** and **`nsItem`** (`internal/k8s/namespace_test.go`) build
+  tests, over `opFake`; **`nsList`** and **`nsItem`** (`internal/k8s/namespace_test.go`) build
   the same listing for the Cluster's tests, over a `runnertest.Fake`.
 - **`guardConfig`** (`internal/config/clients_test.go`) is a config that validates cleanly
   on every platform with only the client keys left to vary, so a `Validate` failure in the
@@ -3415,18 +3432,18 @@ new fake.
 | internal/broker | `seqTransport`, `newLocalOps`, `rd`, `sempOK`, `isCurl`, `curlCalls` (verify_local_test.go) | Scripts a sequence of `show redundancy` readings for the primary-driven HA ops; the responder's curl branch answers the mate SEMP channel with the canned `sempOK` reply, and `curlCalls` extracts the recorded SEMP execs for URL/stdin assertions. `localCfg` carries the mate IPs and admin creds the channel needs |
 | internal/broker | `serverCert` (semp_test.go) | The `config.TLS{Cert, CertKey}` pair that makes `sempPort`/`BackupSEMPPreflight`/`BackupRevertActivity` prefer the mate's TLS listener; every TLS-expecting case sets it explicitly since a plaintext broker is what every other test already covers |
 | internal/broker | `assertNoPasswordInArgv` (semp_test.go) | The shared S3 boundary check reused by every mate-SEMP test (plaintext and TLS alike): no argv token may carry the admin password or the RPC body |
-| internal/k8s | `recRunner` / `rrCall` (transport_test.go) | Capturing `runner.Runner` with `outQueue` and `runErrQueue` for scripting multi-step ops, plus `outErrQueue` (per-`Output` errors, so one read in an op can fail while an earlier one succeeds) and `runInputErr` (fails `apply -f -` / `delete -f -`). Both queues fall back to the blanket `outErr`/`runErr` once drained, so a test that sets only those behaves as before. `canI`/`canIErr` answer `Cluster.Preflight`'s `auth can-i` probe out of band (default: permitted) so it never consumes a queued read written for a different call, `canIByVerb` answers one verb's probes differently (`escalate` refused while `create` is permitted), and `canIByResource` one resource's, named probes included (`namespaces` refused while every namespaced probe is permitted), winning over `canIByVerb`; `withoutNamespaceStage` drops a deploy's namespace read and `create namespaces` probe so a sequence test counts only the calls it is about; `afterPreflight` asserts the probe came first and returns the calls after it |
+| internal/k8s | `replies`, `fakeFrom`, `defaultScript`, `afterPreflight`, `afterPreflights`, `lastCall`, `argsOf`, `viaRun`/`viaRunInput`/`viaOutput`/`viaOutputInput`/`viaAttach`, `shapeOf` (transport_test.go) | The scripts of the tests' `*runnertest.Fake`. `replies` describes what the Fake answers and `fakeFrom(replies{...})` builds it: `outQueue` and `runErrQueue` script multi-step ops, plus `outErrQueue` (per-captured-read errors, so one read in an op can fail while an earlier one succeeds) and `runInputErr` (fails `apply -f -` / `delete -f -`); each kind counts its own calls (`runnertest.ByKind`), and both queues fall back to the blanket `outErr`/`runErr` once drained. An unscripted `version -o json` answers `kubetest.Version`'s healthy cluster. `canI`/`canIErr` answer `Cluster.Preflight`'s `auth can-i` probe out of band (default: permitted, through `kubetest.CanI`; a refusal is a `kubetest.Probe`) so it never consumes a queued read written for a different call, `canIByVerb` answers one verb's probes differently (`escalate` refused while `create` is permitted), and `canIByResource` one resource's, named probes included (`namespaces` refused while every namespaced probe is permitted), winning over `canIByVerb`; an answer `kubetest` does not give (another text, an error from kubectl) is returned as it is. `defaultScript` chains `kubetest.CanI` and `kubetest.Version` for the stages that script with `runnertest.SeqThen`. The `via*` predicates and `argsOf` read a recorded `runnertest.Call` the way the retired method names did (streamed or captured, with or without stdin, attached); `withoutNamespaceStage` drops a deploy's namespace read and `create namespaces` probe so a sequence test counts only the calls it is about; `afterPreflight` asserts the probe came first and returns the calls after it |
 | internal/k8s | `errListDenied`, `namedOperatorJSON`, `deniedRunner`, `deniedCluster` (watch_test.go) | An identity that may not list Deployments cluster-wide: `deniedRunner` fails `get deployment --all-namespaces` with `errListDenied` and answers the by-name read in the operator namespace with the given reply -- nil being what `--ignore-not-found` prints when nothing is there. `namedOperatorJSON` builds that reply in the shape production gets, the bare OBJECT `normalizeToList` must wrap, not a List. `deniedCluster` adds a minimal config and narration captured in a buffer |
 | internal/k8s | `tlsCfg` (prep_test.go) | `haCfg` with a certificate pair on disk, so the TLS Secret is one this env file builds under `dev-broker-tls` |
 | internal/k8s | `haCfg`, `saCfg` (names_test.go), `adminCfg` (prep_test.go), `loadK8s` (secrets_test.go) | Config builders |
 | internal/k8s | `checkGolden`, `-update` flag (secrets_test.go) | Golden comparison for the whole package |
 | internal/k8s | `loadFixture`, `testdata/*.json` (inspect_test.go) | Decodes a REAL object captured from a live minikube deployment (operator 1.4.2, broker 10.26.0.8755), trimmed to the fields the decoders read -- the shapes were written against these bytes rather than the schema documentation, which is what caught the broker CR's actual condition types and string-typed booleans |
-| internal/k8s | `fixtureRunner`, `reportCluster` (statusreport_test.go) | Answers every `get ... -o json` from the same captured `testdata/` fixtures `inspect_test.go` decodes directly, optionally failing one kind (`failOn`) or answering an empty list (`missing`) to drive the report's degrade paths, and answering `auth can-i` no for the resources in `refuse` (yes for every other) so a failed read can be a refusal rather than a fault; `reportCluster` also fixes `Cluster.Now` 6m40s after the captured broker's creation timestamp, matching the live capture's own AGE |
-| internal/k8s | `operatorDeployJSON` (operatorversion_test.go) | Builds the `kubectl get deployment --all-namespaces -o json` reply `OperatorApply`'s one operator read decodes, naming only the image field the downgrade gate reads -- scripted through `recRunner`'s `outQueue` so `confirmNoDowngrade` is driven by the exact query shape production issues |
-| internal/k8s | `covApplyRunner`, `covSwapBundle` (operator_test.go) | `covApplyRunner` is a `recRunner` whose `apply -f -` / `delete -f -` fails only for the manifests a predicate picks, so a test can let the Namespace through and fail the Secret or the bundle after it (`runInputErr` fails every call alike). `covSwapBundle` replaces the embedded operator bundle for one test and restores it -- a template that does not render, a bundle with no Namespace or CRD document; it writes a package variable, so no test using it may call `t.Parallel` |
+| internal/k8s | `fixtures`/`fixtureFake`, `reads`, `badJSON`, `reportCluster` (statusreport_test.go) | A `*runnertest.Fake` that answers every `get ... -o json` from the same captured `testdata/` fixtures `inspect_test.go` decodes directly, optionally failing one kind (`failOn`) or answering an empty list (`missing`) to drive the report's degrade paths, and answering `auth can-i` no for the resources in `refuse` (a `kubetest.CanI` refusal; yes for every other) so a failed read can be a refusal rather than a fault; `reads` gives the captured calls back as joined argv, and `badJSON` answers every call with text that is not JSON, for the decode-failure path; `reportCluster` also fixes `Cluster.Now` 6m40s after the captured broker's creation timestamp, matching the live capture's own AGE |
+| internal/k8s | `operatorDeployJSON` (operatorversion_test.go) | Builds the `kubectl get deployment --all-namespaces -o json` reply `OperatorApply`'s one operator read decodes, naming only the image field the downgrade gate reads -- scripted through `replies.outQueue` so `confirmNoDowngrade` is driven by the exact query shape production issues |
+| internal/k8s | `failApplies`, `covSwapBundle` (operator_test.go) | `failApplies` is a Fake that answers like `replies{}` and fails an `apply -f -` / `delete -f -` only for the manifests a predicate picks, so a test can let the Namespace through and fail the Secret or the bundle after it (`runInputErr` fails every call alike). `covSwapBundle` replaces the embedded operator bundle for one test and restores it -- a template that does not render, a bundle with no Namespace or CRD document; it writes a package variable, so no test using it may call `t.Parallel` |
 | internal/cli | `renderCommandDocs`, `-update` flag (commanddoc_test.go) | Renders `docs/commands.md` from the cobra tree; the doc is the golden |
 | internal/cli | `renderAbbrevDocs`, `treeShorthands` (abbrevdoc_test.go) | Renders `docs/abbreviation.md` from the command/role/platform sets plus every single-letter flag in the tree. Shares commanddoc_test.go's `-update` flag, so one `regen` rewrites both goldens |
-| internal/container | `capRunner` / `failOn` (transport_test.go) | Capturing runner whose `fail` (Run family) and `outFail` (Output family) hooks error on a targeted command, driving each error-wrap branch -- `failOn("info")` is how a failed engine preflight is injected. `outFail` exists because the blanket `outErr` cannot single out one of two probes in the same call. `capCall.env` records the `Cmd.Env` of a call, which is how the docker secret path is asserted. Each fake in this table implements `Run`/`Attach` and records the old method label (`Run`, `RunInput`, `RunEnv`, `Output`, `OutputInput`, `RunInteractive`) derived from the call by a `legacyMethod` helper in its package: an attached session is `RunInteractive`; a streamed stdout (`os.Stdout`) is `RunEnv` with `Env`, `RunInput` with `Stdin`, else `Run`; a captured stdout is `OutputInput` with `Stdin`, else `Output`. Captured answers are written to the stdout writer passed in |
+| internal/container | `capFake`, `capOutFor`, `capOutOver`, `capOut`, `capOutErr`, `capOutFail`, `capFail`, `failOn`, `capCalls`, `lastCall`, the `via*` predicates (transport_test.go) | A plain `*runnertest.Fake` scripted in layers: `capFake` answers every call with nothing and success, and each `cap*` helper wraps its Script and changes only its own part -- `capOutFor`/`capOutOver`/`capOut` what a captured read says, `capOutErr`/`capOutFail` the error beside it, `capFail` the error of a streamed call or an attached session. The last layer for a part wins, as the last assignment to a field did. `failOn("info")` is how a failed engine preflight is injected; `capOutFail` exists because the blanket `capOutErr` cannot single out one of two probes in the same call. `capCall` is a recorded call split into `name`, `args`, `stdin` and `env` (the `Cmd.Env` of the call, which is how the docker secret path is asserted) beside the `runnertest.Call` it came from. The kind of a call is a predicate on that call, not a label: `viaAttach` for an attached session; `viaRunEnv` (a streamed stdout with `Env`), `viaRunInput` (with `Stdin`) and `viaRun` for a streamed one; `viaOutputInput` (with `Stdin`) and `viaOutput` for a captured one. A streamed call is one whose stdout is `os.Stdout` as the call was made (`runnertest.Call.Streamed`). Captured answers are written to the stdout writer passed in; `podmanHost`, `podmanHostFrom` and `dockerHost` layer a host's probes. `unitProgram` answers systemd's reading of the unit's program with the quadlet generator's podman unless a layer's answer holds one |
 | internal/container | `containsStr`, `maskedKeys` (manager_test.go) | Exact-match lookup in a captured environment, and `runner.MaskEnv` for failure messages -- a test diagnostic must not print a secret either |
 | internal/container | `newEchoMgr`, `newCapMgr`, `ctrCfg` (manager_test.go) | Manager over dry-run Echo, or over the capturing runner for real file writes. `ctrCfg` leaves `podman.baseDir` unset, since deploy and remove delete a file under it; the clean-up tests point it at a `t.TempDir()`. `Manager.Confirm` is the injectable restart prompt (nil declines, which is what a non-interactive run must do) and `Manager.Restart` is the `--restart` pre-approval |
 | internal/container | `psRow`, `dockerHost`, `deployDigest`, `composeUp`, `composeUpArgs` (manager_test.go) | The docker redeploy fixtures: a `containercli.List`-shaped `ps` row, a runner that answers the running probe and the `container inspect` label, the digest a deploy of a config would set (so a test can make the running label equal it, or not), the captured compose `up` call, and its argv (`-f -`, no project directory of its own for a `Config` built in code) |
@@ -3436,11 +3453,11 @@ new fake.
 | internal/container | `certFixture`, `certCreate`, `writeLegacyBundle` (secrets_test.go) | A real key and certificate on disk plus the bundle they should produce; the captured `secret create` for a named secret; and a legacy bundle file under a fresh `podman.baseDir` |
 | internal/cli | `runRoot`, `capture`/`captureStdout`/`captureStderr` (cli_test.go) | Builds a fresh command tree per call and captures a standard stream through a pipe |
 | internal/cli | `runRootWith` (cli_test.go) | `runRoot` with a hook to configure the `App` before `Execute` -- how the confirm-prompt branches are driven deterministically instead of depending on the test process's own stdin. `runRoot` delegates to it with a nil hook, so it is unchanged for every existing test |
-| internal/cli | `opRunner` / `opCall` / `opFailOn` / `opFailOnCount` (cli_test.go) | A fake `runner.Runner` whose failure is targeted by argv substring (or by the Nth matching occurrence, for the repeated identical `apply`/`delete` calls in `broker deploy` and `broker remove`). Ported from internal/container's `capRunner`/`failOn`; this is what makes the orchestration-abort tests possible -- assert step N fails and step N+1 never ran. `Output` answers the k8s `auth can-i` preflight "yes" unless a test supplies its own `output`/`fail` for that call, so the op-level tests stay about the work they were written for |
+| internal/cli | `ops` / `opFake` / `opCall` / `opFailOn` / `opFailOnCount` (cli_test.go) | A plain `*runnertest.Fake` that `opFake` scripts from an `ops` value, whose `fail` hook is targeted by argv substring (or by the Nth matching occurrence, for the repeated identical `apply`/`delete` calls in `broker deploy` and `broker remove`) and whose `output` hook answers a captured read; a test that changes the answers after building assigns `rr.Script = ops{...}.script()`. `opCalls`, `hasCall`, `callCount` and `dumpCalls` read what it recorded, and `opCall` is a recorded call as the hooks see it (`name`, `args`, `stdin` and the `runnertest.Call`), whose kind is the `viaOutput`, `viaOutputInput`, `viaRun`, `viaRunInput` and `viaAttach` predicates (`runnertest.Call.Streamed` holds after `captureStdout` restores `os.Stdout`). This is what makes the orchestration-abort tests possible -- assert step N fails and step N+1 never ran. A captured read without stdin answers the k8s `auth can-i` preflight "yes" and `kubectl version` healthy (`kubetest.CanI`, `kubetest.Version`) unless a test supplies its own `output`/`fail` for that call, so the op-level tests stay about the work they were written for |
 | internal/cli | `loadDirect`, `healthyShowRD`, `standbyShowRD` (cli_test.go) | Loads a config from an inline YAML body for tests that build an `App` directly with a non-Echo runner; `healthyShowRD` is a canned `show redundancy` of a healthy primary that holds activity (it satisfies `broker.primaryRedundancyUp` and reports Local Active), `standbyShowRD` the same node with its mate holding activity |
-| internal/cli | `runLeader` / `leaderRun` (cli_test.go) | Drives `broker perform assert-leader` through cobra over env/sample.yaml with an `opRunner` (Echo's empty `show redundancy` is never Local Active, so it cannot reach the assert), the `App.Hostname`/`LocalAddrs`/`Geteuid`/`Interactive`/`PromptIn` seams, and `exportconfigReadCounter` so a case can prove the question was never asked |
+| internal/cli | `runLeader` / `leaderRun` (cli_test.go) | Drives `broker perform assert-leader` through cobra over env/sample.yaml with an `opFake` (Echo's empty `show redundancy` is never Local Active, so it cannot reach the assert), the `App.Hostname`/`LocalAddrs`/`Geteuid`/`Interactive`/`PromptIn` seams, and `exportconfigReadCounter` so a case can prove the question was never asked |
 | internal/cli | `writeK8sTLSEnv`, `tlsSecretDigest`, `isGetPod`/`isDeletePod` (cli_test.go) | A k8s env with a certificate pair on disk (the derived `dev-broker-tls` Secret), the digest the rendered Secret carries (read off `k8s.TLSSecret`, not recomputed), and the two pod calls a certificate restart turns on |
-| internal/cli | `ctrRedeployApp` (cli_test.go) | A container `App` over an `opRunner` that reports the container running and stale (docker's `ps` and a stale `container inspect` label, podman's active unit), with `ctrManager` pointed at a temp quadlet directory and past the euid guard, so the redeploy gate is driven through the CLI's own wiring without touching a host |
+| internal/cli | `ctrRedeployApp` (cli_test.go) | A container `App` over an `opFake` that reports the container running and stale (docker's `ps` and a stale `container inspect` label, podman's active unit), with `ctrManager` pointed at a temp quadlet directory and past the euid guard, so the redeploy gate is driven through the CLI's own wiring without touching a host |
 | internal/cli | `bashEnv`, `writeBashEnv` (cli_test.go) | Minimal legacy env file for the convert command tests |
 | internal/cli | `opsK8sRun`, `opsK8sPods`, `opsK8sAnswer`, `opsK8sUnattended`, `opsK8sSilenced` (ops_k8s_test.go) | Direct calls to the Kubernetes handlers: `opsK8sRun` captures stdout and stderr separately, since which stream a line reached is part of the contract; `opsK8sPods` names the broker pods the recorded calls addressed, by role letter; the three App seams answer a question with a typed reply, run with nobody at the terminal (a gate refuses naming `--no-prompt`), or run with `--no-prompt` |
 | internal/cli | `replEnv`, `replApp`, `siteNamed` (replication_test.go) | A DR pair whose two sites are reached DIFFERENTLY -- one over its own cluster CLI, one over SEMP -- so a dispatch that ignored `via` fails on one site rather than passing on both |

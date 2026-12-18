@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube/kubetest"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/spf13/cobra"
 
 	"solace/internal/config"
@@ -171,7 +172,7 @@ func writeCtrStandaloneEnv(t *testing.T) string {
 // loadDirect writes yamlBody to a temp file and loads it for platform p, for
 // tests that need a *config.Config to build an App directly (bypassing App.load
 // and its runner-selection entirely) so a fake Runner other than runner.Echo can
-// be attached -- see opRunner below.
+// be attached -- see opFake below.
 func loadDirect(t *testing.T, yamlBody string, p config.Platform) *config.Config {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "direct.yaml")
@@ -185,7 +186,7 @@ func loadDirect(t *testing.T, yamlBody string, p config.Platform) *config.Config
 	return cfg
 }
 
-// --- fake runner.Runner for direct op-function calls ------------------------
+// --- scripted runnertest.Fake for direct op-function calls ------------------
 //
 // opK8sDeployAll/opK8sPrepAll/opK8sRemoveAll/opCtrVerifyRedundancy etc. are
 // unexported handlers that take only an *App (or an *App plus a role arg), so a
@@ -193,89 +194,89 @@ func loadDirect(t *testing.T, yamlBody string, p config.Platform) *config.Config
 // Doing so is what makes two things possible that runner.Echo cannot provide: (1)
 // targeted fault injection -- Echo's Run/Output methods never return an error, so
 // the ordering property "step N fails, step N+1 never runs" has no double to
-// exercise it without this, mirroring internal/container's capRunner/failOn
+// exercise it without this, mirroring internal/container's failOn
 // (transport_test.go); and (2) canned Output content -- Echo always returns (nil,
 // nil), which makes a poll-based HA state machine (config-sync leader,
 // redundancy) exhaust its real PollInterval x PollAttempts budget (broker.New's 2s
 // x 60 defaults) before timing out, since the CLI layer has no seam to shorten it.
 // Supplying a healthy transcript lets the state machine succeed on its first check
 // instead.
+//
+// The double is a plain *runnertest.Fake that opFake scripts from an ops value; a test
+// that changes the answers after building assigns rr.Script = ops{...}.script().
+
+// opCall is one recorded call as the hooks of an ops value see it.
 type opCall struct {
-	method string // Run | RunInput | RunEnv | RunInteractive | Output | OutputInput
-	name   string
-	args   []string
-	stdin  string // RunInput/OutputInput only
+	call  runnertest.Call // the recorded call; the via* predicates take it
+	name  string
+	args  []string
+	stdin string // the bytes given on stdin, if any
 }
 
-// opRunner is a fake runner.Runner. fail, when set, is consulted for every call
-// after it is recorded: a non-nil return is propagated as that command's error. It
-// receives the whole opCall (not just name/args, unlike container's failOn) so a
-// test can target a call by its stdin body as well as its argv -- see
-// failDisableDefaultUsersUpload, which needs exactly that to disambiguate two
-// steps that issue the identical script name. output, when set, supplies
-// Output/OutputInput's returned bytes whenever fail did not fire.
-type opRunner struct {
-	calls  []opCall
+// opCallOf is the view of one recorded call that the hooks of an ops value take.
+func opCallOf(c runnertest.Call) opCall {
+	return opCall{call: c, name: c.Argv[0], args: c.Argv[1:], stdin: string(c.Stdin)}
+}
+
+// The kind of a call, the way the retired five-method Runner interface told them apart:
+// a captured stdout is Output (OutputInput with stdin), a streamed one is Run (RunInput
+// with stdin), and an attached session is Attach. No call here carries an environment, so
+// the old RunEnv kind never arises and is not told apart.
+func viaOutput(c runnertest.Call) bool      { return !c.Attach && !c.Streamed() && c.Stdin == nil }
+func viaOutputInput(c runnertest.Call) bool { return !c.Attach && !c.Streamed() && c.Stdin != nil }
+func viaRun(c runnertest.Call) bool         { return c.Streamed() && c.Stdin == nil }
+func viaRunInput(c runnertest.Call) bool    { return c.Streamed() && c.Stdin != nil }
+func viaAttach(c runnertest.Call) bool      { return c.Attach }
+
+// ops describes how a scripted Fake answers. fail, when set, is consulted for every call
+// after it is recorded: a non-nil return is propagated as that command's error. It receives
+// the whole opCall (not just name/args, unlike container's failOn) so a test can target a
+// call by its stdin body as well as its argv -- see failDisableDefaultUsersUpload, which
+// needs exactly that to disambiguate two steps that issue the identical script name.
+// output, when set, supplies a captured read's bytes whenever fail did not fire; a nil
+// answer to a read without stdin falls to the permission probe's "yes" and the healthy
+// `kubectl version`, so an unscripted preflight passes.
+type ops struct {
 	fail   func(opCall) error
 	output func(opCall) []byte
 }
 
-// legacyMethod names a call the way the retired five-method Runner interface did, so the
-// recorded sequences and their assertions keep reading as they always have: a captured
-// stdout is Output (OutputInput with stdin), a streamed one is Run (RunEnv with env,
-// RunInput with stdin), and an attached session is RunInteractive.
-func legacyMethod(c runner.Cmd, stdout io.Writer) string {
-	switch {
-	case stdout != io.Writer(os.Stdout) && c.Stdin != nil:
-		return "OutputInput"
-	case stdout != io.Writer(os.Stdout):
-		return "Output"
-	case c.Env != nil:
-		return "RunEnv"
-	case c.Stdin != nil:
-		return "RunInput"
+// script is the ops value as a runnertest.Script.
+func (o ops) script() runnertest.Script {
+	unscripted := kubetest.CanI(kubetest.Version(nil))
+	return func(n int, c runnertest.Call) runnertest.Reply {
+		oc := opCallOf(c)
+		if o.fail != nil {
+			if err := o.fail(oc); err != nil {
+				return runnertest.Reply{Err: err}
+			}
+		}
+		if !viaOutput(c) && !viaOutputInput(c) {
+			return runnertest.Reply{}
+		}
+		var out []byte
+		if o.output != nil {
+			out = o.output(oc)
+		}
+		if out == nil && viaOutput(c) {
+			// The client reads the API server's version out of the version reply, so an
+			// unscripted one is a healthy cluster rather than an empty answer.
+			return unscripted(n, c)
+		}
+		return runnertest.Reply{Stdout: string(out)}
 	}
-	return "Run"
 }
 
-func (r *opRunner) Run(_ context.Context, cmd runner.Cmd, stdout, _ io.Writer) error {
-	c := opCall{method: legacyMethod(cmd, stdout), name: cmd.Argv[0], args: cmd.Argv[1:], stdin: string(cmd.Stdin)}
-	if c.method != "Output" && c.method != "OutputInput" {
-		return r.do(c)
+// opFake is a *runnertest.Fake answering as o says.
+func opFake(o ops) *runnertest.Fake { return &runnertest.Fake{Script: o.script()} }
+
+// opCalls is every call rr recorded, as the hooks see them.
+func opCalls(rr *runnertest.Fake) []opCall {
+	var out []opCall
+	for _, c := range rr.Calls() {
+		out = append(out, opCallOf(c))
 	}
-	r.calls = append(r.calls, c)
-	if r.fail != nil {
-		if err := r.fail(c); err != nil {
-			return err
-		}
-	}
-	var out []byte
-	if r.output != nil {
-		out = r.output(c)
-	}
-	if out == nil && c.method == "Output" && opCanI(c) {
-		out = []byte("yes\n")
-	}
-	if out == nil && c.method == "Output" && c.name == "kubectl" && slices.Equal(c.args, []string{"version", "-o", "json"}) {
-		// The client reads the API server's version out of this reply, so an unscripted
-		// one is a healthy cluster rather than an empty answer.
-		out = []byte(`{"clientVersion":{"gitVersion":"v1.30.0"},"serverVersion":{"gitVersion":"v1.30.0"}}`)
-	}
-	if stdout == nil {
-		return nil
-	}
-	_, err := stdout.Write(out)
-	return err
-}
-func (r *opRunner) Attach(cmd runner.Cmd, _, _, _ *os.File) (int, error) {
-	return 0, r.do(opCall{method: "RunInteractive", name: cmd.Argv[0], args: cmd.Argv[1:]})
-}
-func (r *opRunner) do(c opCall) error {
-	r.calls = append(r.calls, c)
-	if r.fail != nil {
-		return r.fail(c)
-	}
-	return nil
+	return out
 }
 
 // opNsKinds is what `api-resources` answers in a namespace gate's test: the kinds nsgate.Read
@@ -299,7 +300,7 @@ func opNsList(items ...string) string {
 // get -- with the kinds and listing, and nil to any other call.
 func opNsRead(c opCall, listing string) []byte {
 	switch {
-	case c.method != "Output":
+	case !viaOutput(c.call):
 		return nil
 	case opArgvMatch(c, "api-resources"):
 		return []byte(opNsKinds)
@@ -337,31 +338,37 @@ func opArgvMatch(c opCall, substr string) bool {
 }
 
 // hasCall reports whether any recorded call's name or args contain substr.
-func (r *opRunner) hasCall(substr string) bool {
-	for _, c := range r.calls {
-		if opArgvMatch(c, substr) {
-			return true
-		}
-	}
-	return false
+func hasCall(rr *runnertest.Fake, substr string) bool {
+	return callCount(rr, substr) > 0
 }
 
-// dump renders the recorded call sequence for a failure message: which command
+// dumpCalls renders the recorded call sequence for a failure message: which command
 // ran, in what order, is the only thing that distinguishes "the abort worked" from
 // "the injected failure never landed". Stdin is deliberately omitted -- several of
 // these uploads carry passwords.
-func (r *opRunner) dump() string {
+func dumpCalls(rr *runnertest.Fake) string {
 	var b strings.Builder
-	for i, c := range r.calls {
-		fmt.Fprintf(&b, "  %2d %-11s %s %s\n", i+1, c.method, c.name, strings.Join(c.args, " "))
+	for i, c := range opCalls(rr) {
+		kind := "Run"
+		switch {
+		case viaAttach(c.call):
+			kind = "Attach"
+		case viaOutput(c.call):
+			kind = "Output"
+		case viaOutputInput(c.call):
+			kind = "OutputInput"
+		case viaRunInput(c.call):
+			kind = "RunInput"
+		}
+		fmt.Fprintf(&b, "  %2d %-11s %s %s\n", i+1, kind, c.name, strings.Join(c.args, " "))
 	}
 	return b.String()
 }
 
 // callCount counts recorded calls whose name or args contain substr.
-func (r *opRunner) callCount(substr string) int {
+func callCount(rr *runnertest.Fake, substr string) int {
 	n := 0
-	for _, c := range r.calls {
+	for _, c := range opCalls(rr) {
 		if opArgvMatch(c, substr) {
 			n++
 		}
@@ -369,7 +376,7 @@ func (r *opRunner) callCount(substr string) int {
 	return n
 }
 
-// opFailOn builds an opRunner.fail hook that errors on every call whose command
+// opFailOn builds an ops.fail hook that errors on every call whose command
 // name or args contain substr -- for a marker that is unique to one step, where
 // failing its first (chronological) match aborts before any later call is made.
 func opFailOn(substr string) func(opCall) error {
@@ -409,7 +416,7 @@ func opFailOnCount(substr string, n int) func(opCall) error {
 // (showVPNBareScript, just "show message-vpn *"). Matching on the upload's stdin --
 // invisible to argv-only matching -- is what makes the two distinguishable at all.
 func failDisableDefaultUsersUpload(c opCall) error {
-	if c.method == "RunInput" && opArgvMatch(c, ".show-vpn.cli") && !strings.Contains(c.stdin, "configure") {
+	if viaRunInput(c.call) && opArgvMatch(c, ".show-vpn.cli") && !strings.Contains(c.stdin, "configure") {
 		return fmt.Errorf("injected failure for disable-default-users' show-vpn upload")
 	}
 	return nil
@@ -825,7 +832,7 @@ func TestFlagsRegistered(t *testing.T) {
 // invisible -- `cli -Apes` exits 0 over it -- so --days below 1 is a usage error at the
 // flag, on both platforms, before anything runs and before the diagnostics dir is made.
 func TestOpsGatherDiagnosticsRefusesDaysBelowOne(t *testing.T) {
-	ops := []struct {
+	targets := []struct {
 		name     string
 		platform config.Platform
 		op       func(*App) error
@@ -833,13 +840,13 @@ func TestOpsGatherDiagnosticsRefusesDaysBelowOne(t *testing.T) {
 		{"kubernetes", config.K8s, opK8sVerifyDiagnostics},
 		{"docker", config.Docker, opCtrVerifyDiagnostics},
 	}
-	for _, o := range ops {
+	for _, o := range targets {
 		for _, days := range []int{0, -1} {
 			t.Run(fmt.Sprintf("%s --days %d", o.name, days), func(t *testing.T) {
 				diag := filepath.Join(t.TempDir(), "diag")
 				cfg := &config.Config{}
 				cfg.Broker.HostDiagnosticDir = diag
-				rr := &opRunner{}
+				rr := opFake(ops{})
 				a := &App{Cfg: cfg, Platform: o.platform, Runner: rr, days: days}
 				err := o.op(a)
 				if code := exitcode.Code(err); code != exitcode.Usage {
@@ -848,8 +855,8 @@ func TestOpsGatherDiagnosticsRefusesDaysBelowOne(t *testing.T) {
 				if want := fmt.Sprintf("--days must be at least 1 (got: %d)", days); !strings.Contains(err.Error(), want) {
 					t.Errorf("err = %v, want it to name %q", err, want)
 				}
-				if len(rr.calls) != 0 {
-					t.Errorf("nothing may run on a refused --days, got:\n%s", rr.dump())
+				if len(opCalls(rr)) != 0 {
+					t.Errorf("nothing may run on a refused --days, got:\n%s", dumpCalls(rr))
 				}
 				if _, statErr := os.Stat(diag); !os.IsNotExist(statErr) {
 					t.Errorf("the diagnostics dir must not be created on a refused --days: %v", statErr)
@@ -1269,7 +1276,7 @@ func TestDeployBrokerDoesNotApplyOperator(t *testing.T) {
 // longer performs.
 //
 // It cannot go through the echo seam: under Echo the report skips every cluster
-// check. This drives opK8sValidate directly with the opRunner instead, whose empty
+// check. This drives opK8sValidate directly with the opFake instead, whose empty
 // answer to `get deployment --all-namespaces` is a cluster with no operator, and
 // cans the StorageClass answers the check needs to get that far. The verdict is
 // read off that one Deployment list: it makes no `get crd` read of its own.
@@ -1280,7 +1287,7 @@ func TestCheckDeployWarnsWhenOperatorAbsent(t *testing.T) {
 		"kubernetes:\n  name: dev-broker\n  namespace: solace\n"+
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n", config.K8s)
 
-	rr := &opRunner{
+	rr := opFake(ops{
 		output: func(c opCall) []byte {
 			// The StorageClass probe reads one custom column at a time; answer both
 			// with the values CheckStorageClass demands so it passes and the run
@@ -1295,7 +1302,7 @@ func TestCheckDeployWarnsWhenOperatorAbsent(t *testing.T) {
 			}
 			return nil
 		},
-	}
+	})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 
 	// The report goes to stdout (it is report content); only the narration is on
@@ -1311,8 +1318,8 @@ func TestCheckDeployWarnsWhenOperatorAbsent(t *testing.T) {
 	if !strings.Contains(out, "`solace-util operator deploy` installs it") {
 		t.Errorf("the verdict should name the command that installs it:\n%s", out)
 	}
-	if rr.hasCall("crd") {
-		t.Errorf("the verdict reads the operator Deployment, never the CRD:\n%s", rr.dump())
+	if hasCall(rr, "crd") {
+		t.Errorf("the verdict reads the operator Deployment, never the CRD:\n%s", dumpCalls(rr))
 	}
 }
 
@@ -2188,14 +2195,14 @@ func k8sDeployAllOutputHook(c opCall) []byte {
 // ("Post-deployment configuration order") put after a deploy on HA.
 func TestDeployDoesNotAssertLeader(t *testing.T) {
 	cfg := writeK8sDeployAllEnv(t, "true")
-	rr := &opRunner{output: k8sDeployAllOutputHook}
+	rr := opFake(ops{output: k8sDeployAllOutputHook})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 	var deployErr error
 	captureStdout(t, func() { deployErr = opK8sDeploy(a) })
 	if deployErr != nil {
 		t.Fatalf("opK8sDeploy (HA) err = %v, want nil", deployErr)
 	}
-	if rr.hasCall("assert-leader") {
+	if hasCall(rr, "assert-leader") {
 		t.Error("broker deploy asserted the config-sync leader; that overwrites the mate's " +
 			"configuration and belongs to `broker perform assert-leader`")
 	}
@@ -2215,14 +2222,14 @@ func TestOpK8sDeployAborts(t *testing.T) {
 		n := i + 1
 		t.Run(step+" fails -> the next step never runs", func(t *testing.T) {
 			cfg := writeK8sDeployAllEnv(t, "false")
-			rr := &opRunner{fail: opFailOnCount("apply", n), output: k8sDeployAllOutputHook}
+			rr := opFake(ops{fail: opFailOnCount("apply", n), output: k8sDeployAllOutputHook})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 			var err error
 			captureStdout(t, func() { err = opK8sDeploy(a) })
 			if err == nil {
 				t.Fatalf("opK8sDeploy = nil, want the injected %s failure to abort", step)
 			}
-			if got := rr.callCount("apply"); got != n {
+			if got := callCount(rr, "apply"); got != n {
 				t.Errorf("opK8sDeploy issued %d apply command(s) after %s failed, want exactly %d (no later step ran)", got, step, n)
 			}
 		})
@@ -2308,7 +2315,7 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeK8sTLSEnv(t, "true")
 			current := tlsSecretDigest(t, cfg)
-			rr := &opRunner{output: func(c opCall) []byte {
+			rr := opFake(ops{output: func(c opCall) []byte {
 				switch {
 				case opArgvMatch(c, "jsonpath={.metadata.name}"):
 					return []byte("dev-broker-tls\n" + tc.live(current))
@@ -2319,7 +2326,7 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 					return []byte("")
 				}
 				return k8sDeployAllOutputHook(c)
-			}}
+			}})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, restart: tc.restart, noPrompt: tc.noPrompt,
 				Interactive: func() bool { return tc.answer != "" }, PromptIn: strings.NewReader(tc.answer)}
 			var err error
@@ -2328,7 +2335,7 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 				t.Fatalf("opK8sDeploy: %v", err)
 			}
 			var deleted []string
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				if isDeletePod(c) {
 					deleted = append(deleted, strings.Join(c.args, " "))
 				}
@@ -2351,7 +2358,7 @@ func TestK8sDeployRestartsForARenewedCertificate(t *testing.T) {
 // It never restarts a pod.
 func TestConfigureServerCertsHotSwapsWithoutARestart(t *testing.T) {
 	cfg := writeK8sTLSEnv(t, "true")
-	rr := &opRunner{output: k8sDeployAllOutputHook}
+	rr := opFake(ops{output: k8sDeployAllOutputHook})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 	var err error
 	captureStdout(t, func() { err = opK8sConfigServerCerts(a) })
@@ -2359,28 +2366,28 @@ func TestConfigureServerCertsHotSwapsWithoutARestart(t *testing.T) {
 		t.Fatalf("configure server-certs: %v", err)
 	}
 	secretAt := -1
-	for i, c := range rr.calls {
+	for i, c := range opCalls(rr) {
 		if strings.Contains(c.stdin, "kubernetes.io/tls") {
 			secretAt = i
 			break
 		}
 	}
 	if secretAt < 0 {
-		t.Fatalf("the TLS Secret must be rewritten:\n%s", rr.dump())
+		t.Fatalf("the TLS Secret must be rewritten:\n%s", dumpCalls(rr))
 	}
 	for _, pod := range []string{"dev-broker-pubsubplus-p-0", "dev-broker-pubsubplus-b-0", "dev-broker-pubsubplus-m-0"} {
 		var loaded bool
-		for _, c := range rr.calls[secretAt+1:] {
+		for _, c := range opCalls(rr)[secretAt+1:] {
 			loaded = loaded || opArgvMatch(c, pod)
 		}
 		if !loaded {
-			t.Errorf("the certificate must be loaded into %s after the Secret is rewritten:\n%s", pod, rr.dump())
+			t.Errorf("the certificate must be loaded into %s after the Secret is rewritten:\n%s", pod, dumpCalls(rr))
 		}
 	}
-	if !rr.hasCall("apply-server-certs") {
-		t.Errorf("the CLI load must run:\n%s", rr.dump())
+	if !hasCall(rr, "apply-server-certs") {
+		t.Errorf("the CLI load must run:\n%s", dumpCalls(rr))
 	}
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		if isDeletePod(c) || opArgvMatch(c, "rollout") {
 			t.Errorf("a hot-swap must never restart a pod: %v", c.args)
 		}
@@ -2410,7 +2417,7 @@ func TestDeployNeverLabelsNodes(t *testing.T) {
 		"kubernetes:\n  name: dev-broker\n  namespace: solace\n"+
 		"  storage:\n    class: standard\n    msgNodeSize: 30Gi\n"+
 		"  placement:\n    labelsPrimary:\n    - \"solace-node: primary\"\n", config.K8s)
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		for _, a := range c.args {
 			if strings.Contains(a, "volumeBindingMode") {
 				return []byte("WaitForFirstConsumer\n")
@@ -2420,7 +2427,7 @@ func TestDeployNeverLabelsNodes(t *testing.T) {
 			}
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr,
 		Interactive: func() bool { return true }}
 	var err error
@@ -2428,7 +2435,7 @@ func TestDeployNeverLabelsNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("broker deploy err = %v, want nil", err)
 	}
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		if len(c.args) > 1 && c.args[0] == "label" {
 			t.Errorf("broker deploy labelled a node: %v", c.args)
 		}
@@ -2461,12 +2468,12 @@ func TestOpK8sRemoveAborts(t *testing.T) {
 			// asks every one of them first -- so the failure is injected on the n-th REAL delete,
 			// and only real deletes are counted, or it would land in the probes and prove nothing.
 			failNth := opFailOnCount("delete", st.n)
-			rr := &opRunner{fail: func(c opCall) error {
+			rr := opFake(ops{fail: func(c opCall) error {
 				if opCanI(c) {
 					return nil
 				}
 				return failNth(c)
-			}}
+			}})
 			a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true, delNS: true}
 			var err error
 			captureStdout(t, func() { err = opK8sRemoveBroker(a) })
@@ -2474,12 +2481,12 @@ func TestOpK8sRemoveAborts(t *testing.T) {
 				t.Fatalf("opK8sRemoveBroker = nil, want the injected %s failure to abort", st.name)
 			}
 			deletes := 0
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				if !opCanI(c) && opArgvMatch(c, "delete") {
 					deletes++
 				}
 				if opArgvMatch(c, "go-template=") {
-					t.Errorf("the namespace was inspected after %s failed:\n%s", st.name, rr.dump())
+					t.Errorf("the namespace was inspected after %s failed:\n%s", st.name, dumpCalls(rr))
 				}
 			}
 			if deletes != st.n {
@@ -2507,20 +2514,20 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 		}
 		return false
 	}
-	run := func(t *testing.T, listing string) (*opRunner, string) {
+	run := func(t *testing.T, listing string) (*runnertest.Fake, string) {
 		t.Helper()
 		cfg := writeK8sDeployAllEnv(t, "false")
-		rr := &opRunner{output: func(c opCall) []byte { return opNsRead(c, listing) }}
+		rr := opFake(ops{output: func(c opCall) []byte { return opNsRead(c, listing) }})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true, delNS: true}
 		var err error
 		out := captureStdout(t, func() { err = opK8sRemoveBroker(a) })
 		if err != nil {
-			t.Fatalf("opK8sRemoveBroker: %v\n%s", err, rr.dump())
+			t.Fatalf("opK8sRemoveBroker: %v\n%s", err, dumpCalls(rr))
 		}
 		return rr, out
 	}
-	deletesNamespace := func(rr *opRunner) bool {
-		for _, c := range rr.calls {
+	deletesNamespace := func(rr *runnertest.Fake) bool {
+		for _, c := range opCalls(rr) {
 			if hasPair(c.args, "delete", "namespace") {
 				return true
 			}
@@ -2531,12 +2538,12 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 	t.Run("a kept PVC keeps the namespace", func(t *testing.T) {
 		rr, out := run(t, opNsList(opNsItem("PersistentVolumeClaim", "data-dev-broker-pubsubplus-p-0")))
 		if deletesNamespace(rr) {
-			t.Fatalf("the namespace was deleted while a kept PVC was still in it:\n%s", rr.dump())
+			t.Fatalf("the namespace was deleted while a kept PVC was still in it:\n%s", dumpCalls(rr))
 		}
 		if !strings.Contains(out, "data-dev-broker-pubsubplus-p-0") {
 			t.Errorf("the report must name the PVC that kept the namespace:\n%s", out)
 		}
-		for _, c := range rr.calls {
+		for _, c := range opCalls(rr) {
 			if hasPair(c.args, "delete", "pvc") {
 				t.Errorf("no --delete-data, so no PVC may be deleted: %+v", c)
 			}
@@ -2546,7 +2553,7 @@ func TestRemoveBrokerKeepsTheNamespaceWhileItsPVCsRemain(t *testing.T) {
 		rr, _ := run(t, opNsList())
 		if !deletesNamespace(rr) {
 			t.Errorf("an empty namespace under --no-prompt --delete-namespace should be deleted; the assertion above "+
-				"would otherwise be unable to fail:\n%s", rr.dump())
+				"would otherwise be unable to fail:\n%s", dumpCalls(rr))
 		}
 	})
 }
@@ -2566,7 +2573,7 @@ func operatorManagedK8sCfg(t *testing.T) *config.Config {
 // no admin Secret is named, so the operator would generate a new random password the kept
 // data ignores -- a deploy that cannot end well is refused before it changes anything.
 func TestDeployRefusesAnOperatorPasswordOverKeptData(t *testing.T) {
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		switch {
 		case opCanI(c):
 			return nil // answered "yes" by the double itself
@@ -2576,15 +2583,15 @@ func TestDeployRefusesAnOperatorPasswordOverKeptData(t *testing.T) {
 			return []byte(`{"items":[{"metadata":{"name":"data-dev-broker-pubsubplus-p-0"}}]}`)
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: operatorManagedK8sCfg(t), Platform: config.K8s, Runner: rr}
 	var err error
 	captureStdout(t, func() { err = opK8sDeploy(a) })
 	if err == nil || !strings.Contains(err.Error(), "data-dev-broker-pubsubplus-p-0") {
 		t.Fatalf("opK8sDeploy err = %v, want the refusal naming the kept PVC", err)
 	}
-	for _, c := range rr.calls {
-		if c.method == "RunInput" {
+	for _, c := range opCalls(rr) {
+		if viaRunInput(c.call) {
 			t.Errorf("nothing may be applied once the deploy is refused: %+v", c)
 		}
 	}
@@ -2596,12 +2603,12 @@ func TestDeployRefusesAnOperatorPasswordOverKeptData(t *testing.T) {
 // copy it; with a Secret this tool built, there is nothing to say.
 func TestRemoveBrokerSaysWhereAnOperatorPasswordLives(t *testing.T) {
 	run := func(cfg *config.Config, liveCR string) string {
-		rr := &opRunner{output: func(c opCall) []byte {
+		rr := opFake(ops{output: func(c opCall) []byte {
 			if !opCanI(c) && liveCR != "" && opArgvMatch(c, "pubsubpluseventbrokers") {
 				return []byte(liveCR)
 			}
 			return nil
-		}}
+		}})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr, noPrompt: true}
 		return captureStderr(t, func() {
 			captureStdout(t, func() {
@@ -2650,7 +2657,7 @@ func TestOpCtrVerifyRedundancyRunsCoordinated(t *testing.T) {
 		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n" +
 		"semp:\n  adminPass: " + smokeAdminPass + "\n"
 	cfg := loadDirect(t, yamlBody, config.Docker)
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		if opArgvMatch(c, ".show-rd.cli") {
 			// Non-empty but deliberately unhealthy (no Configuration/Redundancy
 			// Status lines): primaryRedundancyUp is false, so RedundancyCoordinated
@@ -2659,7 +2666,7 @@ func TestOpCtrVerifyRedundancyRunsCoordinated(t *testing.T) {
 			return []byte("Activity Status: Local Active\n")
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
 	a.Hostname = func() (string, error) { return host, nil }
 	// No interface addresses, so detection rests on the name alone and not on how the
@@ -2676,13 +2683,13 @@ func TestOpCtrVerifyRedundancyRunsCoordinated(t *testing.T) {
 
 // leaderRun is one `broker perform assert-leader` driven for real through cobra over
 // env/sample.yaml, whose nodes are solace-primary / solace-backup / solace-monitor. The
-// runner is an opRunner, not Echo: Echo's `show redundancy` is empty, which is never
+// runner is an opFake, not Echo: Echo's `show redundancy` is empty, which is never
 // Local Active, so it could never reach the assert.
 type leaderRun struct {
 	stdout, stderr string
 	err            error
 	reads          int // reads of the prompt source: 0 means the question was never asked
-	rr             *opRunner
+	rr             *runnertest.Fake
 }
 
 // runLeader runs it on platform as the host named host, whose broker answers `show
@@ -2690,7 +2697,7 @@ type leaderRun struct {
 // EOF, the unattended case.
 func runLeader(t *testing.T, platform config.Platform, host, showRD, answer string, extra ...string) leaderRun {
 	t.Helper()
-	res := leaderRun{rr: &opRunner{output: func(c opCall) []byte {
+	res := leaderRun{rr: opFake(ops{output: func(c opCall) []byte {
 		switch {
 		case opArgvMatch(c, ".show-rd.cli"):
 			return []byte(showRD)
@@ -2698,7 +2705,7 @@ func runLeader(t *testing.T, platform config.Platform, host, showRD, answer stri
 			return []byte("Sync Complete\n")
 		}
 		return nil
-	}}}
+	}})}
 	args := append([]string{"broker", "perform", "assert-leader", "--env", sampleEnv,
 		"--platform", string(platform)}, extra...)
 	res.stderr = captureStderr(t, func() {
@@ -2722,8 +2729,8 @@ func runLeader(t *testing.T, platform config.Platform, host, showRD, answer stri
 // its upload or its removal.
 func (r leaderRun) showRDReads() int {
 	n := 0
-	for _, c := range r.rr.calls {
-		if c.method == "Output" && opArgvMatch(c, ".show-rd.cli") {
+	for _, c := range opCalls(r.rr) {
+		if viaOutput(c.call) && opArgvMatch(c, ".show-rd.cli") {
 			n++
 		}
 	}
@@ -2731,7 +2738,7 @@ func (r leaderRun) showRDReads() int {
 }
 
 // asserted reports whether the assert-leader script ran.
-func (r leaderRun) asserted() bool { return r.rr.hasCall("solace-util-cli-assert-leader") }
+func (r leaderRun) asserted() bool { return hasCall(r.rr, "solace-util-cli-assert-leader") }
 
 // backupActiveShowRD / backupStandbyShowRD are the backup's own view: holding activity
 // after a failover, and standing by while the primary holds it.
@@ -2788,7 +2795,7 @@ func TestAssertLeaderAsksBeforeActingFromABackup(t *testing.T) {
 					t.Errorf("asked = %v (%d reads), want %v\nstderr:\n%s", asked, r.reads, tc.asked, r.stderr)
 				}
 				if r.asserted() != tc.asserted {
-					t.Errorf("asserted = %v, want %v\ncalls:\n%s", r.asserted(), tc.asserted, r.rr.dump())
+					t.Errorf("asserted = %v, want %v\ncalls:\n%s", r.asserted(), tc.asserted, dumpCalls(r.rr))
 				}
 				if got := r.showRDReads(); got != 1 {
 					t.Errorf("show redundancy was read %d times, want exactly once", got)
@@ -2821,7 +2828,7 @@ func TestAssertLeaderPrimaryAndMonitorNeverAsk(t *testing.T) {
 			}
 			if !r.asserted() || r.showRDReads() != 1 || r.reads != 0 {
 				t.Errorf("asserted=%v reads of show redundancy=%d prompt reads=%d, want true/1/0\ncalls:\n%s",
-					r.asserted(), r.showRDReads(), r.reads, r.rr.dump())
+					r.asserted(), r.showRDReads(), r.reads, dumpCalls(r.rr))
 			}
 			if !strings.Contains(r.stdout, "Sync Complete") {
 				t.Errorf("stdout = %q, want the assert's own output", r.stdout)
@@ -2857,9 +2864,9 @@ func TestAssertLeaderPrimaryAndMonitorNeverAsk(t *testing.T) {
 				if r.err == nil || !strings.Contains(r.err.Error(), "invalid operation on the monitor node") {
 					t.Fatalf("err = %v, want the invalid-operation refusal", r.err)
 				}
-				if len(r.rr.calls) != 0 || r.reads != 0 {
+				if len(opCalls(r.rr)) != 0 || r.reads != 0 {
 					t.Errorf("the monitor refusal reached the runner or the prompt (prompt reads %d):\n%s",
-						r.reads, r.rr.dump())
+						r.reads, dumpCalls(r.rr))
 				}
 			})
 		}
@@ -2869,8 +2876,8 @@ func TestAssertLeaderPrimaryAndMonitorNeverAsk(t *testing.T) {
 				!strings.Contains(r.err.Error(), "`broker perform assert-leader --pod primary|backup|monitor`") {
 				t.Fatalf("err = %v, want the detection failure and this command's --pod hint", r.err)
 			}
-			if len(r.rr.calls) != 0 || r.reads != 0 {
-				t.Errorf("an undetectable host reached the runner or the prompt:\n%s", r.rr.dump())
+			if len(opCalls(r.rr)) != 0 || r.reads != 0 {
+				t.Errorf("an undetectable host reached the runner or the prompt:\n%s", dumpCalls(r.rr))
 			}
 		})
 	}
@@ -2883,7 +2890,7 @@ func TestAssertLeaderStandaloneSkipsBeforeAnyPrompt(t *testing.T) {
 	env := writeCtrStandaloneEnv(t)
 	for _, pod := range []string{"backup", "bogus"} {
 		t.Run("--pod "+pod, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			reads := 0
 			var err error
 			stderr := captureStderr(t, func() {
@@ -2900,8 +2907,8 @@ func TestAssertLeaderStandaloneSkipsBeforeAnyPrompt(t *testing.T) {
 			if !strings.Contains(stderr, "[skip] assert-leader is HA-only") {
 				t.Errorf("stderr = %q, want the skip line", stderr)
 			}
-			if len(rr.calls) != 0 || reads != 0 {
-				t.Errorf("standalone reached the runner or the prompt (reads %d):\n%s", reads, rr.dump())
+			if len(opCalls(rr)) != 0 || reads != 0 {
+				t.Errorf("standalone reached the runner or the prompt (reads %d):\n%s", reads, dumpCalls(rr))
 			}
 		})
 	}
@@ -2919,7 +2926,7 @@ func TestAssertLeaderOnKubernetesTouchesOnlyThePrimaryPod(t *testing.T) {
 		{"standby primary", standbyShowRD, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{output: func(c opCall) []byte {
+			rr := opFake(ops{output: func(c opCall) []byte {
 				switch {
 				case opArgvMatch(c, ".show-rd.cli"):
 					return []byte(tc.showRD)
@@ -2927,7 +2934,7 @@ func TestAssertLeaderOnKubernetesTouchesOnlyThePrimaryPod(t *testing.T) {
 					return []byte("Sync Complete\n")
 				}
 				return nil
-			}}
+			}})
 			reads := 0
 			_, err := runRootWith(t, withEnv("broker", "perform", "assert-leader", "--platform", "kubernetes"),
 				func(a *App) {
@@ -2938,24 +2945,24 @@ func TestAssertLeaderOnKubernetesTouchesOnlyThePrimaryPod(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
 			}
-			if got := rr.callCount("dev-broker-pubsubplus-p-0"); got == 0 || got != len(rr.calls) {
-				t.Errorf("%d of %d calls named the primary pod, want all of them:\n%s", got, len(rr.calls), rr.dump())
+			if got := callCount(rr, "dev-broker-pubsubplus-p-0"); got == 0 || got != len(opCalls(rr)) {
+				t.Errorf("%d of %d calls named the primary pod, want all of them:\n%s", got, len(opCalls(rr)), dumpCalls(rr))
 			}
 			for _, never := range []string{"pubsubplus-b-0", "pubsubplus-m-0", "revert-activity", "curl"} {
-				if rr.hasCall(never) {
-					t.Errorf("a call carried %q:\n%s", never, rr.dump())
+				if hasCall(rr, never) {
+					t.Errorf("a call carried %q:\n%s", never, dumpCalls(rr))
 				}
 			}
 			showReads := 0
-			for _, c := range rr.calls {
-				if c.method == "Output" && opArgvMatch(c, ".show-rd.cli") {
+			for _, c := range opCalls(rr) {
+				if viaOutput(c.call) && opArgvMatch(c, ".show-rd.cli") {
 					showReads++
 				}
 			}
 			if showReads != 1 {
 				t.Errorf("show redundancy was read %d times, want exactly once", showReads)
 			}
-			if got := rr.hasCall("solace-util-cli-assert-leader"); got == tc.wantErr {
+			if got := hasCall(rr, "solace-util-cli-assert-leader"); got == tc.wantErr {
 				t.Errorf("asserted = %v, want %v", got, !tc.wantErr)
 			}
 			if reads != 0 {
@@ -3398,18 +3405,20 @@ func TestConvertParseError(t *testing.T) {
 	}
 }
 
-// TestConvertWriteError covers runConvert's os.WriteFile error return: an -o path
-// in a directory that does not exist is a real mistake a migrating user can make.
+// TestConvertWriteError covers the -o write failure: a path in a directory that does not
+// exist is a real mistake a migrating user can make. atomicfile's error names the target
+// and says the directory is missing.
 func TestConvertWriteError(t *testing.T) {
 	src := writeBashEnv(t)
 	dst := filepath.Join(t.TempDir(), "missing-subdir", "out.yaml")
 	_, err := runRoot(t, []string{"convert", src, "-o", dst})
-	// runConvert formats the path with %q, so the expectation is built the same way:
+	// atomicfile formats the path with %q, so the expectation is built the same way:
 	// a raw path would match on Linux and never on Windows, where %q escapes every
 	// separator.
-	want := fmt.Sprintf("write %q", dst)
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("convert -o (missing parent dir) err = %v, want it to contain %s", err, want)
+	for _, want := range []string{fmt.Sprintf("for %q", dst), "does not exist"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("convert -o (missing parent dir) err = %v, want it to contain %s", err, want)
+		}
 	}
 }
 
@@ -3899,7 +3908,7 @@ func TestCtrManagerConfirmWiring(t *testing.T) {
 //
 // The Manager is built the way the CLI builds it (ctrManager), then pointed at a temp
 // quadlet directory and past the euid guard, so nothing here can touch the real host.
-func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, *opRunner) {
+func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, *runnertest.Fake) {
 	t.Helper()
 	cfg, err := config.Load(writeCtrStandaloneEnv(t), p)
 	if err != nil {
@@ -3907,7 +3916,7 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 	}
 	name := cfg.ContainerBlock(p).Name
 	cfg.Podman.QuadletDir = t.TempDir()
-	rr := &opRunner{output: func(c opCall) []byte {
+	rr := opFake(ops{output: func(c opCall) []byte {
 		switch {
 		case c.name == "systemctl" && opArgvMatch(c, "is-active"):
 			return []byte("active\n")
@@ -3920,7 +3929,7 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 			return []byte(name + "\timg\tUp 1 hour\n")
 		}
 		return nil
-	}}
+	}})
 	a := &App{Cfg: cfg, Platform: p, Runner: rr, Interactive: func() bool { return false },
 		ProgramResolver: func(program string) (string, error) { return "/usr/bin/" + filepath.Base(program), nil }}
 	m := ctrManager(a)
@@ -3931,8 +3940,8 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 // hostPrepCall is the first recorded call that is part of the host preparation of a deploy
 // (mkdir, chmod, chown, podman unshare, loginctl enable-linger, a registry login), or "" when
 // there is none: what a refused redeploy question must not have run.
-func hostPrepCall(rr *opRunner) string {
-	for _, c := range rr.calls {
+func hostPrepCall(rr *runnertest.Fake) string {
+	for _, c := range opCalls(rr) {
 		if c.name == "mkdir" || c.name == "chmod" || c.name == "chown" ||
 			opArgvMatch(c, "unshare") || opArgvMatch(c, "enable-linger") || slices.Contains(c.args, "login") {
 			return c.name + " " + strings.Join(c.args, " ")
@@ -3949,8 +3958,8 @@ func hostPrepCall(rr *opRunner) string {
 func TestCtrRedeployGate(t *testing.T) {
 	// An exact argument, not a substring: the project directory in a compose argv is a
 	// temp path named after the test.
-	ran := func(rr *opRunner, token string) bool {
-		for _, c := range rr.calls {
+	ran := func(rr *runnertest.Fake, token string) bool {
+		for _, c := range opCalls(rr) {
 			for _, a := range c.args {
 				if a == token {
 					return true
@@ -3959,7 +3968,7 @@ func TestCtrRedeployGate(t *testing.T) {
 		}
 		return false
 	}
-	applied := func(rr *opRunner, p config.Platform) bool {
+	applied := func(rr *runnertest.Fake, p config.Platform) bool {
 		if p == config.Docker {
 			return ran(rr, "up")
 		}
@@ -3977,10 +3986,10 @@ func TestCtrRedeployGate(t *testing.T) {
 				t.Errorf("exit code = %d, want 1", code)
 			}
 			if applied(rr, p) || ran(rr, "create") || ran(rr, "daemon-reload") {
-				t.Errorf("a refused question must change nothing:\n%s", rr.dump())
+				t.Errorf("a refused question must change nothing:\n%s", dumpCalls(rr))
 			}
 			if line := hostPrepCall(rr); line != "" {
-				t.Errorf("a refused question must leave the host unprepared, but %s ran:\n%s", line, rr.dump())
+				t.Errorf("a refused question must leave the host unprepared, but %s ran:\n%s", line, dumpCalls(rr))
 			}
 			if _, statErr := os.Stat(filepath.Join(m.Cfg.Podman.QuadletDir, m.Cfg.ContainerBlock(p).Name+".container")); statErr == nil {
 				t.Error("a refused question must not write the unit")
@@ -3995,7 +4004,7 @@ func TestCtrRedeployGate(t *testing.T) {
 				t.Fatalf("Deploy: %v", err)
 			}
 			if !applied(rr, p) {
-				t.Errorf("--no-prompt should apply the change:\n%s", rr.dump())
+				t.Errorf("--no-prompt should apply the change:\n%s", dumpCalls(rr))
 			}
 		})
 		t.Run(string(p)+" a no at the terminal changes nothing", func(t *testing.T) {
@@ -4008,10 +4017,10 @@ func TestCtrRedeployGate(t *testing.T) {
 				t.Fatalf("Deploy err = %v, want the declined error", err)
 			}
 			if applied(rr, p) || ran(rr, "create") || ran(rr, "daemon-reload") {
-				t.Errorf("a \"no\" must change nothing:\n%s", rr.dump())
+				t.Errorf("a \"no\" must change nothing:\n%s", dumpCalls(rr))
 			}
 			if line := hostPrepCall(rr); line != "" {
-				t.Errorf("a \"no\" must leave the host unprepared, but %s ran:\n%s", line, rr.dump())
+				t.Errorf("a \"no\" must leave the host unprepared, but %s ran:\n%s", line, dumpCalls(rr))
 			}
 		})
 		t.Run(string(p)+" a yes at the terminal applies", func(t *testing.T) {
@@ -4021,7 +4030,7 @@ func TestCtrRedeployGate(t *testing.T) {
 			var err error
 			captureStdout(t, func() { err = m.Deploy(bg(), config.Primary) })
 			if err != nil || !applied(rr, p) {
-				t.Fatalf("Deploy = %v, applied=%v, want the change applied:\n%s", err, applied(rr, p), rr.dump())
+				t.Fatalf("Deploy = %v, applied=%v, want the change applied:\n%s", err, applied(rr, p), dumpCalls(rr))
 			}
 		})
 		t.Run(string(p)+" --restart approves without a terminal", func(t *testing.T) {
@@ -4031,7 +4040,7 @@ func TestCtrRedeployGate(t *testing.T) {
 			var err error
 			captureStdout(t, func() { err = m.Deploy(bg(), config.Primary) })
 			if err != nil || !applied(rr, p) {
-				t.Fatalf("Deploy = %v, applied=%v, want the change applied:\n%s", err, applied(rr, p), rr.dump())
+				t.Fatalf("Deploy = %v, applied=%v, want the change applied:\n%s", err, applied(rr, p), dumpCalls(rr))
 			}
 		})
 	}
@@ -4120,7 +4129,7 @@ func TestK8sLoginOutcomes(t *testing.T) {
 		t.Fatalf("load standalone env: %v", err)
 	}
 	t.Run("SEMP login succeeds", func(t *testing.T) {
-		rr := &opRunner{output: func(opCall) []byte { return []byte("HTTP/1.1 200 OK\r\n\r\n") }}
+		rr := opFake(ops{output: func(opCall) []byte { return []byte("HTTP/1.1 200 OK\r\n\r\n") }})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = k8sLogin(a, k8sOps(a), config.Primary) })
@@ -4129,7 +4138,7 @@ func TestK8sLoginOutcomes(t *testing.T) {
 		}
 	})
 	t.Run("SEMP transport failure propagates", func(t *testing.T) {
-		rr := &opRunner{fail: opFailOn("curl")}
+		rr := opFake(ops{fail: opFailOn("curl")})
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = k8sLogin(a, k8sOps(a), config.Primary) })
@@ -4144,12 +4153,12 @@ func TestK8sLoginOutcomes(t *testing.T) {
 		noPass := *cfg
 		noPass.SEMP.AdminPass = ""
 		noPass.K8s.Secrets.Credentials.Existing = "solace-admin-secret"
-		rr := &opRunner{output: func(c opCall) []byte {
+		rr := opFake(ops{output: func(c opCall) []byte {
 			if strings.Contains(strings.Join(c.args, " "), "jsonpath={.data.username_admin_password}") {
 				return []byte("czNjcmV0Cg==") // "s3cret\n"
 			}
 			return []byte("HTTP/1.1 200 OK\r\n\r\n")
-		}}
+		}})
 		a := &App{Cfg: &noPass, Platform: config.K8s, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = k8sLogin(a, k8sOps(a), config.Primary) })
@@ -4157,7 +4166,7 @@ func TestK8sLoginOutcomes(t *testing.T) {
 			t.Fatalf("k8sLogin err = %v, want nil", loginErr)
 		}
 		var read, sent bool
-		for _, c := range rr.calls {
+		for _, c := range opCalls(rr) {
 			argv := strings.Join(c.args, " ")
 			if strings.Contains(argv, "s3cret") {
 				t.Errorf("the password reached an argv: %+v", c)
@@ -4166,22 +4175,22 @@ func TestK8sLoginOutcomes(t *testing.T) {
 			sent = sent || strings.Contains(c.stdin, "admin:s3cret")
 		}
 		if !read || !sent {
-			t.Errorf("want the Secret read and the password on curl's stdin; read=%v sent=%v:\n%s", read, sent, rr.dump())
+			t.Errorf("want the Secret read and the password on curl's stdin; read=%v sent=%v:\n%s", read, sent, dumpCalls(rr))
 		}
 	})
 	t.Run("a failed Secret read never reaches curl", func(t *testing.T) {
 		noPass := *cfg
 		noPass.SEMP.AdminPass = ""
 		noPass.K8s.Secrets.Credentials.Existing = "solace-admin-secret"
-		rr := &opRunner{fail: opFailOn("secret")}
+		rr := opFake(ops{fail: opFailOn("secret")})
 		a := &App{Cfg: &noPass, Platform: config.K8s, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = k8sLogin(a, k8sOps(a), config.Primary) })
 		if loginErr == nil || !strings.Contains(loginErr.Error(), "solace-admin-secret") {
 			t.Errorf("k8sLogin err = %v, want the failed read naming the Secret", loginErr)
 		}
-		if rr.hasCall("curl") {
-			t.Errorf("no login may be attempted without a password:\n%s", rr.dump())
+		if hasCall(rr, "curl") {
+			t.Errorf("no login may be attempted without a password:\n%s", dumpCalls(rr))
 		}
 	})
 }
@@ -4193,7 +4202,7 @@ func TestCtrLoginOutcomes(t *testing.T) {
 		t.Fatalf("load container standalone env: %v", err)
 	}
 	t.Run("SEMP login succeeds", func(t *testing.T) {
-		rr := &opRunner{output: func(opCall) []byte { return []byte("HTTP/1.1 200 OK\r\n\r\n") }}
+		rr := opFake(ops{output: func(opCall) []byte { return []byte("HTTP/1.1 200 OK\r\n\r\n") }})
 		a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = ctrLogin(a, ctrOps(a)) })
@@ -4202,7 +4211,7 @@ func TestCtrLoginOutcomes(t *testing.T) {
 		}
 	})
 	t.Run("SEMP transport failure propagates", func(t *testing.T) {
-		rr := &opRunner{fail: opFailOn("curl")}
+		rr := opFake(ops{fail: opFailOn("curl")})
 		a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
 		var loginErr error
 		captureStdout(t, func() { loginErr = ctrLogin(a, ctrOps(a)) })
@@ -5112,15 +5121,15 @@ func TestRemoveFromAMinimalEnvFileDeletesOnlyWhatItBuilt(t *testing.T) {
 	path := writeEnvBody(t, minimalK8sEnv+
 		"  secrets:\n    tls:\n      existing: byo-tls\n    imagePull:\n      existing: byo-pull\n"+
 		"semp:\n  adminPass: "+smokeAdminPass+"\n")
-	rr := &opRunner{}
+	rr := opFake(ops{})
 	_, err := runRootWith(t, []string{"broker", "remove", "--no-prompt", "--platform", "kubernetes", "--env", path},
 		func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
 	if err != nil {
-		t.Fatalf("broker remove from the minimal file: %v\n%s", err, rr.dump())
+		t.Fatalf("broker remove from the minimal file: %v\n%s", err, dumpCalls(rr))
 	}
 	var crDeleted, secretsProbed bool
 	var deleted []string
-	for _, c := range rr.calls {
+	for _, c := range opCalls(rr) {
 		switch {
 		case opCanI(c):
 			for i, a := range c.args {
@@ -5133,18 +5142,18 @@ func TestRemoveFromAMinimalEnvFileDeletesOnlyWhatItBuilt(t *testing.T) {
 					t.Errorf("asked %v: the removal deletes only the broker CR and its own Secrets", c.args)
 				}
 			}
-		case c.method == "RunInput" && opArgvMatch(c, "delete"):
+		case viaRunInput(c.call) && opArgvMatch(c, "delete"):
 			crDeleted = crDeleted || strings.Contains(c.stdin, "kind: \"PubSubPlusEventBroker\"")
 		case len(c.args) > 2 && c.args[0] == "delete" && c.args[1] == "secret":
 			deleted = append(deleted, c.args[2])
 		}
 	}
 	if !crDeleted {
-		t.Errorf("the broker CR was not deleted:\n%s", rr.dump())
+		t.Errorf("the broker CR was not deleted:\n%s", dumpCalls(rr))
 	}
 	if strings.Join(deleted, " ") != "dev-broker-admin" || !secretsProbed {
 		t.Errorf("deleted Secrets %q (secrets probed: %v), want only dev-broker-admin, the one this tool "+
-			"builds:\n%s", deleted, secretsProbed, rr.dump())
+			"builds:\n%s", deleted, secretsProbed, dumpCalls(rr))
 	}
 }
 
@@ -5154,7 +5163,7 @@ func TestRemoveFromAMinimalEnvFileDeletesOnlyWhatItBuilt(t *testing.T) {
 // before anything runs, even with a terminal ready to answer yes.
 func TestRemoveWithNoNamespaceIsRefusedBeforeAnyPrompt(t *testing.T) {
 	path := writeEnvBody(t, "redundancy:\n  enabled: false\nkubernetes:\n  name: dev-broker\n")
-	rr := &opRunner{}
+	rr := opFake(ops{})
 	var reads int
 	_, err := runRootWith(t, []string{"broker", "remove", "--platform", "kubernetes", "--env", path},
 		func(a *App) {
@@ -5168,8 +5177,8 @@ func TestRemoveWithNoNamespaceIsRefusedBeforeAnyPrompt(t *testing.T) {
 	if reads != 0 {
 		t.Errorf("the prompt was read %d time(s); the refusal must come before any question", reads)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may run once the file is refused:\n%s", rr.dump())
+	if len(opCalls(rr)) != 0 {
+		t.Errorf("nothing may run once the file is refused:\n%s", dumpCalls(rr))
 	}
 }
 
@@ -5179,14 +5188,14 @@ func TestRemoveWithNoNamespaceIsRefusedBeforeAnyPrompt(t *testing.T) {
 func TestExtraHostsOnKubernetesIsRefusedOnALightCommand(t *testing.T) {
 	path := writeEnvBody(t, minimalK8sEnv+
 		"extraHosts:\n- ip: 10.0.0.5\n  hostnames:\n  - mate.example.com\n")
-	rr := &opRunner{}
+	rr := opFake(ops{})
 	_, err := runRootWith(t, []string{"broker", "status", "--platform", "kubernetes", "--env", path},
 		func(a *App) { a.NewRunner = func(*App) runner.Runner { return rr } })
 	if err == nil || !strings.Contains(err.Error(), "extraHosts cannot be applied on Kubernetes") {
 		t.Fatalf("broker status err = %v, want the extraHosts refusal", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may run once the file is refused:\n%s", rr.dump())
+	if len(opCalls(rr)) != 0 {
+		t.Errorf("nothing may run once the file is refused:\n%s", dumpCalls(rr))
 	}
 }
 

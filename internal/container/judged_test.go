@@ -68,7 +68,7 @@ const unhealthyInspect = `[{
 func TestAnUnhealthyContainerIsAFailAndOnlyTheVerdictRowsAreCounted(t *testing.T) {
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	m.Tally = &output.Tally{}
-	rr.outFor = func(string, []string) []byte { return []byte(unhealthyInspect) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(unhealthyInspect) })
 	if err := m.inspectAndReport(context.Background(), "solbroker"); err != nil {
 		t.Fatalf("inspectAndReport: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestAnExitedContainerIsAFailAndTheDetailOfAllCanBeLeftUnjudged(t *testing.T
 	  "FinishedAt": "2026-09-08T10:11:12Z"}, "Config": {"Image": "img"}, "Mounts": []}]`
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	m.Tally = &output.Tally{}
-	rr.outFor = func(string, []string) []byte { return []byte(exited) }
+	capOutFor(rr, func(string, []string) []byte { return []byte(exited) })
 	if err := m.inspectAndReport(context.Background(), "solbroker"); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestAnExitedContainerIsAFailAndTheDetailOfAllCanBeLeftUnjudged(t *testing.T
 
 	m2, rr2, buf2 := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	m2.Tally = &output.Tally{}
-	rr2.outFor = func(string, []string) []byte { return []byte(exited) }
+	capOutFor(rr2, func(string, []string) []byte { return []byte(exited) })
 	if err := m2.inspectAndReportAs(context.Background(), "solbroker", false); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestSolaceRowsTagsEachContainerByItsStatus(t *testing.T) {
 func TestAMissingContainerIsAFailRow(t *testing.T) {
 	m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	m.Tally = &output.Tally{}
-	rr.outFor = func(string, []string) []byte { return nil }
+	capOutFor(rr, func(string, []string) []byte { return nil })
 	_ = m.Status(context.Background())
 	if !strings.Contains(buf.String(), "[fail] no container named solace on this host") || !m.Tally.Failed() {
 		t.Errorf("status of a missing container printed %q (failed %v), want the [fail] row", buf.String(), m.Tally.Failed())
@@ -201,8 +201,7 @@ func TestFailRowCarriesTheRemedyWhileValidating(t *testing.T) {
 // TestValidateDropsReportedErrorsAndKeepsTheRest: Check returns nothing for failures that
 // are rows, so the command's summary alone ends it, with or without a Tally.
 func TestValidateDropsReportedErrorsAndKeepsTheRest(t *testing.T) {
-	m, rr, buf := limitsMgr(t, config.Docker, false, "65536\n")
-	rr.fail = nil
+	m, _, buf := limitsMgr(t, config.Docker, false, "65536\n")
 	m.Tally = &output.Tally{}
 	if err := m.Check(context.Background()); err != nil {
 		t.Errorf("Check with a failed row err = %v, want nil: the summary carries it", err)
@@ -225,7 +224,7 @@ func TestValidateDropsReportedErrorsAndKeepsTheRest(t *testing.T) {
 func TestCopyCountsItsRowsAndLeavesTheVerdictToTheSummary(t *testing.T) {
 	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 	m.Tally = &output.Tally{}
-	rr.fail = failOn("cp")
+	capFail(rr, failOn("cp"))
 	if err := m.CopyFrom(context.Background(), []string{"a.log", "b.log"}); err != nil {
 		t.Errorf("CopyFrom with a Tally err = %v, want nil", err)
 	}
@@ -272,7 +271,7 @@ func TestARunningContainerThatRestartedIsAWarn(t *testing.T) {
 			restarts, status, status == "running")
 		m, rr, buf := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
 		m.Tally = &output.Tally{}
-		rr.outFor = func(string, []string) []byte { return []byte(body) }
+		capOutFor(rr, func(string, []string) []byte { return []byte(body) })
 		if err := m.inspectAndReportAs(context.Background(), "solbroker", judged); err != nil {
 			t.Fatal(err)
 		}

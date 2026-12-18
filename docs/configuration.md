@@ -793,9 +793,12 @@ solace-util validate -e prod.yaml
   converted block could not validate. Write it by hand -- see [Replication](#replication).
 - The converted file is re-read and validated, so a source env that was already missing
   mandatory values says so at conversion time.
-- Without `-o` the YAML goes to stdout (warnings stay on stderr). With `-o` the file is
-  written `0600`, and an existing file is confirmed before it is replaced -- `--no-prompt`
-  answers yes, and a run with no terminal keeps the file and says so.
+- Without `-o` the YAML goes to stdout (warnings stay on stderr). With `-o` the file
+  takes the umask's mode, as a shell redirect does (`0644` under `022`), and an existing
+  file is confirmed before it is replaced -- `--no-prompt` answers yes, and a run with no
+  terminal keeps the file and says so. It holds every secret of the source, as do the files
+  `broker generate` on Kubernetes, `operator generate` and `export-config` write with `-o`:
+  set `umask 077` first on a shared host.
 
 The output carries every secret from the source file verbatim -- treat it like the source,
 and never commit it. (Switch the values to their `*Env` reference keys afterwards and it

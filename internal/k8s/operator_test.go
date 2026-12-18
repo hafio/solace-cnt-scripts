@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"gopkg.in/yaml.v3"
 
 	"solace/internal/config"
@@ -273,12 +273,12 @@ func TestGenOperatorSplicesRegcredOnCredentialsNotOnName(t *testing.T) {
 func TestOperatorApply(t *testing.T) {
 	cfg := loadK8s(t) // pull secret set -> regcred applied
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorApply(context.Background()); err != nil {
 		t.Fatalf("OperatorApply: %v", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 	if len(calls) != 4 {
 		t.Fatalf("OperatorApply made %d calls after the probe, want 4 "+
 			"(operator read + namespace + regcred + bundle)", len(calls))
@@ -287,41 +287,41 @@ func TestOperatorApply(t *testing.T) {
 	// (installed version) and the watch reconcile (installed WATCH_NAMESPACE, so the
 	// applied value can be the union rather than this env file's list alone) use it.
 	// Each used to issue its own.
-	if read := calls[0]; read.method != "Output" || !eqArgs(read.args,
+	if read := calls[0]; !viaOutput(read) || !eqArgs(argsOf(read),
 		[]string{"get", "deployment", "--all-namespaces", "-o", "json"}) {
 		t.Errorf("read = %+v, want the cluster-wide deployment read", read)
 	}
 	ns, regcred, bundle := calls[1], calls[2], calls[3]
-	for i, call := range []rrCall{ns, regcred, bundle} {
-		if call.method != "RunInput" || call.name != "kubectl" || !eqArgs(call.args, []string{"apply", "-f", "-"}) {
+	for i, call := range []runnertest.Call{ns, regcred, bundle} {
+		if !viaRunInput(call) || call.Argv[0] != "kubectl" || !eqArgs(argsOf(call), []string{"apply", "-f", "-"}) {
 			t.Errorf("apply call %d = %+v, want RunInput kubectl [apply -f -]", i+1, call)
 		}
 	}
 	// The namespace goes alone and first: the regcred lives in it, and on a first
 	// install applying the secret before the namespace died with `namespaces "..."
 	// not found` before anything had been applied.
-	if !strings.Contains(ns.stdin, "kind: Namespace") || !strings.Contains(ns.stdin, "name: op-ns") {
-		t.Errorf("first apply must be the operator Namespace:\n%s", ns.stdin)
+	if !strings.Contains(string(ns.Stdin), "kind: Namespace") || !strings.Contains(string(ns.Stdin), "name: op-ns") {
+		t.Errorf("first apply must be the operator Namespace:\n%s", string(ns.Stdin))
 	}
-	if strings.Contains(ns.stdin, "kind: Deployment") || strings.Contains(ns.stdin, "regcred") {
-		t.Errorf("the namespace apply must carry nothing else:\n%s", ns.stdin)
+	if strings.Contains(string(ns.Stdin), "kind: Deployment") || strings.Contains(string(ns.Stdin), "regcred") {
+		t.Errorf("the namespace apply must carry nothing else:\n%s", string(ns.Stdin))
 	}
 	for _, want := range []string{"kind: Secret", "name: \"regcred\"", ".dockerconfigjson", "namespace: \"op-ns\""} {
-		if !strings.Contains(regcred.stdin, want) {
-			t.Errorf("the regcred apply should carry %q:\n%s", want, regcred.stdin)
+		if !strings.Contains(string(regcred.Stdin), want) {
+			t.Errorf("the regcred apply should carry %q:\n%s", want, string(regcred.Stdin))
 		}
 	}
 	for _, want := range []string{"kind: Deployment", "name: pubsubplus-eventbroker-operator", "namespace: op-ns"} {
-		if !strings.Contains(bundle.stdin, want) {
-			t.Errorf("the bundle apply should carry %q:\n%s", want, bundle.stdin)
+		if !strings.Contains(string(bundle.Stdin), want) {
+			t.Errorf("the bundle apply should carry %q:\n%s", want, string(bundle.Stdin))
 		}
 	}
 	// The bundle half carries no credential of its own -- that is the whole point of
 	// the split, and what makes `generate operator` output shareable.
-	if strings.Contains(bundle.stdin, ".dockerconfigjson") {
-		t.Errorf("the bundle apply must carry no secret document:\n%s", bundle.stdin)
+	if strings.Contains(string(bundle.Stdin), ".dockerconfigjson") {
+		t.Errorf("the bundle apply must carry no secret document:\n%s", string(bundle.Stdin))
 	}
-	if strings.Contains(bundle.stdin, "{{") {
+	if strings.Contains(string(bundle.Stdin), "{{") {
 		t.Error("applied bundle still contains an unresolved template marker")
 	}
 }
@@ -334,12 +334,12 @@ func TestOperatorApplyNoCredentialsSkipsRegcred(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.Image.User, cfg.Image.Pass = "", ""
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorApply(context.Background()); err != nil {
 		t.Fatalf("OperatorApply: %v", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 	if len(calls) != 3 {
 		t.Fatalf("OperatorApply without credentials made %d calls after the probe, want 3 "+
 			"(operator read + namespace + bundle)", len(calls))
@@ -347,21 +347,21 @@ func TestOperatorApplyNoCredentialsSkipsRegcred(t *testing.T) {
 	// calls[0] is the one cluster-wide read of the installed operator; the applies start
 	// at calls[1].
 	applies := calls[1:]
-	if !strings.Contains(applies[0].stdin, "kind: Namespace") {
-		t.Errorf("the namespace must still be applied first:\n%s", applies[0].stdin)
+	if !strings.Contains(string(applies[0].Stdin), "kind: Namespace") {
+		t.Errorf("the namespace must still be applied first:\n%s", string(applies[0].Stdin))
 	}
 	for _, call := range applies {
-		if strings.Contains(call.stdin, "regcred") {
-			t.Errorf("no credentials configured, so nothing applied may mention regcred:\n%s", call.stdin)
+		if strings.Contains(string(call.Stdin), "regcred") {
+			t.Errorf("no credentials configured, so nothing applied may mention regcred:\n%s", string(call.Stdin))
 		}
 	}
-	if !strings.Contains(applies[1].stdin, "kind: Deployment") {
-		t.Errorf("the bundle must still carry the controller Deployment:\n%s", applies[1].stdin)
+	if !strings.Contains(string(applies[1].Stdin), "kind: Deployment") {
+		t.Errorf("the bundle must still carry the controller Deployment:\n%s", string(applies[1].Stdin))
 	}
 	// The preflight itself must not ask about a permission this run never needs --
 	// operatorProbes only appends the "secrets" probe when withRegcred is true.
-	for _, call := range rr.calls {
-		if len(call.args) >= 4 && call.args[0] == "auth" && call.args[1] == "can-i" && call.args[3] == "secrets" {
+	for _, call := range rr.Calls() {
+		if len(argsOf(call)) >= 4 && argsOf(call)[0] == "auth" && argsOf(call)[1] == "can-i" && argsOf(call)[3] == "secrets" {
 			t.Errorf("no credentials configured, so the regcred permission must never be probed: %+v", call)
 		}
 	}
@@ -379,24 +379,24 @@ func TestOperatorApplyNamedPullSecretWithoutCredentials(t *testing.T) {
 	cfg.K8s.Secrets.ImagePull.Existing = "solace-image-pull"
 	cfg.K8s.Operator.Namespace = "op-ns"
 	cfg.Image.User, cfg.Image.Pass = "", ""
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorApply(context.Background()); err != nil {
 		t.Fatalf("OperatorApply: %v", err)
 	}
-	calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+	calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 	if len(calls) != 3 {
 		t.Fatalf("OperatorApply with a named-but-unbuilt pull secret made %d calls after the probe, want 3 "+
 			"(operator read + namespace + bundle)", len(calls))
 	}
 	for _, call := range calls[1:] {
-		if strings.Contains(call.stdin, "kind: Secret") || strings.Contains(call.stdin, ".dockerconfigjson") {
+		if strings.Contains(string(call.Stdin), "kind: Secret") || strings.Contains(string(call.Stdin), ".dockerconfigjson") {
 			t.Errorf("a named pull secret with no credentials is the operator's bring-your-own case: "+
-				"nothing here may build or apply a Secret for it:\n%s", call.stdin)
+				"nothing here may build or apply a Secret for it:\n%s", string(call.Stdin))
 		}
-		if strings.Contains(call.stdin, "imagePullSecrets:") {
+		if strings.Contains(string(call.Stdin), "imagePullSecrets:") {
 			t.Errorf("the operator bundle can only reference its OWN regcred, so it must carry no "+
-				"imagePullSecrets block when there are no credentials to build one from:\n%s", call.stdin)
+				"imagePullSecrets block when there are no credentials to build one from:\n%s", string(call.Stdin))
 		}
 	}
 }
@@ -427,7 +427,7 @@ func TestOperatorApplyProceedsWhenTheClusterWideListIsDenied(t *testing.T) {
 			if err := c.OperatorApply(context.Background()); err != nil {
 				t.Fatalf("OperatorApply: %v\n%s", err, buf.String())
 			}
-			calls := withoutNamespaceStage(rr.afterPreflights(t, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
+			calls := withoutNamespaceStage(afterPreflights(t, rr, rbac.Probe{Verb: "create", Resource: "customresourcedefinitions"}), "op-ns")
 			want := [][]string{
 				{"get", "deployment", "--all-namespaces", "-o", "json"},
 				{"get", "deployment", operatorDeployment, "-n", "op-ns", "--ignore-not-found", "-o", "json"},
@@ -445,16 +445,16 @@ func TestOperatorApplyProceedsWhenTheClusterWideListIsDenied(t *testing.T) {
 					"bundle):\n%+v", len(calls), len(want)+3, len(want), calls)
 			}
 			for i, w := range want {
-				if calls[i].method != "Output" || !eqArgs(calls[i].args, w) {
+				if !viaOutput(calls[i]) || !eqArgs(argsOf(calls[i]), w) {
 					t.Errorf("call %d = %+v, want Output %v", i, calls[i], w)
 				}
 			}
 			for _, call := range calls[len(want):] {
-				if call.method != "RunInput" || !eqArgs(call.args, []string{"apply", "-f", "-"}) {
+				if !viaRunInput(call) || !eqArgs(argsOf(call), []string{"apply", "-f", "-"}) {
 					t.Errorf("after the reads, want only the three applies, got %+v", call)
 				}
 			}
-			if bundle := calls[len(calls)-1].stdin; tc.wantWatch != "" && !strings.Contains(bundle, tc.wantWatch) {
+			if bundle := string(calls[len(calls)-1].Stdin); tc.wantWatch != "" && !strings.Contains(bundle, tc.wantWatch) {
 				t.Errorf("the bundle must carry the union with the watch list the fallback read (%s):\n%s",
 					tc.wantWatch, bundle)
 			}
@@ -479,8 +479,7 @@ func TestOperatorApplyRefusesAFallbackFirstInstallWithoutEscalateOrBind(t *testi
 		t.Run(tc.verb, func(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := deniedRunner(nil)
-			rr.canIByVerb = map[string]string{tc.verb: "no"}
+			rr := deniedRunner(nil, func(p *replies) { p.canIByVerb = map[string]string{tc.verb: "no"} })
 			c := NewCluster(rr, cfg, nil, nil)
 			asked := false
 			c.Confirm = func(string) (bool, error) { asked = true; return true, nil }
@@ -496,8 +495,8 @@ func TestOperatorApplyRefusesAFallbackFirstInstallWithoutEscalateOrBind(t *testi
 					t.Errorf("error = %v\nwant it to contain %q", err, want)
 				}
 			}
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					t.Errorf("refused, yet something was applied: %+v", call)
 				}
 			}
@@ -570,21 +569,21 @@ func TestOperatorDeleteOmitsRegcredWithoutCredentials(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
 			tc.mutate(cfg)
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := NewCluster(rr, cfg, nil, nil)
 			if err := c.OperatorDelete(context.Background(), false); err != nil {
 				t.Fatalf("OperatorDelete: %v", err)
 			}
-			calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
+			calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
 			if len(calls) != 1 {
 				t.Fatalf("OperatorDelete(deleteCRDs=false) made %d call(s) after the probe, want 1 "+
 					"(the non-CRD documents)", len(calls))
 			}
-			if strings.Contains(calls[0].stdin, "regcred") {
-				t.Errorf("no credentials configured, so the delete stream must not mention regcred:\n%s", calls[0].stdin)
+			if strings.Contains(string(calls[0].Stdin), "regcred") {
+				t.Errorf("no credentials configured, so the delete stream must not mention regcred:\n%s", string(calls[0].Stdin))
 			}
-			for _, call := range rr.calls {
-				if len(call.args) >= 4 && call.args[0] == "auth" && call.args[1] == "can-i" && call.args[3] == "secrets" {
+			for _, call := range rr.Calls() {
+				if len(argsOf(call)) >= 4 && argsOf(call)[0] == "auth" && argsOf(call)[1] == "can-i" && argsOf(call)[3] == "secrets" {
 					t.Errorf("no credentials configured, so the regcred permission must never be probed: %+v", call)
 				}
 			}
@@ -600,31 +599,31 @@ func TestOperatorDeleteOmitsRegcredWithoutCredentials(t *testing.T) {
 func TestOperatorDelete(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorDelete(context.Background(), false); err != nil {
 		t.Fatalf("OperatorDelete: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
 	if len(calls) != 1 {
 		t.Fatalf("OperatorDelete(deleteCRDs=false) made %d call(s) after the probe, want 1 (the non-CRD documents)", len(calls))
 	}
 	got := calls[0]
-	if got.method != "RunInput" || got.name != "kubectl" ||
-		!eqArgs(got.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+	if !viaRunInput(got) || got.Argv[0] != "kubectl" ||
+		!eqArgs(argsOf(got), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 		t.Errorf("OperatorDelete\n got: %+v\nwant RunInput kubectl [delete -f - --ignore-not-found]", got)
 	}
-	if !strings.Contains(got.stdin, "kind: Deployment") {
+	if !strings.Contains(string(got.Stdin), "kind: Deployment") {
 		t.Error("delete should still pipe the operator Deployment/RBAC documents")
 	}
-	if strings.Contains(got.stdin, "kind: CustomResourceDefinition") {
+	if strings.Contains(string(got.Stdin), "kind: CustomResourceDefinition") {
 		t.Error("deleteCRDs=false must not include any CustomResourceDefinition document in the piped manifest")
 	}
 }
 
 // TestOperatorDeleteWithCRDs is the deleteCRDs=true half: OperatorDelete checks the
 // cluster for existing broker custom resources BEFORE its first delete (none here -- the
-// default recRunner Output returns empty) with a real read, not a probe of it, checks again
+// default replies{} Output returns empty) with a real read, not a probe of it, checks again
 // right before the CRDs go, and deletes the CRD document in
 // a SECOND, separate `kubectl delete -f -` call, never folded into the first -- so a
 // caller inspecting just the first delete (as most teardowns do) cannot mistake a
@@ -632,34 +631,34 @@ func TestOperatorDelete(t *testing.T) {
 func TestOperatorDeleteWithCRDs(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorDelete(context.Background(), true); err != nil {
 		t.Fatalf("OperatorDelete: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
 	if len(calls) != 4 {
 		t.Fatalf("OperatorDelete(deleteCRDs=true) made %d call(s) after the probe, want 4 (the broker CR listing, "+
 			"non-CRD documents, the listing again, then CRDs)", len(calls))
 	}
 	first, rest, list, crds := calls[0], calls[1], calls[2], calls[3]
-	for _, call := range []rrCall{rest, crds} {
-		if call.method != "RunInput" || call.name != "kubectl" ||
-			!eqArgs(call.args, []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
+	for _, call := range []runnertest.Call{rest, crds} {
+		if !viaRunInput(call) || call.Argv[0] != "kubectl" ||
+			!eqArgs(argsOf(call), []string{"delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}) {
 			t.Errorf("delete call = %+v, want RunInput kubectl [delete -f - --ignore-not-found]", call)
 		}
 	}
 	wantList := []string{"get", "pubsubpluseventbrokers", "--all-namespaces", "-o", "json"}
-	for _, l := range []rrCall{first, list} {
-		if l.method != "Output" || !eqArgs(l.args, wantList) {
+	for _, l := range []runnertest.Call{first, list} {
+		if !viaOutput(l) || !eqArgs(argsOf(l), wantList) {
 			t.Errorf("broker CR listing call = %+v, want Output kubectl %v", l, wantList)
 		}
 	}
-	if !strings.Contains(rest.stdin, "kind: Deployment") || strings.Contains(rest.stdin, "kind: CustomResourceDefinition") {
-		t.Errorf("first delete should carry the Deployment/RBAC documents and no CRD:\n%s", rest.stdin)
+	if !strings.Contains(string(rest.Stdin), "kind: Deployment") || strings.Contains(string(rest.Stdin), "kind: CustomResourceDefinition") {
+		t.Errorf("first delete should carry the Deployment/RBAC documents and no CRD:\n%s", string(rest.Stdin))
 	}
-	if !strings.Contains(crds.stdin, "kind: CustomResourceDefinition") || strings.Contains(crds.stdin, "kind: Deployment") {
-		t.Errorf("second delete should carry only the CRD document, on its own:\n%s", crds.stdin)
+	if !strings.Contains(string(crds.Stdin), "kind: CustomResourceDefinition") || strings.Contains(string(crds.Stdin), "kind: Deployment") {
+		t.Errorf("second delete should carry only the CRD document, on its own:\n%s", string(crds.Stdin))
 	}
 }
 
@@ -674,10 +673,10 @@ func TestOperatorDeleteWithCRDs(t *testing.T) {
 func TestOperatorDeleteRefusesCRDWhenBrokersExist(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{out: []byte(`{"items":[
+	rr := fakeFrom(replies{out: []byte(`{"items":[
 		{"metadata":{"namespace":"team-a","name":"broker1"}},
 		{"metadata":{"namespace":"team-b","name":"broker2"}}
-	]}`)}
+	]}`)})
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, nil)
 	err := c.OperatorDelete(context.Background(), true)
@@ -695,13 +694,13 @@ func TestOperatorDeleteRefusesCRDWhenBrokersExist(t *testing.T) {
 	if !strings.Contains(err.Error(), "Nothing was deleted: the operator is still installed") {
 		t.Errorf("error = %v, want it to say nothing was deleted", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
-	if len(calls) != 1 || calls[0].method != "Output" {
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
+	if len(calls) != 1 || !viaOutput(calls[0]) {
 		t.Fatalf("OperatorDelete made %+v after the probes, want only the broker CR listing -- nothing may be "+
 			"deleted once the CRD layer is refused", calls)
 	}
 	for _, call := range calls {
-		if strings.Contains(strings.Join(call.args, " "), "CustomResourceDefinition") {
+		if strings.Contains(strings.Join(argsOf(call), " "), "CustomResourceDefinition") {
 			t.Errorf("no call may touch the CRDs while broker CRs still exist: %+v", call)
 		}
 	}
@@ -716,17 +715,17 @@ func TestOperatorDeleteSkipsBrokerCheckWithoutDeleteCRDs(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
 	// Broker CRs exist in this fixture; deleteCRDs=false must still never look.
-	rr := &recRunner{out: []byte(`{"items":[{"metadata":{"namespace":"team-a","name":"broker1"}}]}`)}
+	rr := fakeFrom(replies{out: []byte(`{"items":[{"metadata":{"namespace":"team-a","name":"broker1"}}]}`)})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorDelete(context.Background(), false); err != nil {
 		t.Fatalf("OperatorDelete: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "clusterroles"})
 	if len(calls) != 1 {
 		t.Fatalf("OperatorDelete(deleteCRDs=false) made %d call(s) after the probe, want 1 (the operator bundle "+
 			"delete only -- no broker CR listing belongs on this path)", len(calls))
 	}
-	if calls[0].method != "RunInput" || strings.Contains(calls[0].stdin, "kind: CustomResourceDefinition") {
+	if !viaRunInput(calls[0]) || strings.Contains(string(calls[0].Stdin), "kind: CustomResourceDefinition") {
 		t.Errorf("the operator Deployment/RBAC removal must still be issued:\n%+v", calls[0])
 	}
 }
@@ -739,7 +738,7 @@ func TestOperatorDeleteSkipsBrokerCheckWithoutDeleteCRDs(t *testing.T) {
 func TestOperatorDeleteRefusesCRDWhenListingFails(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{outErr: errFake}
+	rr := fakeFrom(replies{outErr: errFake})
 	c := NewCluster(rr, cfg, nil, nil)
 	err := c.OperatorDelete(context.Background(), true)
 	if err == nil {
@@ -748,9 +747,9 @@ func TestOperatorDeleteRefusesCRDWhenListingFails(t *testing.T) {
 	if !errors.Is(err, errFake) {
 		t.Errorf("refusal error must preserve the listing failure via %%w: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
 	for _, call := range calls {
-		if call.method == "RunInput" {
+		if viaRunInput(call) {
 			t.Errorf("nothing may be deleted when the listing failed: %+v", call)
 		}
 	}
@@ -765,12 +764,12 @@ func TestOperatorDeleteProbesCRDsOnlyWhenDeletingThem(t *testing.T) {
 	for _, deleteCRDs := range []bool{false, true} {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
-		rr := &recRunner{}
+		rr := fakeFrom(replies{})
 		if err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), deleteCRDs); err != nil {
 			t.Fatalf("OperatorDelete(%v): %v", deleteCRDs, err)
 		}
-		_, crdProbe := rr.probedNamespace("delete", "customresourcedefinitions")
-		_, listProbe := rr.probedNamespace("list", brokerResource)
+		_, crdProbe := probedNamespace(rr, "delete", "customresourcedefinitions")
+		_, listProbe := probedNamespace(rr, "list", brokerResource)
 		if crdProbe != deleteCRDs || listProbe {
 			t.Errorf("deleteCRDs=%v: probed the CRD delete = %v and the cluster-wide broker list = %v, want %v and false",
 				deleteCRDs, crdProbe, listProbe, deleteCRDs)
@@ -787,18 +786,18 @@ func TestOperatorDeleteProbesCRDsOnlyWhenDeletingThem(t *testing.T) {
 func TestOperatorDeleteRefusesAnUnreadableBrokerListBeforeAnyDelete(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet}
+	rr := fakeFrom(replies{outErr: exitFailure{"exit status 1"}, stderr: forbiddenGet})
 	err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), true)
 	for _, want := range []string{"refusing to delete the operator CRDs", "Nothing was deleted: the operator is still installed"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("OperatorDelete err = %v, want it to contain %q", err, want)
 		}
 	}
-	if _, asked := rr.probedNamespace("list", brokerResource); asked {
+	if _, asked := probedNamespace(rr, "list", brokerResource); asked {
 		t.Error("the cluster-wide broker list is a read: it must not be probed")
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
-	if len(calls) != 1 || calls[0].method != "Output" {
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
+	if len(calls) != 1 || !viaOutput(calls[0]) {
 		t.Errorf("calls after the probes = %+v, want only the refused broker list: nothing may be deleted", calls)
 	}
 }
@@ -809,7 +808,7 @@ func TestOperatorDeleteRefusesAnUnreadableBrokerListBeforeAnyDelete(t *testing.T
 func TestOperatorScaleWarnsWhenTheRolloutWaitIsRefused(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{runErrQueue: []error{nil, errFake}, stderrQueue: []string{forbiddenRollout}}
+	rr := fakeFrom(replies{runErrQueue: []error{nil, errFake}, stderrQueue: []string{forbiddenRollout}})
 	log, buf := logBuf()
 	if err := NewCluster(rr, cfg, log, nil).OperatorScale(context.Background(), 1); err != nil {
 		t.Fatalf("a refused wait must warn, not fail the start: %v", err)
@@ -818,11 +817,11 @@ func TestOperatorScaleWarnsWhenTheRolloutWaitIsRefused(t *testing.T) {
 		!strings.Contains(buf.String(), "the change was applied") {
 		t.Errorf("want a warning naming the Deployment and that the scale was applied:\n%s", buf.String())
 	}
-	if calls := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "deployments"}); len(calls) != 2 {
+	if calls := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "deployments"}); len(calls) != 2 {
 		t.Errorf("calls after the probe = %+v, want the scale and the one refused wait", calls)
 	}
 
-	rr = &recRunner{runErrQueue: []error{nil, errFake}, stderrQueue: []string{"error: timed out waiting for the condition\n"}}
+	rr = fakeFrom(replies{runErrQueue: []error{nil, errFake}, stderrQueue: []string{"error: timed out waiting for the condition\n"}})
 	if err := NewCluster(rr, cfg, nil, nil).OperatorScale(context.Background(), 1); !errors.Is(err, errFake) {
 		t.Errorf("a timeout must still fail, got %v", err)
 	}
@@ -857,11 +856,11 @@ func TestOperatorApplyPlansItsNamespace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{
+			rr := fakeFrom(replies{
 				outQueue:       [][]byte{[]byte(`{"items":[]}`), tc.nsOut},
 				outErrQueue:    []error{nil, tc.nsErr},
 				canIByResource: map[string]string{"namespaces": tc.createNS},
-			}
+			})
 			err := NewCluster(rr, cfg, nil, nil).OperatorApply(context.Background())
 			if tc.wantErr == "" && err != nil {
 				t.Fatalf("OperatorApply: %v", err)
@@ -870,19 +869,19 @@ func TestOperatorApplyPlansItsNamespace(t *testing.T) {
 				t.Fatalf("OperatorApply err = %v, want it to contain %q", err, tc.wantErr)
 			}
 			readAt, probeAt, applies, nsApplied := -1, -1, 0, false
-			for i, call := range rr.calls {
+			for i, call := range rr.Calls() {
 				switch {
-				case eqArgs(call.args, read):
+				case eqArgs(argsOf(call), read):
 					readAt = i
-				case isCanI(call.args) && canIResource(call.args) == "namespaces":
+				case isCanI(argsOf(call)) && canIResource(argsOf(call)) == "namespaces":
 					probeAt = i
-				case call.method == "RunInput":
+				case viaRunInput(call):
 					applies++
-					nsApplied = nsApplied || strings.Contains(call.stdin, "kind: Namespace")
+					nsApplied = nsApplied || strings.Contains(string(call.Stdin), "kind: Namespace")
 				}
 			}
 			if readAt < 0 {
-				t.Fatalf("the operator namespace must be read by name first:\n%+v", rr.calls)
+				t.Fatalf("the operator namespace must be read by name first:\n%+v", rr.Calls())
 			}
 			if (probeAt >= 0) != tc.wantProbe {
 				t.Errorf("asked create namespaces = %v, want %v", probeAt >= 0, tc.wantProbe)
@@ -904,14 +903,14 @@ func TestOperatorApplyPlansItsNamespace(t *testing.T) {
 func TestOperatorLogsArgs(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorLogs(context.Background(), runner.LogOptions{Follow: true, Tail: 10}); err != nil {
 		t.Fatalf("OperatorLogs: %v", err)
 	}
-	got := rr.last()
+	got := lastCall(rr)
 	want := []string{"logs", "deployment/pubsubplus-eventbroker-operator", "-n", "op-ns", "-f", "--tail", "10"}
-	if got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
 		t.Errorf("OperatorLogs\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -926,30 +925,30 @@ func TestOperatorStatus(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
 		// The two `get` views stream (Run); only the pod names are read back (Output).
-		rr := &recRunner{outQueue: [][]byte{
+		rr := fakeFrom(replies{outQueue: [][]byte{
 			[]byte("pod/pubsubplus-eventbroker-operator-7d9f8c6b5-abcde\npod/other-pod-1\n"),
-		}}
+		}})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.OperatorStatus(context.Background()); err != nil {
 			t.Fatalf("OperatorStatus: %v", err)
 		}
-		if len(rr.calls) != 3 {
-			t.Fatalf("OperatorStatus made %d calls, want 3 (deployment, pod names, pods)", len(rr.calls))
+		if len(rr.Calls()) != 3 {
+			t.Fatalf("OperatorStatus made %d calls, want 3 (deployment, pod names, pods)", len(rr.Calls()))
 		}
 		wantDeploy := []string{"get", "deployment", "pubsubplus-eventbroker-operator", "-n", "op-ns", "-o", "wide"}
-		if got := rr.calls[0]; !eqArgs(got.args, wantDeploy) {
+		if got := rr.Calls()[0]; !eqArgs(argsOf(got), wantDeploy) {
 			t.Errorf("deployment get argv = %+v, want %v", got, wantDeploy)
 		}
 		wantNames := []string{"get", "pods", "-n", "op-ns", "-o", "name"}
-		if got := rr.calls[1]; !eqArgs(got.args, wantNames) {
+		if got := rr.Calls()[1]; !eqArgs(argsOf(got), wantNames) {
 			t.Errorf("pod names argv = %+v, want %v", got, wantNames)
 		}
 		wantPods := []string{"get", "pods", "-n", "op-ns", "-o", "wide", "pubsubplus-eventbroker-operator-7d9f8c6b5-abcde"}
-		if got := rr.calls[2]; !eqArgs(got.args, wantPods) {
+		if got := rr.Calls()[2]; !eqArgs(argsOf(got), wantPods) {
 			t.Errorf("pods get argv = %+v, want %v", got, wantPods)
 		}
-		for _, call := range rr.calls {
-			if strings.Contains(strings.Join(call.args, " "), "control-plane") {
+		for _, call := range rr.Calls() {
+			if strings.Contains(strings.Join(argsOf(call), " "), "control-plane") {
 				t.Errorf("no call may select by label: %+v", call)
 			}
 		}
@@ -957,14 +956,14 @@ func TestOperatorStatus(t *testing.T) {
 	t.Run("no pods found says so", func(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
-		rr := &recRunner{outQueue: [][]byte{[]byte("pod/unrelated-1\n")}}
+		rr := fakeFrom(replies{outQueue: [][]byte{[]byte("pod/unrelated-1\n")}})
 		log, buf := logBuf()
 		c := NewCluster(rr, cfg, log, nil)
 		if err := c.OperatorStatus(context.Background()); err != nil {
 			t.Fatalf("OperatorStatus: %v", err)
 		}
-		if len(rr.calls) != 2 {
-			t.Errorf("made %d calls, want 2 (no pod read when none was found)", len(rr.calls))
+		if len(rr.Calls()) != 2 {
+			t.Errorf("made %d calls, want 2 (no pod read when none was found)", len(rr.Calls()))
 		}
 		if !strings.Contains(buf.String(), "no pods found for deployment/pubsubplus-eventbroker-operator") {
 			t.Errorf("want the no-pods message:\n%s", buf.String())
@@ -973,7 +972,7 @@ func TestOperatorStatus(t *testing.T) {
 	t.Run("a refused pod listing is returned with the deployment named", func(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
-		rr := &recRunner{outErrQueue: []error{errFake}}
+		rr := fakeFrom(replies{outErrQueue: []error{errFake}})
 		err := NewCluster(rr, cfg, nil, nil).OperatorStatus(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "listing the pods of deployment/"+operatorDeployment) {
 			t.Errorf("OperatorStatus = %v, want the pod listing failure named", err)
@@ -982,13 +981,13 @@ func TestOperatorStatus(t *testing.T) {
 	t.Run("stops after the deployment get fails", func(t *testing.T) {
 		cfg := loadK8s(t)
 		cfg.K8s.Operator.Namespace = "op-ns"
-		rr := &recRunner{runErr: errFake}
+		rr := fakeFrom(replies{runErr: errFake})
 		c := NewCluster(rr, cfg, nil, nil)
 		if err := c.OperatorStatus(context.Background()); err == nil {
 			t.Error("OperatorStatus should fail when the deployment get fails")
 		}
-		if len(rr.calls) != 1 {
-			t.Errorf("OperatorStatus should stop after the first failing get; got %d calls", len(rr.calls))
+		if len(rr.Calls()) != 1 {
+			t.Errorf("OperatorStatus should stop after the first failing get; got %d calls", len(rr.Calls()))
 		}
 	})
 }
@@ -998,14 +997,14 @@ func TestOperatorStatus(t *testing.T) {
 func TestOperatorDescribe(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorDescribe(context.Background()); err != nil {
 		t.Fatalf("OperatorDescribe: %v", err)
 	}
-	got := rr.last()
+	got := lastCall(rr)
 	want := []string{"describe", "deployment/pubsubplus-eventbroker-operator", "-n", "op-ns"}
-	if got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
 		t.Errorf("OperatorDescribe\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -1078,18 +1077,18 @@ func TestSplitOperatorBundle(t *testing.T) {
 func TestOperatorRestart(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorRestart(context.Background()); err != nil {
 		t.Fatalf("OperatorRestart: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "deployments"})
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "deployments"})
 	if len(calls) != 1 {
 		t.Fatalf("OperatorRestart made %d call(s) after the probe, want 1", len(calls))
 	}
 	got := calls[0]
 	want := []string{"rollout", "restart", "deployment/" + operatorDeployment, "-n", "op-ns"}
-	if got.method != "Run" || got.name != "kubectl" || !eqArgs(got.args, want) {
+	if !viaRun(got) || got.Argv[0] != "kubectl" || !eqArgs(argsOf(got), want) {
 		t.Errorf("OperatorRestart\n got: %+v\nwant Run kubectl %v", got, want)
 	}
 }
@@ -1132,7 +1131,7 @@ func TestOperatorNamespaceIsNotInTheDeleteStream(t *testing.T) {
 func TestOperatorDeleteKeepsTheNamespaceAndRemovesTheRegcred(t *testing.T) {
 	cfg := loadK8s(t) // the sample sets an image-pull secret, so a regcred was applied
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 
 	if err := c.OperatorDelete(context.Background(), false); err != nil {
@@ -1140,16 +1139,16 @@ func TestOperatorDeleteKeepsTheNamespaceAndRemovesTheRegcred(t *testing.T) {
 	}
 
 	var sawRegcred, sawNamespaceDelete bool
-	for _, call := range rr.calls {
-		if strings.Contains(strings.Join(call.args, " "), "delete namespace") {
+	for _, call := range rr.Calls() {
+		if strings.Contains(strings.Join(argsOf(call), " "), "delete namespace") {
 			sawNamespaceDelete = true
 		}
 		// The namespace must not reach kubectl on stdin either, which is how it used
 		// to be deleted -- as one document among the Deployment and RBAC.
-		if strings.Contains(call.stdin, "kind: Namespace") {
-			t.Errorf("a Namespace document reached `delete -f -`:\n%s", call.stdin)
+		if strings.Contains(string(call.Stdin), "kind: Namespace") {
+			t.Errorf("a Namespace document reached `delete -f -`:\n%s", string(call.Stdin))
 		}
-		if strings.Contains(call.stdin, "name: "+operatorRegcredName) {
+		if strings.Contains(string(call.Stdin), "name: "+operatorRegcredName) {
 			sawRegcred = true
 		}
 	}
@@ -1178,7 +1177,7 @@ func TestOperatorProbesEveryKindItTouches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadK8s(t) // pull secret set -> the regcred is in play
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			c := NewCluster(rr, cfg, nil, nil)
 			if err := tc.run(c); err != nil {
 				t.Fatalf("%s: %v", tc.name, err)
@@ -1193,13 +1192,13 @@ func TestOperatorProbesEveryKindItTouches(t *testing.T) {
 				{Verb: tc.verb, Resource: "deployments"},
 				{Verb: tc.verb, Resource: "secrets"},
 			}
-			rr.afterPreflights(t, want...)
+			afterPreflights(t, rr, want...)
 
 			// The namespaced kinds must ask about the OPERATOR's namespace, not the
 			// broker's. A probe aimed at the wrong namespace still answers -- it just
 			// answers a question nobody asked.
 			for _, res := range []string{"serviceaccounts", "roles", "rolebindings", "deployments", "secrets"} {
-				ns, found := rr.probedNamespace(tc.verb, res)
+				ns, found := probedNamespace(rr, tc.verb, res)
 				if !found {
 					continue // reported by afterPreflights above
 				}
@@ -1209,7 +1208,7 @@ func TestOperatorProbesEveryKindItTouches(t *testing.T) {
 			}
 			// Cluster-scoped kinds must carry no namespace at all.
 			for _, res := range []string{"customresourcedefinitions", "clusterroles", "clusterrolebindings"} {
-				if ns, found := rr.probedNamespace(tc.verb, res); found && ns != "" {
+				if ns, found := probedNamespace(rr, tc.verb, res); found && ns != "" {
 					t.Errorf("%s %s is cluster-scoped but was probed with -n %q", tc.verb, res, ns)
 				}
 			}
@@ -1223,12 +1222,12 @@ func TestOperatorProbesEveryKindItTouches(t *testing.T) {
 func TestOperatorRestartProbesTheOperatorNamespace(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	c := NewCluster(rr, cfg, nil, nil)
 	if err := c.OperatorRestart(context.Background()); err != nil {
 		t.Fatalf("OperatorRestart: %v", err)
 	}
-	ns, found := rr.probedNamespace("patch", "deployments")
+	ns, found := probedNamespace(rr, "patch", "deployments")
 	if !found {
 		t.Fatal("OperatorRestart must probe `patch deployments`")
 	}
@@ -1401,28 +1400,20 @@ func covSwapBundle(t *testing.T, bundle string) {
 	t.Cleanup(func() { operatorBundle = orig })
 }
 
-// covApplyRunner is a recRunner whose RunInput fails for the manifests failOn selects and
-// succeeds for the rest. recRunner.runInputErr fails every call alike, so it can only ever reach
-// the FIRST apply or delete of a multi-step operation; this is what lets a test let the namespace
+// failApplies is a Fake that answers like replies{} and fails an apply or a delete
+// (a streamed call that carries stdin) when failOn selects the manifest on its stdin, with
+// err. replies.runInputErr fails every such call alike, so it can only ever reach the FIRST
+// apply or delete of a multi-step operation; this is what lets a test let the namespace
 // through and fail the Secret or the bundle that follows it.
-type covApplyRunner struct {
-	recRunner
-	// failOn is handed each manifest on stdin and says whether its apply or delete fails.
-	failOn func(manifest string) bool
-	// err is what a selected manifest fails with.
-	err error
-}
-
-// Run records the call like recRunner does, then fails a call carrying stdin when failOn
-// selects the manifest.
-func (r *covApplyRunner) Run(ctx context.Context, c runner.Cmd, stdout, stderr io.Writer) error {
-	if err := r.recRunner.Run(ctx, c, stdout, stderr); err != nil {
-		return err
-	}
-	if legacyMethod(c, stdout) == "RunInput" && r.failOn(string(c.Stdin)) {
-		return r.err
-	}
-	return nil
+func failApplies(failOn func(manifest string) bool, err error) *runnertest.Fake {
+	base := (&replies{}).script()
+	return &runnertest.Fake{Script: func(n int, c runnertest.Call) runnertest.Reply {
+		r := base(n, c)
+		if r.Err == nil && viaRunInput(c) && failOn(string(c.Stdin)) {
+			r.Err = err
+		}
+		return r
+	}}
 }
 
 // TestRenderOperatorReportsABrokenBundleTemplate covers the two ways the embedded bundle can fail
@@ -1489,7 +1480,7 @@ func TestGenOperatorRefusesABundleItCannotUse(t *testing.T) {
 // own, which names the verb, the kind and what to ask a cluster admin for; a deploy that got as
 // far as `apply` would leave nobody sure which of the bundle's documents had landed.
 func TestOperatorApplyStopsAtARefusedPermission(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	asked := false
 	c.Confirm = func(string) (bool, error) { asked = true; return true, nil }
@@ -1503,8 +1494,8 @@ func TestOperatorApplyStopsAtARefusedPermission(t *testing.T) {
 			t.Errorf("error = %v\nwant it to contain %q", err, want)
 		}
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls after a refused first probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls after a refused first probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 	}
 	if asked {
 		t.Error("a refused deploy must not reach any question")
@@ -1520,7 +1511,7 @@ func TestOperatorApplyReturnsAWideningQuestionThatCouldNotBePut(t *testing.T) {
 	cfg.K8s.Operator.WatchNamespaces = ""
 	cfg.K8s.Operator.WatchBrokerNamespace = boolPtr(false) // nothing listed at all: every namespace
 	installed := operatorItem("op-ns", operatorImage(cfg), "team-a")
-	rr := &recRunner{out: []byte(`{"items":[` + installed + `]}`)}
+	rr := fakeFrom(replies{out: []byte(`{"items":[` + installed + `]}`)})
 	c := NewCluster(rr, cfg, nil, nil)
 	cause := errors.New("needs a terminal")
 	c.ConfirmScope = func(string) (bool, error) { return false, cause }
@@ -1529,8 +1520,8 @@ func TestOperatorApplyReturnsAWideningQuestionThatCouldNotBePut(t *testing.T) {
 	if !errors.Is(err, cause) {
 		t.Fatalf("OperatorApply err = %v, want the ConfirmScope error carried through", err)
 	}
-	for _, call := range rr.calls {
-		if call.method == "RunInput" {
+	for _, call := range rr.Calls() {
+		if viaRunInput(call) {
 			t.Errorf("an unaskable widening still applied a document: %+v", call)
 		}
 	}
@@ -1566,7 +1557,7 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 			// Installed at the version this env file would apply, so the downgrade gate has nothing
 			// to ask and the widening is the only question in play.
 			installed := operatorItem("op-ns", operatorImage(cfg), "team-a")
-			rr := &recRunner{out: []byte(`{"items":[` + installed + `]}`)}
+			rr := fakeFrom(replies{out: []byte(`{"items":[` + installed + `]}`)})
 			c := NewCluster(rr, cfg, nil, nil)
 			c.ConfirmScope = tc.confirm
 			c.Confirm = func(string) (bool, error) {
@@ -1575,9 +1566,9 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 			}
 			err := c.OperatorApply(context.Background())
 
-			var applied []rrCall
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			var applied []runnertest.Call
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					applied = append(applied, call)
 				}
 			}
@@ -1602,7 +1593,7 @@ func TestOperatorApplyAsksBeforeWideningTheWatchList(t *testing.T) {
 			if len(applied) != 3 {
 				t.Fatalf("an accepted widening made %d applies, want 3 (namespace + regcred + bundle)", len(applied))
 			}
-			bundle := applied[2].stdin
+			bundle := string(applied[2].Stdin)
 			if !strings.Contains(bundle, `value: ""`) || strings.Contains(bundle, "team-a") {
 				t.Error("the applied WATCH_NAMESPACE must be empty (every namespace), not the installed list")
 			}
@@ -1628,13 +1619,13 @@ func TestOperatorApplyAppliesNothingFromABundleItCannotUse(t *testing.T) {
 			covSwapBundle(t, tc.bundle)
 			cfg := loadK8s(t) // image credentials set: a regcred would follow the namespace
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			err := NewCluster(rr, cfg, nil, nil).OperatorApply(context.Background())
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("OperatorApply err = %v, want it to say %q", err, tc.want)
 			}
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					t.Errorf("a bundle that cannot be used still had something applied: %+v", call)
 				}
 			}
@@ -1663,7 +1654,7 @@ func TestOperatorApplyNamesTheApplyThatFailed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadK8s(t) // image credentials set: all three applies are made
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &covApplyRunner{failOn: tc.failOn, err: errFake}
+			rr := failApplies(tc.failOn, errFake)
 			err := NewCluster(rr, cfg, nil, nil).OperatorApply(context.Background())
 			if !errors.Is(err, errFake) {
 				t.Fatalf("OperatorApply err = %v, want it to carry the failed apply's cause", err)
@@ -1672,8 +1663,8 @@ func TestOperatorApplyNamesTheApplyThatFailed(t *testing.T) {
 				t.Errorf("error = %v, want it to name the failed apply (%q)", err, tc.want)
 			}
 			applies := 0
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					applies++
 				}
 			}
@@ -1691,13 +1682,13 @@ func TestOperatorApplyNamesTheApplyThatFailed(t *testing.T) {
 func TestOperatorDeleteStopsAtARefusedPermission(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), true)
 	if err == nil || !strings.Contains(err.Error(), "not allowed to delete customresourcedefinitions") {
 		t.Fatalf("OperatorDelete err = %v, want the refused `delete` permission", err)
 	}
-	if len(rr.calls) != 1 {
-		t.Errorf("%d calls after a refused first probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+	if len(rr.Calls()) != 1 {
+		t.Errorf("%d calls after a refused first probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 	}
 }
 
@@ -1708,12 +1699,12 @@ func TestOperatorDeleteDeletesNothingFromABundleItCannotRender(t *testing.T) {
 	covSwapBundle(t, "name: {{.NoSuchVariable}}\n")
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	err := NewCluster(rr, cfg, nil, nil).OperatorDelete(context.Background(), true)
 	if err == nil || !strings.Contains(err.Error(), "render operator bundle") {
 		t.Fatalf("OperatorDelete err = %v, want the render failure", err)
 	}
-	if calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"}); len(calls) != 0 {
+	if calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"}); len(calls) != 0 {
 		t.Errorf("a bundle that could not be rendered still issued %+v", calls)
 	}
 }
@@ -1739,7 +1730,7 @@ func TestOperatorDeleteNamesTheDeleteThatFailed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loadK8s(t)
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &covApplyRunner{failOn: tc.failOn, err: errFake}
+			rr := failApplies(tc.failOn, errFake)
 			buf := &bytes.Buffer{}
 			c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, nil)
 			err := c.OperatorDelete(context.Background(), true)
@@ -1750,11 +1741,11 @@ func TestOperatorDeleteNamesTheDeleteThatFailed(t *testing.T) {
 				t.Errorf("error = %v, want it to name the failed delete (%q)", err, tc.want)
 			}
 			deletes, listed := 0, false
-			for _, call := range rr.calls {
-				if call.method == "RunInput" {
+			for _, call := range rr.Calls() {
+				if viaRunInput(call) {
 					deletes++
 				}
-				if strings.Contains(strings.Join(call.args, " "), "get pubsubpluseventbrokers") {
+				if strings.Contains(strings.Join(argsOf(call), " "), "get pubsubpluseventbrokers") {
 					listed = true
 				}
 			}
@@ -1779,14 +1770,14 @@ func TestOperatorDeleteSaysSoWhenTheBundleCarriesNoCRDs(t *testing.T) {
 	covSwapBundle(t, "kind: Namespace\nmetadata:\n  name: {{.Namespace}}\n---\nkind: Deployment\nmetadata:\n  name: x\n")
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{}
+	rr := fakeFrom(replies{})
 	buf := &bytes.Buffer{}
 	c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, nil)
 	if err := c.OperatorDelete(context.Background(), true); err != nil {
 		t.Fatalf("OperatorDelete: %v", err)
 	}
-	calls := rr.afterPreflights(t, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
-	if len(calls) != 1 || calls[0].method != "RunInput" {
+	calls := afterPreflights(t, rr, rbac.Probe{Verb: "delete", Resource: "customresourcedefinitions"})
+	if len(calls) != 1 || !viaRunInput(calls[0]) {
 		t.Fatalf("calls after the probes = %+v, want only the delete of the non-CRD documents: "+
 			"no broker listing and no CRD delete", calls)
 	}
@@ -1801,13 +1792,13 @@ func TestOperatorDeleteSaysSoWhenTheBundleCarriesNoCRDs(t *testing.T) {
 func TestOperatorRestartStopsAtARefusedPermission(t *testing.T) {
 	cfg := loadK8s(t)
 	cfg.K8s.Operator.Namespace = "op-ns"
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	err := NewCluster(rr, cfg, nil, nil).OperatorRestart(context.Background())
 	if err == nil || !strings.Contains(err.Error(), `not allowed to patch deployments in namespace "op-ns"`) {
 		t.Fatalf("OperatorRestart err = %v, want the refused `patch deployments` permission in op-ns", err)
 	}
-	for _, call := range rr.calls {
-		if call.method == "Run" {
+	for _, call := range rr.Calls() {
+		if viaRun(call) {
 			t.Errorf("a refused restart still issued %+v", call)
 		}
 	}
@@ -1836,23 +1827,23 @@ func TestOperatorScale(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := haCfg()
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{}
+			rr := fakeFrom(replies{})
 			buf := &bytes.Buffer{}
 			c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, nil)
 			if err := c.OperatorScale(context.Background(), tc.replicas); err != nil {
 				t.Fatalf("OperatorScale(%d): %v", tc.replicas, err)
 			}
-			calls := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "deployments"})
+			calls := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "deployments"})
 			if len(calls) != len(tc.want) {
 				t.Fatalf("OperatorScale(%d) made %d call(s) after the probe, want %d: %+v",
 					tc.replicas, len(calls), len(tc.want), calls)
 			}
 			for i, want := range tc.want {
-				if calls[i].method != "Run" || calls[i].name != "kubectl" || !eqArgs(calls[i].args, want) {
+				if !viaRun(calls[i]) || calls[i].Argv[0] != "kubectl" || !eqArgs(argsOf(calls[i]), want) {
 					t.Errorf("call %d = %+v, want Run kubectl %v", i, calls[i], want)
 				}
 			}
-			if ns, found := rr.probedNamespace("patch", "deployments"); !found || ns != "op-ns" {
+			if ns, found := probedNamespace(rr, "patch", "deployments"); !found || ns != "op-ns" {
 				t.Errorf("probed namespace = %q (found %v), want the operator's own (op-ns)", ns, found)
 			}
 			if stopped := strings.Contains(buf.String(), "the operator is stopped"); stopped != tc.wantWarn {
@@ -1870,13 +1861,13 @@ func TestOperatorScaleStopsAtARefusedPermission(t *testing.T) {
 		t.Run(fmt.Sprintf("replicas=%d", replicas), func(t *testing.T) {
 			cfg := haCfg()
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{canI: "no"}
+			rr := fakeFrom(replies{canI: "no"})
 			err := NewCluster(rr, cfg, nil, nil).OperatorScale(context.Background(), replicas)
 			if err == nil || !strings.Contains(err.Error(), `not allowed to patch deployments in namespace "op-ns"`) {
 				t.Fatalf("OperatorScale(%d) err = %v, want the refused `patch deployments` permission", replicas, err)
 			}
-			if len(rr.calls) != 1 {
-				t.Errorf("%d calls after a refused probe, want only the probe itself: %+v", len(rr.calls), rr.calls)
+			if len(rr.Calls()) != 1 {
+				t.Errorf("%d calls after a refused probe, want only the probe itself: %+v", len(rr.Calls()), rr.Calls())
 			}
 		})
 	}
@@ -1900,14 +1891,14 @@ func TestOperatorScaleSurfacesAFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := haCfg()
 			cfg.K8s.Operator.Namespace = "op-ns"
-			rr := &recRunner{runErrQueue: tc.runErrs}
+			rr := fakeFrom(replies{runErrQueue: tc.runErrs})
 			buf := &bytes.Buffer{}
 			c := NewCluster(rr, cfg, func(f string, a ...any) { fmt.Fprintf(buf, f+"\n", a...) }, nil)
 			err := c.OperatorScale(context.Background(), tc.replicas)
 			if !errors.Is(err, errFake) {
 				t.Fatalf("OperatorScale(%d) err = %v, want the failed kubectl call's error", tc.replicas, err)
 			}
-			if calls := rr.afterPreflights(t, rbac.Probe{Verb: "patch", Resource: "deployments"}); len(calls) != tc.wantCalls {
+			if calls := afterPreflights(t, rr, rbac.Probe{Verb: "patch", Resource: "deployments"}); len(calls) != tc.wantCalls {
 				t.Errorf("made %d call(s) after the probe, want %d: %+v", len(calls), tc.wantCalls, calls)
 			}
 			if strings.Contains(buf.String(), "the operator is stopped") {

@@ -1,14 +1,13 @@
 package cli
 
 import (
-	"bytes"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/abbrev"
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
@@ -29,19 +28,8 @@ const abbrevDocPath = "../../docs/abbreviation.md"
 func TestAbbreviationDocs(t *testing.T) {
 	got := renderAbbrevDocs(newRootCmd(&App{}))
 
-	if *update {
-		if err := os.WriteFile(abbrevDocPath, got, 0o644); err != nil {
-			t.Fatalf("write %s: %v", abbrevDocPath, err)
-		}
-		return
-	}
-	want, err := os.ReadFile(abbrevDocPath)
-	if err != nil {
-		t.Fatalf("read %s (regenerate: go test ./internal/cli -update): %v", abbrevDocPath, err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("%s is stale -- regenerate with: go test ./internal/cli -update\n%s",
-			abbrevDocPath, firstDiff(got, want))
+	if err := goldentest.File(abbrevDocPath, got, *update); err != nil {
+		t.Error(err, "-- regenerate with: go test ./internal/cli -update")
 	}
 }
 

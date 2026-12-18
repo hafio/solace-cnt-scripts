@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/rootless"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
@@ -142,7 +143,7 @@ func sessionVars(m *Manager) map[string]string {
 
 // rootlessMgr is the healthy rootless podman Manager every case below starts from
 // and then breaks in exactly one place.
-func rootlessMgr() (*Manager, *capRunner, *bytes.Buffer) {
+func rootlessMgr() (*Manager, *runnertest.Fake, *bytes.Buffer) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.Rootful = false
 	// Both knobs ApplyDefaults derives from Rootless, set by hand for the same
@@ -154,19 +155,19 @@ func rootlessMgr() (*Manager, *capRunner, *bytes.Buffer) {
 	cfg.Podman.WantedBy = "default.target"
 	m, rr, buf := newCapMgr(cfg, config.Podman)
 	m.Geteuid = func() int { return 1000 }
-	rr.outFor = healthyRootlessOut(healthyNrOpen)
+	capOutFor(rr, healthyRootlessOut(healthyNrOpen))
 	return m, rr, buf
 }
 
 // failOnCall makes exactly one captured Output call fail, leaving every other
 // probe healthy -- which is what makes each row's failure attributable.
-func failOnCall(rr *capRunner, match func(name string, args []string) bool) {
-	rr.outFail = func(name string, args []string) error {
+func failOnCall(rr *runnertest.Fake, match func(name string, args []string) bool) {
+	capOutFail(rr, func(name string, args []string) error {
 		if match(name, args) {
 			return errors.New("boom")
 		}
 		return nil
-	}
+	})
 }
 
 // --- the healthy path -------------------------------------------------------
@@ -200,7 +201,7 @@ func TestCheckPodmanHostHealthyReportsEveryRow(t *testing.T) {
 		{"sh", []string{"-c", nearestWritableScript, "/opt/solace/data"}},
 	} {
 		if !hasCall(rr, want.name, want.args) {
-			t.Errorf("missing probe %s %v:\n%+v", want.name, want.args, rr.calls)
+			t.Errorf("missing probe %s %v:\n%+v", want.name, want.args, capCalls(rr))
 		}
 	}
 }
@@ -214,13 +215,13 @@ func TestCheckPodmanHostHealthyReportsEveryRow(t *testing.T) {
 func TestCheckPodmanHostIsReadOnly(t *testing.T) {
 	m, rr, _ := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = lingerOff(healthyNrOpen)
+	capOutFor(rr, lingerOff(healthyNrOpen))
 	if err := m.checkPodmanHost(context.Background(), false); err == nil {
 		t.Fatal("linger off must be reported by the read-only caller")
 	}
-	for _, c := range rr.calls {
-		if c.method != "Output" {
-			t.Errorf("host-readiness probes must only capture output, got %s %s %v", c.method, c.name, c.args)
+	for _, c := range capCalls(rr) {
+		if !viaOutput(c.call) {
+			t.Errorf("host-readiness probes must only capture output, got %+v %s %v", c.call, c.name, c.args)
 		}
 		if slices.Contains(c.args, "enable-linger") {
 			t.Errorf("validate must never enable linger: %s %v", c.name, c.args)
@@ -238,8 +239,8 @@ func TestCheckPodmanHostSkipsDockerAndPreview(t *testing.T) {
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("docker has no podman host block: %v", err)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("docker must probe nothing here:\n%+v", rr.calls)
+	if len(capCalls(rr)) != 0 {
+		t.Errorf("docker must probe nothing here:\n%+v", capCalls(rr))
 	}
 
 	cfg := ctrCfg(config.Podman, "false")
@@ -268,8 +269,8 @@ func TestCheckPodmanHostRootfulStopsAtEUID(t *testing.T) {
 	if !strings.Contains(buf.String(), "euid: 0") {
 		t.Errorf("the euid row runs on rootful too:\n%s", buf)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("no rootless probe may run on rootful podman:\n%+v", rr.calls)
+	if len(capCalls(rr)) != 0 {
+		t.Errorf("no rootless probe may run on rootful podman:\n%+v", capCalls(rr))
 	}
 }
 
@@ -295,8 +296,8 @@ func TestCheckPodmanHostEUIDMismatchProbesNothing(t *testing.T) {
 	if strings.Contains(out, "skipped (euid mismatch)") {
 		t.Errorf("the skip rows went with the CLI guard:\n%s", out)
 	}
-	if len(rr.calls) != 0 {
-		t.Errorf("nothing may be probed once the euid is wrong:\n%+v", rr.calls)
+	if len(capCalls(rr)) != 0 {
+		t.Errorf("nothing may be probed once the euid is wrong:\n%+v", capCalls(rr))
 	}
 }
 
@@ -447,10 +448,10 @@ func TestSystemdClientCarriesTheSessionWithoutPrepHost(t *testing.T) {
 		t.Fatalf("unitStart: %v", err)
 	}
 	if sessionVars(m)[xdgRuntimeDir] == "" {
-		t.Errorf("a systemd path with no PrepHost must still get a user session:\n%+v", rr.calls)
+		t.Errorf("a systemd path with no PrepHost must still get a user session:\n%+v", capCalls(rr))
 	}
 	if !hasCall(rr, "systemctl", []string{"--user", "start", "sol-pod.service"}) {
-		t.Errorf("the unit must be started on the user manager:\n%+v", rr.calls)
+		t.Errorf("the unit must be started on the user manager:\n%+v", capCalls(rr))
 	}
 }
 
@@ -460,12 +461,12 @@ func TestCheckIDMappingRefusesAnUnmappedRunUser(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
 	// A range that stops well below the configured runUser of 1000:0.
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
 			return []byte("0:1 1:10 |0:1 1:10 ")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("a runUser outside this user's subuid range must be refused")
@@ -488,12 +489,12 @@ func TestCheckIDMappingRefusesAnUnmappedRunUser(t *testing.T) {
 func TestCheckIDMappingPassesGidZeroWithAnEmptyGIDMap(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
 			return []byte("0:1 1:65536 |") // no subgid allocation at all
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	if err := m.checkPodmanHost(context.Background(), false); err != nil {
 		t.Fatalf("runUser 1000:0 needs no subgid allocation: %v", err)
 	}
@@ -524,12 +525,12 @@ func TestCheckIDMappingSkipsNamedRunUser(t *testing.T) {
 func TestCheckIDMappingRefusesWhenNothingIsAllocated(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
 			return []byte("|")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("no subuid allocation at all must be refused, not skipped")
@@ -553,12 +554,12 @@ func TestIDMappingCommandsNameTheAccountLiterally(t *testing.T) {
 	h.account = "solace-svc"
 	// No range is allocated yet, in either file, so the proposal starts at the floor.
 	h.files["/etc/subuid"], h.files["/etc/subgid"] = "", ""
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
 			return []byte("0:1 1:10 |0:1 1:10 ") // too small for the 1000:0 default
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("a range that does not reach runUser must be refused")
@@ -615,12 +616,12 @@ func TestSuggestSubIDRangeAvoidsExistingAllocations(t *testing.T) {
 func TestSuggestSubIDRangeSaysWhenItIsGuessing(t *testing.T) {
 	m, rr, _ := rootlessMgr()
 	delete(fakeEnv(m, nil).files, "/etc/subuid")
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		if slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings") {
 			return []byte("|") // no allocation at all
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("no allocation must still fail when the suggestion cannot be computed")
@@ -637,13 +638,13 @@ func TestIDMappingErrProposesTheNextFreeBlock(t *testing.T) {
 	h := fakeEnv(m, nil)
 	h.account = "solace-svc"
 	h.files["/etc/subuid"] = "alice:100000:65536\n"
-	rr.outFor = func(name string, args []string) []byte {
+	capOutFor(rr, func(name string, args []string) []byte {
 		switch {
 		case slices.Contains(args, "--format") && strings.Contains(strings.Join(args, " "), "IDMappings"):
 			return []byte("|")
 		}
 		return healthyRootlessOut(healthyNrOpen)(name, args)
-	}
+	})
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("no allocation must fail")
@@ -672,7 +673,7 @@ func TestHostUserNameFallsBackToTheUID(t *testing.T) {
 func TestCheckLingerRefusesWhenDisabled(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = lingerOff(healthyNrOpen)
+	capOutFor(rr, lingerOff(healthyNrOpen))
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("linger off must refuse: systemd stops the user's units at logout")
@@ -738,7 +739,7 @@ func TestCheckDataDirRefusesAnUnwritableParent(t *testing.T) {
 	// The row asks a second question when the first fails -- whether the directory
 	// is writable INSIDE the namespace -- so an unwritable host has to answer no to
 	// both.
-	rr.fail = failOn("unshare")
+	capFail(rr, failOn("unshare"))
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("an unwritable data dir parent must refuse before mkdir runs")
@@ -771,7 +772,7 @@ func TestCheckDataDirAcceptsAnAlreadyChownedDir(t *testing.T) {
 		t.Fatalf("a directory already handed to the container must pass: %v", err)
 	}
 	if !hasCall(rr, "podman", []string{"unshare", "sh", "-c", `test -w "$0"`, "/opt/solace/data"}) {
-		t.Errorf("the row should ask inside the namespace:\n%+v", rr.calls)
+		t.Errorf("the row should ask inside the namespace:\n%+v", capCalls(rr))
 	}
 	if !strings.Contains(buf.String(), "already owned by the container") {
 		t.Errorf("the row must say why it passed:\n%s", buf)
@@ -792,8 +793,8 @@ func TestNamespaceWritableIsRootlessPodmanOnly(t *testing.T) {
 			if m.namespaceWritable(context.Background(), "/opt/solace/data") {
 				t.Error("there is no namespace to be writable in")
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("and nothing may be probed:\n%+v", rr.calls)
+			if len(capCalls(rr)) != 0 {
+				t.Errorf("and nothing may be probed:\n%+v", capCalls(rr))
 			}
 		})
 	}
@@ -806,14 +807,14 @@ func TestCheckPodmanHostReportsEveryFailureInOnePass(t *testing.T) {
 	fakeEnv(m, nil)
 	// Linger off AND an unwritable data dir: two rows this block still owns, since
 	// the host ceilings moved out of it (limits.go).
-	rr.outFor = lingerOff(healthyNrOpen)
+	capOutFor(rr, lingerOff(healthyNrOpen))
 	failOnCall(rr, func(name string, args []string) bool {
 		return name == "sh" && slices.Contains(args, nearestWritableScript)
 	})
 	// The row asks a second question when the first fails -- whether the directory
 	// is writable INSIDE the namespace -- so an unwritable host has to answer no to
 	// both.
-	rr.fail = failOn("unshare")
+	capFail(rr, failOn("unshare"))
 	err := m.checkPodmanHost(context.Background(), false)
 	if err == nil {
 		t.Fatal("two broken rows must fail")
@@ -839,11 +840,11 @@ func TestPrepHostRefusesBeforeTouchingTheHost(t *testing.T) {
 	// The row asks a second question when the first fails -- whether the directory
 	// is writable INSIDE the namespace -- so an unwritable host has to answer no to
 	// both.
-	rr.fail = failOn("unshare")
+	capFail(rr, failOn("unshare"))
 	if err := m.PrepHost(context.Background()); err == nil {
 		t.Fatal("PrepHost must refuse when the host is not ready")
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		// `podman unshare sh -c 'test -w ...'` is the data-dir row's own read-only
 		// probe, so it is expected here; what must not have run is anything that
 		// CHANGES the host.
@@ -868,14 +869,14 @@ func TestPrepHostRefusesBeforeTouchingTheHost(t *testing.T) {
 func TestPrepHostEnablesLinger(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = lingerOff(healthyNrOpen)
+	capOutFor(rr, lingerOff(healthyNrOpen))
 	if err := m.PrepHost(context.Background()); err != nil {
 		t.Fatalf("prep must enable linger rather than refusing: %v", err)
 	}
 	if !hasCall(rr, "loginctl", []string{"enable-linger"}) {
-		t.Errorf("prep should enable linger:\n%+v", rr.calls)
+		t.Errorf("prep should enable linger:\n%+v", capCalls(rr))
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "loginctl" && slices.Contains(c.args, "enable-linger") && len(c.args) != 1 {
 			t.Errorf("enable-linger must take no username -- naming one is the variant that needs admin auth: %v", c.args)
 		}
@@ -885,7 +886,7 @@ func TestPrepHostEnablesLinger(t *testing.T) {
 	}
 	// And prep carries on: the repair is not a reason to stop.
 	if !hasCall(rr, "mkdir", []string{"-p", "/opt/solace/data"}) {
-		t.Errorf("prep should continue after enabling linger:\n%+v", rr.calls)
+		t.Errorf("prep should continue after enabling linger:\n%+v", capCalls(rr))
 	}
 }
 
@@ -897,7 +898,7 @@ func TestPrepHostSkipsLingerWhenAlreadyEnabled(t *testing.T) {
 	if err := m.PrepHost(context.Background()); err != nil {
 		t.Fatalf("PrepHost: %v", err)
 	}
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if slices.Contains(c.args, "enable-linger") {
 			t.Errorf("linger was already on, so nothing should have been enabled: %v", c.args)
 		}
@@ -911,13 +912,13 @@ func TestPrepHostSkipsLingerWhenAlreadyEnabled(t *testing.T) {
 func TestPrepHostLingerEnableFailureIsActionable(t *testing.T) {
 	m, rr, buf := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.outFor = lingerOff(healthyNrOpen)
-	rr.fail = func(name string, args []string) error {
+	capOutFor(rr, lingerOff(healthyNrOpen))
+	capFail(rr, func(name string, args []string) error {
 		if name == "loginctl" && slices.Contains(args, "enable-linger") {
 			return errors.New("Access denied")
 		}
 		return nil
-	}
+	})
 	err := m.PrepHost(context.Background())
 	if err == nil {
 		t.Fatal("a refused enable-linger must fail prep")
@@ -933,7 +934,7 @@ func TestPrepHostLingerEnableFailureIsActionable(t *testing.T) {
 		t.Errorf("the failing row must be reported:\n%s", buf)
 	}
 	// Nothing may be created once the repair itself failed.
-	for _, c := range rr.calls {
+	for _, c := range capCalls(rr) {
 		if c.name == "mkdir" || slices.Contains(c.args, "unshare") {
 			t.Errorf("prep must stop when it cannot make the host ready: %s %v", c.name, c.args)
 		}
@@ -953,7 +954,7 @@ func TestValidateReportsLingerAndPrepFixesIt(t *testing.T) {
 	} {
 		m, rr, _ := rootlessMgr()
 		fakeEnv(m, nil)
-		rr.outFor = lingerOff(healthyNrOpen)
+		capOutFor(rr, lingerOff(healthyNrOpen))
 		err := m.checkPodmanHost(context.Background(), tc.fix)
 		if tc.wantOK && err != nil {
 			t.Errorf("%s: %v", tc.name, err)
@@ -963,7 +964,7 @@ func TestValidateReportsLingerAndPrepFixesIt(t *testing.T) {
 		}
 		enabled := hasCall(rr, "loginctl", []string{"enable-linger"})
 		if enabled != tc.fix {
-			t.Errorf("%s: enable-linger issued = %v, want %v:\n%+v", tc.name, enabled, tc.fix, rr.calls)
+			t.Errorf("%s: enable-linger issued = %v, want %v:\n%+v", tc.name, enabled, tc.fix, capCalls(rr))
 		}
 	}
 }
@@ -974,12 +975,12 @@ func TestValidateReportsLingerAndPrepFixesIt(t *testing.T) {
 func TestPrepHostMkdirFailureExplainsRootless(t *testing.T) {
 	m, rr, _ := rootlessMgr()
 	fakeEnv(m, nil)
-	rr.fail = func(name string, _ []string) error {
+	capFail(rr, func(name string, _ []string) error {
 		if name == "mkdir" {
 			return errors.New("permission denied")
 		}
 		return nil
-	}
+	})
 	err := m.PrepHost(context.Background())
 	if err == nil {
 		t.Fatal("a failed mkdir must fail prep")
@@ -1001,12 +1002,12 @@ func TestPrepHostMkdirHintIsRootlessOnly(t *testing.T) {
 		if p == config.Podman {
 			m.Geteuid = func() int { return 0 }
 		}
-		rr.fail = func(name string, _ []string) error {
+		capFail(rr, func(name string, _ []string) error {
 			if name == "mkdir" {
 				return errors.New("permission denied")
 			}
 			return nil
-		}
+		})
 		err := m.PrepHost(context.Background())
 		if err == nil {
 			t.Fatalf("%s: a failed mkdir must fail prep", p)
@@ -1032,7 +1033,7 @@ func TestCheckReportsDNSAndPodmanHostTogether(t *testing.T) {
 	m.Resolve = func(host string) bool { return host != "bkp-host" }
 	// Three blocks broken at once: DNS, the podman readiness rows, and the host
 	// ceiling. The one-pass promise now spans all three.
-	rr.outFor = lingerOff("65536\n")
+	capOutFor(rr, lingerOff("65536\n"))
 	m.Tally = &output.Tally{}
 	if err := m.Check(context.Background()); err != nil {
 		t.Fatalf("Check err = %v, want nil: the rows are the verdict", err)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/atomicfile"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/spf13/cobra"
 
@@ -194,16 +195,22 @@ func resolveScriptPath(a *App, file, verb string) (string, error) {
 // and an error that names the flag when there is neither. `what` describes the artifact
 // for the confirmation line, since "overwrite x.yaml?" is more useful when it says what is
 // about to be written over it.
+//
+// The file is written by atomicfile.Output: beside the target and renamed over it, so a
+// failed write leaves the previous file whole and a link planted while the question was
+// open is replaced, never written through. Its mode is the umask's, like a shell
+// redirect, for every artifact, secrets included (docs/operations.md says to set umask
+// 077 first on a shared host). atomicfile.Check runs before the question, so a symbolic
+// link, a directory or a device is refused before anything is asked.
 func emitOrWrite(a *App, body []byte, what string) error {
 	if a.out == "" {
 		return emit(body)
 	}
-	if fi, err := os.Lstat(a.out); err == nil {
-		// A symlink is refused, not followed: the artifact carries secrets, and writing
-		// through a link an operator did not notice puts them wherever it points.
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to write %q: it is a symbolic link; name the real file", a.out)
-		}
+	exists, err := atomicfile.Check(a.out)
+	if err != nil {
+		return err
+	}
+	if exists {
 		ok, err := confirmAction(a, "Overwrite", "overwrite", fmt.Sprintf("%s with the %s", a.out, what))
 		if err != nil {
 			return err
@@ -212,40 +219,8 @@ func emitOrWrite(a *App, body []byte, what string) error {
 			return engine.ErrDeclined
 		}
 	}
-	// Written to a fresh 0600 file beside the target and RENAMED over it, rather than
-	// opened and truncated in place. Three things that buys, all of which the plain
-	// write got wrong:
-	//
-	// The mode is right before the first byte exists -- os.WriteFile honours its
-	// permission only when it CREATES the file, so an overwrite left the artifact at
-	// whatever mode was already there (0644 under a default umask) while the admin
-	// password, pre-shared key and TLS private key were being written into it.
-	//
-	// A symlink at the target is REPLACED, not followed. The Lstat above refuses one it
-	// can see, but a confirmation prompt sits between that check and the write, which is
-	// an arbitrary amount of time for the path to become a link; rename overwrites the
-	// link itself, so the window cannot be used.
-	//
-	// And a failed write leaves the previous file intact instead of a truncated one.
-	tmp, err := os.CreateTemp(filepath.Dir(a.out), ".solace-*.tmp")
-	if err != nil {
-		return fmt.Errorf("write %q: %w", a.out, err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once the rename below has succeeded
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("restrict %q to owner-only: %w", a.out, err)
-	}
-	if _, err := tmp.Write(body); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write %q: %w", a.out, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("write %q: %w", a.out, err)
-	}
-	if err := os.Rename(tmpName, a.out); err != nil {
-		return fmt.Errorf("write %q: %w", a.out, err)
+	if err := atomicfile.Output(a.out, body); err != nil {
+		return err
 	}
 	step("wrote the %s to %s", what, a.out)
 	return nil

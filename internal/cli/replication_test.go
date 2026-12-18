@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"solace/internal/broker"
 	"solace/internal/config"
@@ -66,7 +67,7 @@ const replEnv = "redundancy:\n  enabled: false\n" +
 
 // replApp builds an App over replEnv with a recording runner, the shape every test here
 // needs: no cluster, and every kubectl call captured.
-func replApp(t *testing.T, r *opRunner) *App {
+func replApp(t *testing.T, r *runnertest.Fake) *App {
 	t.Helper()
 	return &App{Cfg: loadDirect(t, replEnv, config.K8s), Platform: config.K8s, Runner: r}
 }
@@ -87,7 +88,7 @@ func siteNamed(t *testing.T, a *App, vrn string) config.ReplSite {
 // but the block -- and a site driven over the wrong one would report on a broker nobody
 // asked about.
 func TestMateChannelPicksTheMechanismTheSiteDeclares(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 
 	kube, err := mateChannel(a, k8sOps(a), siteNamed(t, a, "v:sg1"))
 	if err != nil {
@@ -113,7 +114,7 @@ func TestMateChannelPicksTheMechanismTheSiteDeclares(t *testing.T) {
 // but a switch has to write the role at both sites, so an unreachable mate is refused
 // before anything is touched.
 func TestMateChannelRefusesASiteWithNoVia(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 	bare := siteNamed(t, a, "v:dr1")
 	bare.Via = config.ReplVia{}
 
@@ -129,7 +130,7 @@ func TestMateChannelRefusesASiteWithNoVia(t *testing.T) {
 // TestMateSEMPPasswordUsesTheLiteral proves the declared password is used as-is and that
 // resolving it costs no cluster round trip.
 func TestMateSEMPPasswordUsesTheLiteral(t *testing.T) {
-	r := &opRunner{}
+	r := opFake(ops{})
 	a := replApp(t, r)
 
 	got, err := mateSEMPPassword(a, siteNamed(t, a, "v:dr1"))
@@ -139,8 +140,8 @@ func TestMateSEMPPasswordUsesTheLiteral(t *testing.T) {
 	if got != "dr-admin-pw" {
 		t.Errorf("password = %q, want the site's declared value", got)
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("a literal password needs no command, but %d ran: %+v", len(r.calls), r.calls)
+	if len(opCalls(r)) != 0 {
+		t.Errorf("a literal password needs no command, but %d ran: %+v", len(opCalls(r)), opCalls(r))
 	}
 }
 
@@ -149,7 +150,7 @@ func TestMateSEMPPasswordUsesTheLiteral(t *testing.T) {
 // deployment's semp.adminPass would fail at best, and if the two happened to match it
 // would hide the mistake until the day they diverged.
 func TestMateSEMPPasswordIsTheMatesNotThisBrokers(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 	got, err := mateSEMPPassword(a, siteNamed(t, a, "v:dr1"))
 	if err != nil {
 		t.Fatalf("mateSEMPPassword: %v", err)
@@ -164,7 +165,7 @@ func TestMateSEMPPasswordIsTheMatesNotThisBrokers(t *testing.T) {
 // admin Secret.
 func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 	// "s3cret\n" -- base64 as a Secret stores it, trailing newline and all.
-	r := &opRunner{output: func(opCall) []byte { return []byte("czNjcmV0Cg==\n") }}
+	r := opFake(ops{output: func(opCall) []byte { return []byte("czNjcmV0Cg==\n") }})
 	a := replApp(t, r)
 
 	site := siteNamed(t, a, "v:dr1")
@@ -179,10 +180,10 @@ func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 	if got != "s3cret" {
 		t.Errorf("password = %q, want the decoded Secret value", got)
 	}
-	if len(r.calls) != 1 {
-		t.Fatalf("made %d calls, want exactly one secret read: %+v", len(r.calls), r.calls)
+	if len(opCalls(r)) != 1 {
+		t.Fatalf("made %d calls, want exactly one secret read: %+v", len(opCalls(r)), opCalls(r))
 	}
-	argv := strings.Join(r.calls[0].args, " ")
+	argv := strings.Join(opCalls(r)[0].args, " ")
 	if !strings.Contains(argv, "dr-creds") || !strings.Contains(argv, "solace-dr") {
 		t.Errorf("read %q, want the MATE's Secret", argv)
 	}
@@ -195,7 +196,7 @@ func TestMateSEMPPasswordReadsTheNamedSecret(t *testing.T) {
 // There is deliberately no stdin prompt: the shared prompt echoes, and a no-echo read is a
 // dependency decision this feature does not need to take.
 func TestMateSEMPPasswordRefusesASiteWithNoPassword(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 	site := siteNamed(t, a, "v:dr1")
 	site.Via.SEMP.Pass = ""
 
@@ -216,7 +217,7 @@ func TestMateSEMPPasswordRefusesASiteWithNoPassword(t *testing.T) {
 // this broker is replicating, not only the listed ones the per-VPN lines name below the
 // warning.
 func TestConfirmReplicationConfigNamesTheBiggerHammer(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 	a.Interactive = func() bool { return true }
 	a.PromptIn = strings.NewReader("yes\n")
 	self := siteNamed(t, a, "v:sg1")
@@ -260,7 +261,7 @@ func TestConfirmReplicationConfigIsStrictAndRefusalStopsTheApply(t *testing.T) {
 		{"an unanswerable prompt is an error naming --no-prompt", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := replApp(t, rr)
 			a.Interactive = func() bool { return tc.answer != "" }
 			a.PromptIn = strings.NewReader(tc.answer)
@@ -278,8 +279,8 @@ func TestConfirmReplicationConfigIsStrictAndRefusalStopsTheApply(t *testing.T) {
 			}
 			// A gate that answers the question must not itself have reached the broker,
 			// whichever way it answered: it runs before ConfigureReplication is called.
-			if len(rr.calls) != 0 {
-				t.Errorf("the confirmation reached the broker before it was answered:\n%s", rr.dump())
+			if len(opCalls(rr)) != 0 {
+				t.Errorf("the confirmation reached the broker before it was answered:\n%s", dumpCalls(rr))
 			}
 		})
 	}
@@ -331,7 +332,7 @@ func TestReportReplicationConfigMateAppliedNamesWhatPhase1Stopped(t *testing.T) 
 // anything: with no replication: section there is no DR pair, and reading a router name
 // to match against an empty list would be a round trip whose answer cannot matter.
 func TestResolveSitesRefusesAFileWithNoReplication(t *testing.T) {
-	r := &opRunner{}
+	r := opFake(ops{})
 	cfg := loadDirect(t, "redundancy:\n  enabled: false\n"+
 		"image:\n  name: solace-pubsub-standard\n  tag: \"10.10.1.128\"\n"+
 		"semp:\n  adminPass: "+smokeAdminPass+"\n"+
@@ -342,8 +343,8 @@ func TestResolveSitesRefusesAFileWithNoReplication(t *testing.T) {
 	if _, _, err := resolveSites(a, k8sOps(a), config.Primary); err == nil {
 		t.Fatal("an env file with no replication: section has no DR pair to act on")
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("nothing should be asked of the broker first, but %d call(s) ran: %+v", len(r.calls), r.calls)
+	if len(opCalls(r)) != 0 {
+		t.Errorf("nothing should be asked of the broker first, but %d call(s) ran: %+v", len(opCalls(r)), opCalls(r))
 	}
 }
 
@@ -354,7 +355,7 @@ func TestResolveSitesRefusesAFileWithNoReplication(t *testing.T) {
 // other one, gate on a confirmation, and hand both to internal/broker. What is pinned below
 // is the composition -- which site is demoted before which is promoted, what a refusal
 // leaves written, and what the operator is asked first. The local broker is the REAL
-// channel over an opRunner that answers each script by name; the far site is a double,
+// channel over an opFake that answers each script by name; the far site is a double,
 // which is what the op's mateChannelFunc seam exists to accept.
 
 // replBanner is what `cli -Apes` echoes ahead of any output on a software broker. It is
@@ -528,7 +529,7 @@ type replRig struct {
 	// many times the question reached them.
 	app *App
 	// rr is the runner standing in for the local broker.
-	rr *opRunner
+	rr *runnertest.Fake
 	// mate is the far site.
 	mate *replMate
 	// local is the per-VPN state the local broker reports. A role written through the
@@ -564,7 +565,7 @@ type replRig struct {
 func replNewRig(t *testing.T, localRole, mateRole broker.ReplRole) *replRig {
 	t.Helper()
 	g := &replRig{
-		rr:         &opRunner{},
+		rr:         opFake(ops{}),
 		router:     "sg1",
 		redundancy: healthyShowRD,
 		mateVRN:    "v:dr1",
@@ -580,8 +581,7 @@ func replNewRig(t *testing.T, localRole, mateRole broker.ReplRole) *replRig {
 	g.mate.afterSet = func(vpn string, role broker.ReplRole) {
 		g.events = append(g.events, "v:dr1 "+vpn+"="+string(role))
 	}
-	g.rr.output = g.answer
-	g.rr.fail = g.observe
+	g.rr.Script = ops{output: g.answer, fail: g.observe}.script()
 	g.app = replApp(t, g.rr)
 	g.app.Interactive = func() bool {
 		g.asked++
@@ -596,8 +596,8 @@ func replNewRig(t *testing.T, localRole, mateRole broker.ReplRole) *replRig {
 // kubectl. The names are internal/broker's own constants, spelled out because they are
 // unexported there.
 func (g *replRig) answer(c opCall) []byte {
-	switch c.method {
-	case "Output":
+	switch {
+	case viaOutput(c.call):
 		switch {
 		case opArgvMatch(c, ".repl-router-name.cli"):
 			return []byte("!   Router: \"" + g.router + "\"\n")
@@ -613,7 +613,7 @@ func (g *replRig) answer(c opCall) []byte {
 			}
 			return []byte(replBanner + "sg1> \n")
 		}
-	case "OutputInput":
+	case viaOutputInput(c.call):
 		if opArgvMatch(c, "repl-configure-mate") || opArgvMatch(c, "repl-configure-vpns") {
 			return []byte(replBanner + "sg1> \n")
 		}
@@ -627,7 +627,7 @@ func (g *replRig) answer(c opCall) []byte {
 // seen: it is recorded, and unless the broker is set to refuse it, applied to what the
 // local broker reports next.
 func (g *replRig) observe(c opCall) error {
-	if c.method != "RunInput" || !opArgvMatch(c, ".repl-set-role.cli") {
+	if !viaRunInput(c.call) || !opArgvMatch(c, ".repl-set-role.cli") {
 		return nil
 	}
 	var vpn, role string
@@ -693,8 +693,8 @@ func (g *replRig) wantNoWrites(t *testing.T) {
 			t.Errorf("the mate received %q although the run refused", c)
 		}
 	}
-	if g.rr.hasCall(".repl-set-role.cli") {
-		t.Errorf("the local broker was sent a role script although the run refused:\n%s", g.rr.dump())
+	if hasCall(g.rr, ".repl-set-role.cli") {
+		t.Errorf("the local broker was sent a role script although the run refused:\n%s", dumpCalls(g.rr))
 	}
 }
 
@@ -702,12 +702,12 @@ func (g *replRig) wantNoWrites(t *testing.T) {
 // router name: the run stopped before it read any replication state, let alone wrote some.
 func (g *replRig) wantOnlyTheNameRead(t *testing.T) {
 	t.Helper()
-	if len(g.rr.calls) == 0 {
+	if len(opCalls(g.rr)) == 0 {
 		t.Error("the broker was never asked its router name")
 	}
-	for _, c := range g.rr.calls {
+	for _, c := range opCalls(g.rr) {
 		if !opArgvMatch(c, ".repl-router-name.cli") {
-			t.Errorf("the run went on to touch the broker after the router-name read:\n%s", g.rr.dump())
+			t.Errorf("the run went on to touch the broker after the router-name read:\n%s", dumpCalls(g.rr))
 			return
 		}
 	}
@@ -716,8 +716,8 @@ func (g *replRig) wantOnlyTheNameRead(t *testing.T) {
 // body is the script a RunCLI call carried on stdin, found by the script name its skeleton
 // names, or "" when no such call was made.
 func (g *replRig) body(script string) string {
-	for _, c := range g.rr.calls {
-		if c.method == "OutputInput" && opArgvMatch(c, script) {
+	for _, c := range opCalls(g.rr) {
+		if viaOutputInput(c.call) && opArgvMatch(c, script) {
 			return c.stdin
 		}
 	}
@@ -738,13 +738,13 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 		{"dr1", "v:dr1", "v:sg1"},
 	} {
 		t.Run(tc.router, func(t *testing.T) {
-			rr := &opRunner{}
-			rr.output = func(c opCall) []byte {
+			rr := opFake(ops{})
+			rr.Script = ops{output: func(c opCall) []byte {
 				if opArgvMatch(c, ".repl-router-name.cli") {
 					return []byte("!   Router: \"" + tc.router + "\"\n")
 				}
 				return nil
-			}
+			}}.script()
 			a := replApp(t, rr)
 
 			var self, mate config.ReplSite
@@ -762,10 +762,10 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 			if want := fmt.Sprintf("this broker reports router name %q", tc.router); !strings.Contains(stderr, want) {
 				t.Errorf("stderr = %q, want the name the broker reported to be narrated: %q", stderr, want)
 			}
-			if len(rr.calls) == 0 {
+			if len(opCalls(rr)) == 0 {
 				t.Fatal("the broker was never asked its router name")
 			}
-			for _, c := range rr.calls {
+			for _, c := range opCalls(rr) {
 				argv := strings.Join(c.args, " ")
 				if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
 					t.Errorf("call %s %s went to the wrong node: the role was backup", c.name, argv)
@@ -781,7 +781,7 @@ func TestResolveSitesIsDecidedByWhatTheBrokerReports(t *testing.T) {
 // was read beside every declared name so the difference is visible.
 func TestResolveSitesRefusesAnUnreadableOrUnknownRouterName(t *testing.T) {
 	t.Run("a router name that cannot be read", func(t *testing.T) {
-		rr := &opRunner{fail: opFailOn(".repl-router-name.cli")}
+		rr := opFake(ops{fail: opFailOn(".repl-router-name.cli")})
 		a := replApp(t, rr)
 
 		var err error
@@ -797,13 +797,13 @@ func TestResolveSitesRefusesAnUnreadableOrUnknownRouterName(t *testing.T) {
 	})
 
 	t.Run("a name that matches no site", func(t *testing.T) {
-		rr := &opRunner{}
-		rr.output = func(c opCall) []byte {
+		rr := opFake(ops{})
+		rr.Script = ops{output: func(c opCall) []byte {
 			if opArgvMatch(c, ".repl-router-name.cli") {
 				return []byte("!   Router: \"elsewhere\"\n")
 			}
 			return nil
-		}
+		}}.script()
 		a := replApp(t, rr)
 
 		var err error
@@ -1032,8 +1032,8 @@ func TestOpPerformReplicationRefusesBeforeTheFirstWrite(t *testing.T) {
 		if g.asked != 0 {
 			t.Errorf("the confirmation was asked %d time(s) after the preflight had refused", g.asked)
 		}
-		if len(g.mate.readVPNs) != 0 || g.rr.hasCall(".repl-show-vpn.cli") {
-			t.Errorf("VPN state was read after the preflight had refused:\n%s", g.rr.dump())
+		if len(g.mate.readVPNs) != 0 || hasCall(g.rr, ".repl-show-vpn.cli") {
+			t.Errorf("VPN state was read after the preflight had refused:\n%s", dumpCalls(g.rr))
 		}
 	}
 
@@ -1122,8 +1122,8 @@ func TestOpPerformReplicationStopsWhenTheSwitchFailsPartway(t *testing.T) {
 		if !errors.Is(err, errDemote) {
 			t.Fatalf("err = %v, want the demotion's own error", err)
 		}
-		if g.rr.hasCall(".repl-set-role.cli") {
-			t.Errorf("this broker was promoted after the demotion failed:\n%s", g.rr.dump())
+		if hasCall(g.rr, ".repl-set-role.cli") {
+			t.Errorf("this broker was promoted after the demotion failed:\n%s", dumpCalls(g.rr))
 		}
 		if len(g.events) != 0 {
 			t.Errorf("role writes = %v, want none: the one attempted write was refused", g.events)
@@ -1145,8 +1145,8 @@ func TestOpPerformReplicationStopsWhenTheSwitchFailsPartway(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "since the demotion was confirmed") {
 			t.Fatalf("err = %v, want a refusal to promote against state that moved", err)
 		}
-		if g.rr.hasCall(".repl-set-role.cli") {
-			t.Errorf("this broker was promoted against stale state:\n%s", g.rr.dump())
+		if hasCall(g.rr, ".repl-set-role.cli") {
+			t.Errorf("this broker was promoted against stale state:\n%s", dumpCalls(g.rr))
 		}
 	})
 
@@ -1210,10 +1210,10 @@ func TestOpPerformReplicationAddressesTheNodeTheRoleNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("opPerformReplication: %v", err)
 	}
-	if len(g.rr.calls) == 0 {
+	if len(opCalls(g.rr)) == 0 {
 		t.Fatal("the local broker was never touched")
 	}
-	for _, c := range g.rr.calls {
+	for _, c := range opCalls(g.rr) {
 		argv := strings.Join(c.args, " ")
 		if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
 			t.Errorf("call %s %s did not go to the node the role names", c.name, argv)
@@ -1228,7 +1228,7 @@ func TestOpPerformReplicationAddressesTheNodeTheRoleNames(t *testing.T) {
 // before the verdict, and a site that cannot be read fails the verdict rather than being
 // skipped, since a verdict from half a pair is no verdict.
 func TestVerifyReplicationSwitchMakesTheEndStateTheExitCode(t *testing.T) {
-	a := replApp(t, &opRunner{})
+	a := replApp(t, opFake(ops{}))
 	vpns := []string{"ORDERS"}
 	pair := func(sg, dr broker.ReplRole) (map[string]broker.MateChannel, *replMate, *replMate) {
 		s := &replMate{state: map[string]broker.VPNRepl{"ORDERS": replUp(sg)}, status: "SG-STATUS"}
@@ -1394,7 +1394,7 @@ func TestConfirmReplicationSwitchNamesEveryMoveAndIsStrict(t *testing.T) {
 		{"stdin ends unanswered", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rr := &opRunner{}
+			rr := opFake(ops{})
 			a := replApp(t, rr)
 			a.Interactive = func() bool { return true }
 			a.PromptIn = strings.NewReader(tc.answer)
@@ -1419,8 +1419,8 @@ func TestConfirmReplicationSwitchNamesEveryMoveAndIsStrict(t *testing.T) {
 			if !strings.Contains(stderr, "2 message-VPN(s): ORDERS, PAYMENTS") {
 				t.Errorf("stderr = %q, want the count and the sorted list in the question", stderr)
 			}
-			if len(rr.calls) != 0 {
-				t.Errorf("the gate reached the broker before it was answered:\n%s", rr.dump())
+			if len(opCalls(rr)) != 0 {
+				t.Errorf("the gate reached the broker before it was answered:\n%s", dumpCalls(rr))
 			}
 		})
 	}
@@ -1431,7 +1431,7 @@ func TestConfirmReplicationSwitchNamesEveryMoveAndIsStrict(t *testing.T) {
 // says which site and how to fix it, rather than dialling the mate with an empty credential.
 // It is a usage error -- the env file is what is wrong -- and costs no cluster round trip.
 func TestMateChannelRefusesASEMPSiteWithNoPassword(t *testing.T) {
-	r := &opRunner{}
+	r := opFake(ops{})
 	a := replApp(t, r)
 	site := siteNamed(t, a, "v:dr1")
 	site.Via.SEMP.Pass = ""
@@ -1451,8 +1451,8 @@ func TestMateChannelRefusesASEMPSiteWithNoPassword(t *testing.T) {
 			t.Errorf("error %q does not mention %q, so it does not say how to fix the file", err, want)
 		}
 	}
-	if len(r.calls) != 0 {
-		t.Errorf("refusing a site needs no command, but %d ran: %+v", len(r.calls), r.calls)
+	if len(opCalls(r)) != 0 {
+		t.Errorf("refusing a site needs no command, but %d ran: %+v", len(opCalls(r)), opCalls(r))
 	}
 }
 
@@ -1540,11 +1540,11 @@ func TestOpConfigureReplicationAppliesTheRoleTheBrokersSiteDerives(t *testing.T)
 			if !strings.Contains(body, "state "+tc.role) || strings.Contains(body, "state "+other) {
 				t.Errorf("phase 2 body = %q, want ORDERS given role %s and not %s", body, tc.role, other)
 			}
-			if g.rr.hasCall("repl-configure-mate") {
+			if hasCall(g.rr, "repl-configure-mate") {
 				t.Error("the mate already matches the file, so phase 1 must not run: it stops replication everywhere")
 			}
-			if g.mateCalls != 0 || len(g.mate.calls) != 0 || g.rr.hasCall("curl") {
-				t.Errorf("configure reached for the mate, which it must never do:\n%s", g.rr.dump())
+			if g.mateCalls != 0 || len(g.mate.calls) != 0 || hasCall(g.rr, "curl") {
+				t.Errorf("configure reached for the mate, which it must never do:\n%s", dumpCalls(g.rr))
 			}
 			for _, want := range []string{"already matched the env file", "Replication Mate:"} {
 				if !strings.Contains(stdout, want) {
@@ -1681,8 +1681,8 @@ func TestOpConfigureReplicationFailureReportsNothingApplied(t *testing.T) {
 	if stdout != "" {
 		t.Errorf("stdout = %q, want no report after a failure", stdout)
 	}
-	if g.rr.hasCall("repl-configure") {
-		t.Errorf("a configuration script was sent although the apply was refused:\n%s", g.rr.dump())
+	if hasCall(g.rr, "repl-configure") {
+		t.Errorf("a configuration script was sent although the apply was refused:\n%s", dumpCalls(g.rr))
 	}
 	if g.asked != 1 {
 		t.Errorf("the question was asked %d time(s), want once", g.asked)
@@ -1711,8 +1711,8 @@ func TestOpK8sReplicationOpsReadThePodFromTheFlag(t *testing.T) {
 				if err == nil || !exitcode.IsUsage(err) || !strings.Contains(err.Error(), "bogus") {
 					t.Fatalf("err = %v, want a usage error naming the bad pod", err)
 				}
-				if len(g.rr.calls) != 0 {
-					t.Errorf("a bad --pod reached the cluster:\n%s", g.rr.dump())
+				if len(opCalls(g.rr)) != 0 {
+					t.Errorf("a bad --pod reached the cluster:\n%s", dumpCalls(g.rr))
 				}
 			})
 
@@ -1730,10 +1730,10 @@ func TestOpK8sReplicationOpsReadThePodFromTheFlag(t *testing.T) {
 				if err == nil {
 					t.Fatal("a broker the file does not describe must be refused")
 				}
-				if len(g.rr.calls) == 0 {
+				if len(opCalls(g.rr)) == 0 {
 					t.Fatal("the broker was never asked its router name")
 				}
-				for _, c := range g.rr.calls {
+				for _, c := range opCalls(g.rr) {
 					argv := strings.Join(c.args, " ")
 					if !strings.Contains(argv, "dev-broker-pubsubplus-b-0") || strings.Contains(argv, "-p-0") {
 						t.Errorf("call %s %s did not go to the backup pod --pod named", c.name, argv)
@@ -1764,13 +1764,13 @@ func TestOpCtrReplicationOpsRunOnTheContainerEngine(t *testing.T) {
 		{"perform", opCtrPerformReplication},
 	} {
 		t.Run(op.name, func(t *testing.T) {
-			rr := &opRunner{}
-			rr.output = func(c opCall) []byte {
+			rr := opFake(ops{})
+			rr.Script = ops{output: func(c opCall) []byte {
 				if opArgvMatch(c, ".repl-router-name.cli") {
 					return []byte("!   Router: \"nowhere\"\n")
 				}
 				return nil
-			}
+			}}.script()
 			a := &App{Cfg: cfg, Platform: config.Docker, Runner: rr}
 
 			var err error
@@ -1780,12 +1780,12 @@ func TestOpCtrReplicationOpsRunOnTheContainerEngine(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), `"nowhere"`) {
 				t.Fatalf("err = %v, want the unknown router name refused by name", err)
 			}
-			if len(rr.calls) == 0 {
+			if len(opCalls(rr)) == 0 {
 				t.Fatal("the broker was never asked its router name")
 			}
-			if rr.calls[0].name != "docker" || rr.hasCall("kubectl") {
+			if opCalls(rr)[0].name != "docker" || hasCall(rr, "kubectl") {
 				t.Errorf("the router name was read through %q, want the container engine only:\n%s",
-					rr.calls[0].name, rr.dump())
+					opCalls(rr)[0].name, dumpCalls(rr))
 			}
 		})
 	}

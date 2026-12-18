@@ -8,6 +8,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
 
 // TestPreflightRefusalIsARefusedError: a refusal -- in any of kubectl's spellings, and even
@@ -21,22 +22,22 @@ func TestPreflightRefusalIsARefusedError(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name     string
-		rr       *recRunner
+		rr       *runnertest.Fake
 		p        rbac.Probe
 		refusal  bool
 		contains []string
 		absent   string
 	}{
-		{"namespaced refusal", &recRunner{canI: "no"}, rbac.Probe{Verb: "create", Resource: "secrets"},
+		{"namespaced refusal", fakeFrom(replies{canI: "no"}), rbac.Probe{Verb: "create", Resource: "secrets"},
 			true, []string{`not allowed to create secrets in namespace "solace"`, "a role binding granting"}, "cluster role binding"},
-		{"reasoned refusal with kubectl's exit status", &recRunner{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}},
+		{"reasoned refusal with kubectl's exit status", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}),
 			rbac.Probe{Verb: "create", Resource: "secrets"}, true, []string{"not allowed to create secrets"}, "log in or select"},
-		{"cluster-scoped refusal", &recRunner{canI: "no"}, rbac.Probe{Verb: "delete", Resource: "namespaces"},
+		{"cluster-scoped refusal", fakeFrom(replies{canI: "no"}), rbac.Probe{Verb: "delete", Resource: "namespaces"},
 			true, []string{"not allowed to delete namespaces in the cluster", "a cluster role binding granting"}, ""},
-		{"cluster-wide question about a namespaced kind", &recRunner{canI: "no"},
+		{"cluster-wide question about a namespaced kind", fakeFrom(replies{canI: "no"}),
 			rbac.Probe{Verb: "list", Resource: brokerResource, AllNamespaces: true},
 			true, []string{"in the cluster", "a cluster role binding granting list"}, ""},
-		{"no answer at all", &recRunner{canIErr: errFake}, rbac.Probe{Verb: "create", Resource: "secrets"},
+		{"no answer at all", fakeFrom(replies{canIErr: errFake}), rbac.Probe{Verb: "create", Resource: "secrets"},
 			false, []string{"cannot check permission", "log in or select a working context first"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,15 +76,15 @@ func TestCanIAnswersWithoutFailing(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name              string
-		rr                *recRunner
+		rr                *runnertest.Fake
 		allowed, answered bool
 	}{
-		{"yes", &recRunner{}, true, true},
-		{"warned yes", &recRunner{canI: "Warning: a\nyes"}, true, true},
-		{"no", &recRunner{canI: "no"}, false, true},
-		{"reasoned no", &recRunner{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}, false, true},
-		{"error with no verdict", &recRunner{canIErr: errFake}, false, false},
-		{"unreadable", &recRunner{canI: "maybe"}, false, false},
+		{"yes", fakeFrom(replies{}), true, true},
+		{"warned yes", fakeFrom(replies{canI: "Warning: a\nyes"}), true, true},
+		{"no", fakeFrom(replies{canI: "no"}), false, true},
+		{"reasoned no", fakeFrom(replies{canI: "no - RBAC: access denied", canIErr: exitFailure{"exit status 1"}}), false, true},
+		{"error with no verdict", fakeFrom(replies{canIErr: errFake}), false, false},
+		{"unreadable", fakeFrom(replies{canI: "maybe"}), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewCluster(tc.rr, loadK8s(t), nil, nil)
@@ -94,8 +95,8 @@ func TestCanIAnswersWithoutFailing(t *testing.T) {
 			}
 			// It asks the same question Preflight asks, so the two cannot drift apart.
 			want := canIArgs(t, c, p)
-			if len(tc.rr.calls) != 1 || !eqArgs(tc.rr.calls[0].args, want) {
-				t.Errorf("calls = %+v, want exactly the probe %v", tc.rr.calls, want)
+			if len(tc.rr.Calls()) != 1 || !eqArgs(argsOf(tc.rr.Calls()[0]), want) {
+				t.Errorf("calls = %+v, want exactly the probe %v", tc.rr.Calls(), want)
 			}
 		})
 	}
@@ -135,7 +136,7 @@ func TestCanIUnderEchoStillHonoursTheClientsRefusal(t *testing.T) {
 // TestPreflightAcceptsAWarnedYes is the end-to-end of the above: a cluster that warns
 // and then permits must let the deploy proceed.
 func TestPreflightAcceptsAWarnedYes(t *testing.T) {
-	rr := &recRunner{canI: "Warning: resource 'pubsubpluseventbrokers' is not namespace scoped\nyes"}
+	rr := fakeFrom(replies{canI: "Warning: resource 'pubsubpluseventbrokers' is not namespace scoped\nyes"})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	if err := c.Preflight(context.Background(), "create", brokerResource); err != nil {
 		t.Fatalf("a warned `yes` must pass: %v", err)
@@ -146,7 +147,7 @@ func TestPreflightAcceptsAWarnedYes(t *testing.T) {
 // nor no -- a wrapper that swallowed stdout -- is refused rather than assumed
 // permitted. Proceeding would mean acting on a permission nobody confirmed.
 func TestPreflightRefusesAnUnreadableAnswer(t *testing.T) {
-	rr := &recRunner{canI: "maybe"}
+	rr := fakeFrom(replies{canI: "maybe"})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	err := c.Preflight(context.Background(), "create", brokerResource)
 	if err == nil {
@@ -237,15 +238,15 @@ func TestCanIArgsScopesByResourceKind(t *testing.T) {
 // so the grant a cluster admin is asked for is the exact one -- bind can be granted for a
 // single role through resourceNames.
 func TestPreflightNamesTheObjectOfANamedProbe(t *testing.T) {
-	rr := &recRunner{canI: "no"}
+	rr := fakeFrom(replies{canI: "no"})
 	c := NewCluster(rr, loadK8s(t), nil, nil)
 	err := c.PreflightAll(context.Background(), rbac.Probe{Verb: "bind", Resource: "clusterroles", Name: "some-role"})
 	if err == nil {
 		t.Fatal("a refused named probe must fail")
 	}
 	want := []string{"auth", "can-i", "bind", "clusterroles/some-role", "--all-namespaces"}
-	if len(rr.calls) != 1 || !eqArgs(rr.calls[0].args, want) {
-		t.Errorf("calls = %+v, want exactly the probe %v", rr.calls, want)
+	if len(rr.Calls()) != 1 || !eqArgs(argsOf(rr.Calls()[0]), want) {
+		t.Errorf("calls = %+v, want exactly the probe %v", rr.Calls(), want)
 	}
 	for _, w := range []string{"not allowed to bind clusterroles/some-role in the cluster",
 		"granting bind on clusterroles/some-role"} {

@@ -217,7 +217,8 @@ func watchInterval(a *App) (time.Duration, error) {
 // it. Writing the file here is the only fix, and it buys three smaller things too: the
 // file appears only if the render SUCCEEDED (a shell truncates it before the command even
 // runs), the secret-bearing Kubernetes stream stays out of terminal scrollback, and the
-// file is created 0600 rather than inheriting whatever the shell would have used.
+// file is replaced whole or not at all (a failed write leaves the previous one). Its mode
+// is the umask's, as a redirect's is.
 func addOutFlags(c *cobra.Command, app *App) {
 	c.Flags().StringVarP(&app.out, "out", "o", "", "write the artifact to this file instead of stdout")
 	// Meaningful only alongside --out, and accepted without it rather than refused: a

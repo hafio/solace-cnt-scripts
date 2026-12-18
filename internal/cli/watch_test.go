@@ -13,21 +13,10 @@ import (
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/hafio/go-deploy-utility/watch"
+	"github.com/hafio/go-deploy-utility/watch/watchtest"
 
 	"solace/internal/engine"
 )
-
-// stopAfter is a Sleep seam that records each interval it was asked to wait and ends the
-// watch on its nth call, so a test runs exactly n refreshes without waiting for any.
-func stopAfter(n int, got *[]time.Duration) func(context.Context, time.Duration) error {
-	return func(_ context.Context, d time.Duration) error {
-		*got = append(*got, d)
-		if len(*got) >= n {
-			return context.Canceled
-		}
-		return nil
-	}
-}
 
 // watchSection matches the timestamped section line an appended refresh opens with.
 var watchSection = regexp.MustCompile(`(?m)^=== \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} =+$`)
@@ -36,12 +25,12 @@ var watchSection = regexp.MustCompile(`(?m)^=== \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d
 // what it is watching and how often, then reruns the same report -- here twice, at the
 // --interval asked for.
 func TestWatchRedrawsInPlaceOnATerminal(t *testing.T) {
-	var slept []time.Duration
+	sleep, slept := watchtest.StopAfter(2, nil)
 	out, err := runRootWith(t, []string{"broker", "status", "--all", "--watch", "--interval", "1s",
 		"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
 		echoRunner(a)
 		a.Terminal = func() bool { return true }
-		a.Sleep = stopAfter(2, &slept)
+		a.Sleep = sleep
 	})
 	if err != nil {
 		t.Fatalf("err = %v, want nil: the watch ends cleanly", err)
@@ -55,8 +44,8 @@ func TestWatchRedrawsInPlaceOnATerminal(t *testing.T) {
 	if got := strings.Count(out, "+ docker ps"); got != 2 {
 		t.Errorf("the report ran %d times, want 2:\n%s", got, out)
 	}
-	if len(slept) != 2 || slept[0] != time.Second {
-		t.Errorf("slept %v, want two waits of 1s", slept)
+	if len(slept()) != 2 || slept()[0] != time.Second {
+		t.Errorf("slept %v, want two waits of 1s", slept())
 	}
 }
 
@@ -64,12 +53,12 @@ func TestWatchRedrawsInPlaceOnATerminal(t *testing.T) {
 // byte -- each report is appended under its own timestamped section line instead, so a log
 // of a watch stays plain text.
 func TestWatchAppendsWhenNotATerminal(t *testing.T) {
-	var slept []time.Duration
+	sleep, slept := watchtest.StopAfter(2, nil)
 	out, err := runRootWith(t, []string{"broker", "status", "--watch",
 		"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
 		echoRunner(a)
 		a.Terminal = func() bool { return false }
-		a.Sleep = stopAfter(2, &slept)
+		a.Sleep = sleep
 	})
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
@@ -80,8 +69,8 @@ func TestWatchAppendsWhenNotATerminal(t *testing.T) {
 	if got := len(watchSection.FindAllString(out, -1)); got != 2 {
 		t.Errorf("found %d timestamped section lines, want one per refresh (2):\n%s", got, out)
 	}
-	if len(slept) != 2 || slept[0] != watch.DefaultInterval {
-		t.Errorf("slept %v, want the 5s default each time", slept)
+	if len(slept()) != 2 || slept()[0] != watch.DefaultInterval {
+		t.Errorf("slept %v, want the 5s default each time", slept())
 	}
 }
 
@@ -89,12 +78,12 @@ func TestWatchAppendsWhenNotATerminal(t *testing.T) {
 // its own, so it asks `<runtime> info` first, once -- two refreshes, two checks, not one for
 // the whole watch and not one per call the refresh makes.
 func TestWatchChecksTheEngineOncePerRefresh(t *testing.T) {
-	var slept []time.Duration
+	sleep, _ := watchtest.StopAfter(2, nil)
 	out, err := runRootWith(t, []string{"broker", "status", "--detail", "--watch",
 		"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
 		echoRunner(a)
 		a.Terminal = func() bool { return false }
-		a.Sleep = stopAfter(2, &slept)
+		a.Sleep = sleep
 	})
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
@@ -109,7 +98,7 @@ func TestWatchChecksTheEngineOncePerRefresh(t *testing.T) {
 // outage come and go, not restart the watch by hand.
 func TestWatchKeepsGoingAfterAFailedRefresh(t *testing.T) {
 	ps := 0
-	rr := &opRunner{fail: func(c opCall) error {
+	rr := opFake(ops{fail: func(c opCall) error {
 		if len(c.args) > 0 && c.args[0] == "ps" {
 			ps++
 			if ps == 1 {
@@ -117,15 +106,15 @@ func TestWatchKeepsGoingAfterAFailedRefresh(t *testing.T) {
 			}
 		}
 		return nil
-	}}
-	var slept []time.Duration
+	}})
+	sleep, _ := watchtest.StopAfter(2, nil)
 	var err error
 	errOut := captureStderr(t, func() {
 		_, err = runRootWith(t, []string{"broker", "status", "--all", "--watch", "--interval", "2s",
 			"--platform", "docker", "--env", writeCtrStandaloneEnv(t)}, func(a *App) {
 			a.NewRunner = func(*App) runner.Runner { return rr }
 			a.Terminal = func() bool { return false }
-			a.Sleep = stopAfter(2, &slept)
+			a.Sleep = sleep
 		})
 	})
 	if err != nil {
@@ -171,8 +160,8 @@ func TestWatchDrawsTheRefreshAsOneFrame(t *testing.T) {
 	fake := &runnertest.Fake{Script: runnertest.Seq(
 		runnertest.Reply{Stdout: "child stdout\n", Stderr: "child stderr\n"},
 	)}
-	var slept []time.Duration
-	a := &App{Runner: fake, Terminal: func() bool { return true }, Sleep: stopAfter(1, &slept)}
+	sleep, _ := watchtest.StopAfter(1, nil)
+	a := &App{Runner: fake, Terminal: func() bool { return true }, Sleep: sleep}
 	var err error
 	var out string
 	errOut := captureStderr(t, func() {
@@ -301,12 +290,12 @@ func TestStatusWithoutWatchRunsOnce(t *testing.T) {
 // TestOperatorStatusWatches: the operator report watches the same way, its header naming
 // --detail when that widens it.
 func TestOperatorStatusWatches(t *testing.T) {
-	var slept []time.Duration
+	sleep, slept := watchtest.StopAfter(1, nil)
 	out, err := runRootWith(t, append(withEnv("operator", "status", "--detail", "--watch", "--interval", "3s"),
 		"--platform", "kubernetes"), func(a *App) {
 		echoRunner(a)
 		a.Terminal = func() bool { return true }
-		a.Sleep = stopAfter(1, &slept)
+		a.Sleep = sleep
 	})
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
@@ -314,7 +303,7 @@ func TestOperatorStatusWatches(t *testing.T) {
 	if !strings.Contains(out, "Every 3s: solace-util operator status --detail") {
 		t.Errorf("stdout = %q, want the header naming the watched command", out)
 	}
-	if len(slept) != 1 || slept[0] != 3*time.Second {
-		t.Errorf("slept %v, want one wait of 3s", slept)
+	if len(slept()) != 1 || slept()[0] != 3*time.Second {
+		t.Errorf("slept %v, want one wait of 3s", slept())
 	}
 }

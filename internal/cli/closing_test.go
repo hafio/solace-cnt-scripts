@@ -49,7 +49,7 @@ func TestACommandThatChangesSomethingEndsWithOneClosingLine(t *testing.T) {
 	_, err = runRootWith(t, []string{"broker", "start", "--env", writeCtrStandaloneEnv(t), "--platform", "docker"},
 		func(a *App) {
 			a.NewRunner = func(*App) runner.Runner {
-				return runFailRunner{Echo: runner.Echo{W: io.Discard}, err: errors.New("daemon is down")}
+				return runFails(errors.New("daemon is down"))
 			}
 		})
 	if err == nil || !strings.HasPrefix(err.Error(), "start docker: ") || !strings.Contains(err.Error(), "daemon is down") {
