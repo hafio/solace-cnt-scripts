@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1083,6 +1085,30 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			t.Errorf("the rest of the operator install must still be removed:\n%s", rr.Dump())
 		}
 	})
+	t.Run("a bundle delete that reaches its bound fails the remove and says it goes on", func(t *testing.T) {
+		a, rr := setup(t, false)
+		opsK8sAnswer("y\n")(a)
+		under := rr.Script
+		rr.Script = func(n int, c runnertest.Call) runnertest.Reply {
+			if viaRunInput(c) && c.Has("delete") {
+				return runnertest.Reply{Err: fmt.Errorf("kubectl: %w", context.DeadlineExceeded)}
+			}
+			return under(n, c)
+		}
+		_, errOut, err := opsK8sRun(t, func() error { return opK8sOperatorRemove(a) })
+		if !errors.Is(err, runner.ErrTimedOut) {
+			t.Fatalf("opK8sOperatorRemove err = %v, want the run-out bound carried through", err)
+		}
+		for _, want := range []string{"[fail] the deletion was asked for and goes on in the cluster",
+			"> run remove again to see whether it has finished"} {
+			if !strings.Contains(errOut, want) {
+				t.Errorf("stderr = %q, want it to say %q", errOut, want)
+			}
+		}
+		if crdsDeleted(rr) {
+			t.Errorf("nothing is deleted after the delete that reached its bound:\n%s", rr.Dump())
+		}
+	})
 	t.Run("--delete-crd with an unreadable broker listing still refuses", func(t *testing.T) {
 		a, rr := setup(t, true)
 		a.deleteLayer = true
@@ -1098,6 +1124,102 @@ func TestOpsK8sOperatorRemoveNeverDeletesCRDsOverLiveBrokers(t *testing.T) {
 			t.Errorf("stderr = %q, want the failed pre-check said rather than swallowed", errOut)
 		}
 	})
+}
+
+// TestOpsK8sRemoveBrokerStopsWhenADeleteReachesItsBound: a delete kubectl gave up waiting for
+// (runner.ErrTimedOut) was asked for and goes on in the cluster. `broker remove` says so, with
+// the way on (run remove again), keeps the namespace with a warning and fails, and deletes
+// nothing after it: not the next PVC, not the Secrets, and the namespace is not even listed.
+func TestOpsK8sRemoveBrokerStopsWhenADeleteReachesItsBound(t *testing.T) {
+	bound := fmt.Errorf("kubectl: %w", context.DeadlineExceeded)
+	for _, tc := range []struct {
+		name       string
+		redundancy string
+		nth        int // the real delete that reaches its bound: the CR is 1, then the PVCs, then the Secrets
+		deletes    int // the deletes issued, the one that reached its bound included
+	}{
+		{"the broker resource", "false", 1, 1},
+		{"the first PVC of three", "true", 2, 2},
+		{"a Secret", "false", 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nth := 0
+			rr := opFake(ops{fail: func(c runnertest.Call) error {
+				if opCanI(c) || !c.Has("delete") {
+					return nil
+				}
+				if nth++; nth == tc.nth {
+					return bound
+				}
+				return nil
+			}})
+			a := &App{Cfg: writeK8sDeployAllEnv(t, tc.redundancy), Platform: config.K8s, Runner: rr, noPrompt: true,
+				deleteLayer: true}
+			_, errOut, err := opsK8sRun(t, func() error { return opK8sRemoveBroker(a) })
+			if !errors.Is(err, runner.ErrTimedOut) {
+				t.Fatalf("opK8sRemoveBroker err = %v, want the run-out bound carried through", err)
+			}
+			for _, want := range []string{"[fail] the deletion was asked for and goes on in the cluster: " +
+				"kubectl stopped waiting after 300s",
+				"> run remove again to see whether it has finished",
+				`[warn] namespace "solace" kept: a delete was still in progress`} {
+				if !strings.Contains(errOut, want) {
+					t.Errorf("stderr = %q, want it to say %q", errOut, want)
+				}
+			}
+			deletes := 0
+			for _, c := range rr.Calls() {
+				if !opCanI(c) && c.Has("delete") {
+					deletes++
+				}
+				if c.Has("go-template=") {
+					t.Errorf("the namespace was inspected after a delete reached its bound:\n%s", rr.Dump())
+				}
+			}
+			if deletes != tc.deletes {
+				t.Errorf("issued %d delete(s), want %d: nothing may follow the one that reached its bound:\n%s",
+					deletes, tc.deletes, rr.Dump())
+			}
+		})
+	}
+}
+
+// TestOpsK8sRemoveNamespaceDeleteReachesItsBound: the namespace delete the gate ends with is
+// bounded too. It is the one failure of the gate that fails the remove, since the deletion goes
+// on in the cluster; a delete that fails otherwise is still only a warning.
+func TestOpsK8sRemoveNamespaceDeleteReachesItsBound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{"the bound ran out", fmt.Errorf("kubectl: %w", context.DeadlineExceeded), true},
+		{"any other failure", errors.New("injected namespace delete failure"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := opFake(ops{
+				fail: func(c runnertest.Call) error {
+					if len(c.Args()) > 1 && c.Args()[0] == "delete" && c.Args()[1] == "namespace" {
+						return tc.err
+					}
+					return nil
+				},
+				output: func(c runnertest.Call) []byte { return opNsRead(c, opNsList()) },
+			})
+			a := &App{Cfg: writeK8sDeployAllEnv(t, "false"), Platform: config.K8s, Runner: rr, noPrompt: true, delNS: true}
+			var err error
+			_, errOut, _ := opsK8sRun(t, func() error { err = removeNamespaceIfEmpty(a, k8sCluster(a)); return nil })
+			if tc.wantErr {
+				if !errors.Is(err, runner.ErrTimedOut) || !strings.Contains(errOut, "[fail] the deletion was asked for") {
+					t.Errorf("err = %v, stderr = %q, want the run-out bound said and returned", err, errOut)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(errOut, "could not delete it") {
+				t.Errorf("err = %v, stderr = %q, want only a warning", err, errOut)
+			}
+		})
+	}
 }
 
 // TestOpsK8sRemoveBrokerStopsWhenASecretWillNotDelete: `broker remove` deletes the CR, then

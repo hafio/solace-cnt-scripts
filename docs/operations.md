@@ -11,8 +11,7 @@
 Running a broker after the [quick start](../README.md#quick-start): what each phase does,
 what re-deploying and removing actually change, and how to upgrade. For the complete command
 surface see [commands.md](commands.md); for the env file see
-[configuration.md](configuration.md), and for moving a file from an earlier release
-[migration.md](migration.md).
+[configuration.md](configuration.md).
 
 **Which commands read the whole env file.** Only `validate`, `deploy` and `generate` (under
 `broker` and `operator`, and `validate` at the top level) load and check the whole file. Every
@@ -21,6 +20,7 @@ keys it uses: on Kubernetes a broker command needs `kubernetes.name` and `kubern
 an operator command neither. See
 [How the file is loaded](configuration.md#how-the-file-is-loaded).
 
+- [Output](#output)
 - [Exit codes](#exit-codes)
 - [The preflight](#the-preflight)
 - [Permissions](#permissions)
@@ -29,11 +29,47 @@ an operator command neither. See
 - [Post-deployment configuration order](#post-deployment-configuration-order)
 - [Docker and Podman mechanics](#docker-and-podman-mechanics)
 - [Rendering without applying](#rendering-without-applying)
+- [Converting a bash env file](#converting-a-bash-env-file)
 - [Removing a broker: what stays, what goes](#removing-a-broker-what-stays-what-goes)
 - [Exporting and importing configuration](#exporting-and-importing-configuration)
 - [Data replication](#data-replication)
 - [Upgrading a running broker](#upgrading-a-running-broker)
 - [Troubleshooting](#troubleshooting)
+
+## Output
+
+Every message starts with a tag in lower case, in a fixed column: `[ ok ]` a check passed or a
+step worked, `[warn]` something is wrong and the command goes on, `[fail]` it failed, `[info]`
+a fact, `[skip]` something was not checked. A step in progress is marked `::`, and a message
+that runs over more lines starts each further line with `>`:
+
+```
+[ ok ] podman 5.2.1, rootless
+[warn] tls.stores.client: the certificate expires in 20 days
+[fail] deploy podman: the image could not be pulled.
+     > log in to the registry:
+     > podman login registry.example.com
+    :: pulling the image
+```
+
+Steps, notes and errors go to stderr; the rows of a report, a rendered artifact and a summary
+go to stdout.
+
+**A command that changes something ends with one closing line**: `[ ok ] deploy podman` when it
+worked, and `[fail] deploy podman: <reason>` when it did not, which is also the exit status 1 or
+2 (see [Exit codes](#exit-codes)). A command that checks or reports (`validate`,
+`operator validate`, `status`, `operator status`, `broker copy`; `import-config` ends with its
+own summary) ends with a summary instead, one line of dashes and one line with every tally:
+
+```
+--- summary ------------------------------------------------
+[fail] validate: 2 ok, 0 warn, 1 skip, 1 fail
+```
+
+A `[fail]` row makes the summary `[fail]` and the command exit 1; rows that are only `[warn]` or
+`[skip]` leave it `[ ok ]` and the exit 0. A command whose stdout is the artifact (`generate`,
+`examples`, `convert`, `export-config`) prints no closing line unless `-o` sends the artifact to
+a file; `logs`, `cli` and `shell` print none, because their output is the whole of the command.
 
 ## Exit codes
 
@@ -52,17 +88,21 @@ An env file that cannot be found, cannot be parsed, fails validation, declares n
 section or declares several without `--platform` is therefore **2**, not 1 -- you chose that
 file, and no amount of waiting fixes it. So is a command or flag that does not apply to the
 platform the file selected, a bad `--pod`/`--platform`/`--since` value, a flag that no
-command takes (such as the removed `--allow-command`), a `podman.rootful`
+command takes, a `podman.rootful`
 that disagrees with the account you ran as -- `rootful: true` without root, or root without it --
 a `cli-script`/`shell-script` argument that is a path, or names no file in
 `broker.cliScriptsDir`, and a `--interval` that is not a duration, is below 1s or above 1h, or comes
 without `--watch`.
 
-**One documented exception:** a mistyped *top-level* command exits **1**, not 2
-(`solace-util depoy broker`). Cobra produces that error before this tool can classify it,
-and the available fix is worse than the gap -- it would make a mistyped command print help
-and exit **0**. A mistyped *sub*-command (`remove bogus`, `broker logs bogus`) is 2 as
-expected.
+A mistyped command at any depth (`solace-util depoy broker`, `remove bogus`), no command
+at all, a bare noun (`broker`), an unknown help topic (`help bogus`), `auto-complete` with no
+shell, and extra words where a command takes none are 2 as well.
+
+A question answered **no** is not a failure: the command prints `[info] cancelled; nothing was
+changed` and exits 0. `broker cli` and `broker shell` with no terminal exit 1, naming `broker
+perform cli-script` and `shell-script` as the way to run one command. `broker logs --follow`
+and `operator logs --follow` end with 0 on Ctrl-C. `status` and every list of checks exit 1 when
+a row is `[fail]` and 0 with only `[warn]` and `[skip]` rows.
 
 **`cli` and `shell` pass their session's status through.** These two hand your terminal to
 a session inside the broker, so the exit status of whatever you ran last in there becomes
@@ -386,7 +426,7 @@ half of a DR pair, and it is run at both sites -- see
 Steps 3, 4 and 5 can be undone from here: `broker configure domain-certs --remove`,
 `broker configure server-certs --remove`, `broker configure product-keys --remove`, and
 `--enable` on either hardening step -- `no ssl server-certificate` and `no product-key
-<key>` are confirmed CLI forms, so both removals now run for real instead of refusing.
+<key>` are confirmed CLI forms, so both removals run them.
 
 Each step's own scope and failure mode is worth knowing. `server-certs` is a **hot-swap and
 never restarts the broker**: it first updates the stored copy -- the TLS Secret on
@@ -396,14 +436,14 @@ which is what the running broker serves. It acts on every node in the redundancy
 Kubernetes (`--pod` narrows), and on this host's container on docker/podman, so an HA
 container group runs it on each host. Docker keeps no secret store: its container holds the
 certificate it was created with until `broker deploy` recreates it, which that deploy offers
-because the deploy digest no longer matches. If
+because the deploy digest does not match. If
 the env file names a Secret it supplies no certificate files for, that Secret is assumed
 managed elsewhere (kubectl, cert-manager) and the command refuses rather than guessing, and
 with a TLS Secret in play -- named in `kubernetes.secrets.tls.existing`, or derived as
 `<kubernetes.name>-tls` from `tls.cert`/`tls.certKey` -- `--remove` refuses too, since the
 operator would put the certificate straight back; clear those keys and redeploy instead.
 If this env file built that Secret, delete it by hand after the redeploy: once the files are
-gone the env file no longer owns it, so `broker remove` will not. `domain-certs` with neither `dirs` nor
+gone the env file does not own it, so `broker remove` will not. `domain-certs` with neither `dirs` nor
 `files` configured is a logged no-op, not an error; a configured `dirs` entry that cannot be
 read (missing, or unreadable) IS an error, before anything is uploaded -- it is not skipped.
 Every directory is walked one level deep (no subdirectories) for its matching files
@@ -441,11 +481,9 @@ what makes scanning the tail sound. The error names the keyword it found and nev
 line, since a CLI transcript can carry passwords; read the printed output for the
 detail.
 
-**This is a breaking change for automation**: a CI job that runs a `broker configure`
-step or `broker perform cli-script <file>` and gates on the exit code -- and passed
-before -- can start failing, because a rejected line is now caught instead of silently
-accepted, and less of the script runs after one. Check any pipeline that runs these
-commands before relying on the new exit code.
+**A rejected line fails the command.** A CI job that runs a `broker configure` step or
+`broker perform cli-script <file>` and gates on the exit code sees a non-zero exit when the
+broker refuses a line, and less of the script runs after one.
 
 A few of the other `broker perform` steps have their own operational details. `assert-leader`
 in HA reads `show redundancy` ONCE on the node it acts on, and asserts the config-sync leader
@@ -454,8 +492,7 @@ node's -- only if the node reports Local Active. Otherwise it fails at once, pri
 read, and says how to put activity right: on a primary, wait if the group is still forming,
 or run `redundancy revert-activity` in the backup's CLI; on a standby backup, run it on the
 node that holds activity instead. It never moves activity, never waits and
-never reaches the mate, so it needs no SEMP and no `redundancy.backup.addr`; this is a change
-from earlier releases, which reverted the backup first and waited for the primary. On
+never reaches the mate, so it needs no SEMP and no `redundancy.backup.addr`. On
 Kubernetes it always acts on the primary pod and asks nothing, so `--pod` is refused there
 and `--no-prompt` is accepted and ignored. On docker/podman it acts on this host's broker,
 with the role detected as for `broker deploy`: a host that is -- or, despite `--pod`, looks
@@ -486,7 +523,7 @@ gather-diagnostics, so a run whose output reports no saved bundle warns for that
 instead of passing in silence. A reported bundle path that is not `logs/<file>`, or a host
 name that is not a plain name, is refused rather than used in a local file name or an
 in-broker `rm -rf`. Whatever an earlier failed run left -- the staging directory, the
-archive, or an older version's `cli-out` and zip -- is cleared before the new output is
+archive, or a previous run's `cli-out` and zip -- is cleared before the new output is
 archived. `--pod` narrows collection to one node. `cli-script` and `shell-script` take the script's bare file name and
 read it from `broker.cliScriptsDir` only -- the current directory is never searched, so
 `setup.cli` and `./setup.cli` cannot mean two different files. Any path is refused, even one
@@ -504,7 +541,7 @@ operator on Kubernetes -- so `su` and `sudo` fail there; see
 
 ### Extra CLI users differ by platform
 
-`semp.additionalUsers` reaches the broker on every platform now, declaratively -- the
+`semp.additionalUsers` reaches the broker on every platform, declaratively -- the
 users exist from its first boot, with nothing to run afterwards. What differs is how the
 password gets there:
 
@@ -540,14 +577,8 @@ Two consequences worth knowing:
 The broker reads these settings at boot, so changing a password takes effect when the pod
 next restarts.
 
-That left the CLI, which brought two problems the replacement has to solve:
-
-- **It was not re-runnable.** The broker's `create username` fails if the user exists, and
-  that was reported rather than reconciled -- re-setting a password an operator rotated on
-  the broker would be worse.
-- **The password charset was restricted.** The value went onto a CLI line, and the broker
-  rejects ``:()";'<>,`\*&|`` inside it. That constraint still applies on docker and podman
-  only through the file they write, so those platforms accept the full charset.
+Docker and podman write the password to a file, so they accept the full charset; the broker's
+CLI rejects ``:()";'<>,`\*&|`` inside a password typed on a CLI line.
 
 ## Docker and Podman mechanics
 
@@ -555,8 +586,8 @@ The `docker` and `podman` halves of the command tree share one implementation fo
 **host-local** broker: one container per host, driven over `<runtime> exec`/`cp` (no
 operator, no cluster). Only the deploy artifact differs -- Docker renders a compose file
 and feeds it to `docker compose` on stdin (`-f -`, with `--project-directory` set to the env
-file's directory), so **no compose file is written to disk** -- and a compose file left by an
-earlier build is no longer read and may be deleted; Podman writes a systemd **quadlet**
+file's directory), so **no compose file is written to disk** -- and a compose file left on
+disk is not read and may be deleted; Podman writes a systemd **quadlet**
 `.container` unit.
 (Docker always deploys through compose -- there is no `docker.mode` key to choose a mode
 with. A bare `docker run` cannot recreate an existing container, so re-deploying after an
@@ -565,23 +596,26 @@ carrying a `docker.mode` key fails strict decoding as an unknown field.)
 
 On a fresh host, `broker deploy` also creates and takes ownership of the data directory,
 confirms the redundancy hostnames resolve, and logs in to the configured registry, before
-creating the engine secrets and writing and starting the artifact.
+creating the engine secrets and writing and starting the artifact. That preparation comes
+after the question. The order is the engine check, what only reads, the comparison with what is
+deployed, the question about a running broker whose artifact or secrets changed, and only then
+the preparation and the writes, so a "no", or no terminal, leaves the host as it was: no
+directory made, no limit raised, no login made.
 
 **The compose project name is declared, not derived.** The generated compose file carries a
-top-level `name:`. It is `docker.projectName` (default `solace-event-brokers`); an earlier
-build derived it from `docker.name`, lowercased with anything outside `[a-z0-9_-]` folded to
-`-`, so **a host deployed under the old name needs the old project taken down first** -- see
-[migration.md](migration.md#before-you-start-take-the-old-compose-project-down). Without it,
+top-level `name:`. It is `docker.projectName` (default `solace-event-brokers`). Without it,
 compose names the project after the *directory* the file happens to sit in, so generating the
 artifact somewhere else -- or renaming that directory -- silently starts a new project and
 leaves the old containers, network and
-volumes as orphans `docker compose down` can no longer find. Declaring it in the file (rather
-than passing `docker compose -p`) also keeps it visible in `broker generate`, and leaves
-`COMPOSE_PROJECT_NAME` working as an override: compose's own precedence puts that environment
-variable above a file's `name:`. With the file on stdin there is no directory to derive a
-name from either. Export it before `broker deploy` if you need a specific
-project name -- for instance to adopt containers an earlier deployment created under the
-directory-derived name.
+volumes as orphans `docker compose down` cannot find. Declaring it in the file also keeps it visible in
+`broker generate`, and the `docker compose up` and `down` calls this tool makes pass it as `-p`. With
+the file on stdin there is no directory to derive a name from either. To use a specific
+project name, set `docker.projectName`.
+
+**`broker stop` and the restart policy.** On docker, with `docker.restart` at `always` (the
+default), the stopped container starts again when the docker daemon or the host restarts. On
+podman the stopped unit stays stopped until the next boot, when systemd starts it again; a
+rootless unit starts when the user's manager starts, which with linger is at boot.
 
 **`broker status` reports health and restarts.** (On Kubernetes the same command instead
 reports the operator's CR conditions, then pods, Services and StatefulSets -- read by name,
@@ -597,9 +631,18 @@ before it reaches the terminal. It is deliberately narrowed to NAMES, IMAGE and 
 engine's default PORTS column spends most of a terminal line listing both host bindings of
 each one, wrapping every other column into illegibility on the one report whose job is to
 answer "is it up". The ports are in the env file that chose them and in the artifact
-`broker generate` prints. Docker no longer runs `compose ps` first either -- it listed the
-same single container, carried the same ports, and compose's own `--format` takes only
-`table` or `json`, so it could not be narrowed the way the engine's `ps` can.
+`broker generate` prints. Docker does not run `compose ps` first: it would list the
+same single container, carry the same ports, and compose's own `--format` takes only
+`table` or `json`, so it cannot be narrowed the way the engine's `ps` can.
+
+**The rows are judged.** In the listing and in the state block, a container that is up and
+healthy is `[ ok ]`; one that is up but unhealthy, `exited`, `dead` or `restarting` is
+`[fail]`; one that is starting, `created` or `paused` is `[warn]`. A running container that has
+restarted is `[warn]` on its restart count, and a count that could not be read is not tagged.
+On Kubernetes the waiting reason of every container and init container is read, so a crash
+loop or an image that cannot be pulled is `[fail]`, a pod still being created is `[warn]`, and a
+deployed broker with no pods is `[fail]`. A `[fail]` row makes `status` exit 1 (see
+[Exit codes](#exit-codes)).
 
 After that line it prints a
 decoded block: name, image, state, health, restart count, and every path mounted in. Two
@@ -639,6 +682,8 @@ and the interval bounds are the shared `watch` package's, the same one `solmq-co
 An interval above `1h` is refused as a usage error: a report refreshed less often than hourly
 is better run by hand or by a scheduler.
 
+`--tail <count>` prints only the last `count` lines and `--tail 0` only what is logged from
+then on; leave it out for every line. Anything but a whole number is a usage error (exit 2).
 `broker logs --previous` is Kubernetes only, because a container engine keeps no prior-run
 log to read; `--since` is re-serialised through Go's duration parser before it reaches
 argv, so e.g. `90m` becomes `1h30m0s` in the command a `-v` trace shows -- expected, not an
@@ -789,20 +834,18 @@ ownership from the host side instead (`podman unshare chown` on rootless), or ad
 `--privileged` to that one `exec`. The settings do not change who the broker runs as, on a
 rootful engine or a rootless one.
 
-The first `broker deploy` after upgrading to a build that emits these lines finds a changed
-artifact, so a running broker needs a restart to pick them up. It is asked for, as with any
-changed artifact -- see [Re-deploying is safe and explicit](#re-deploying-is-safe-and-explicit).
+A change to these lines is a changed artifact, so a running broker needs a restart to pick it
+up. It is asked for, as with any changed artifact -- see
+[Re-deploying is safe and explicit](#re-deploying-is-safe-and-explicit).
 
-**Networking moves in the same upgrade.** Earlier builds defaulted
-`<docker|podman>.network.mode` to `host`, and gave `mode: bridge` with no `ports` the 17
-Kubernetes default ports. Now an env file with no `network` block gets the engine's default
-network (the project network on docker, `private` on podman), and
-`network.ports` is never defaulted, so nothing is published: approving that restart takes a
-host-networked broker off the network -- clients cannot connect, and an HA group cannot
-re-form -- and declining it still leaves the new artifact in place for the next restart to
-pick up. Before approving, keep the old behaviour with `<docker|podman>.network.mode: host`,
-or list in `network.ports` what must stay reachable: SMF (55555), SEMP (8080, or 1943 with
-TLS) and, on an HA member, the redundancy ports 8300-8302 and 8741.
+**Networking.** An env file with no `network` block gets the engine's default network (the
+project network on docker, `private` on podman), and `network.ports` is never defaulted, so
+nothing is published. A restart that applies such a change takes a host-networked broker off
+the network -- clients cannot connect, and an HA group cannot re-form -- and declining it
+still leaves the new artifact in place for the next restart to pick up. To keep the host's
+network, set `<docker|podman>.network.mode: host`, or list in `network.ports` what must stay
+reachable: SMF (55555), SEMP (8080, or 1943 with TLS) and, on an HA member, the redundancy
+ports 8300-8302 and 8741.
 
 ### Rootless podman prerequisites
 
@@ -984,9 +1027,8 @@ What is compared, and how the platform acts on it:
   `compose up -d` and leaves the decision to compose. The digest is also how it *predicts* the
   recreate: before `up`, it asks the engine whether the broker is running (a `ps` that cannot
   answer aborts the deploy naming the container, never a guess), and if so reads the running
-  container's label with `container inspect`. A different label, no label (a container an
-  earlier build created) or an inspect that fails counts as changed, and you are asked first.
-- **Podman.** The unit rendered now is compared with the file on disk (a missing file is a
+  container's label with `container inspect`. A different label, no label or an inspect that fails counts as changed, and you are asked first.
+- **Podman.** The unit rendered for this deploy is compared with the file on disk (a missing file is a
   change), and each secret's stored value with the configured one, read back from the store
   (`podman secret inspect --showsecret`, podman 4.7 and later; on an older podman, or when the
   version cannot be read, every secret counts as changed and nothing is read back). Only what
@@ -1007,7 +1049,7 @@ The outcomes:
   and no `--no-prompt` the deploy **fails with exit 1**, naming `--no-prompt`, **before it
   changes anything**; a reply of `n` is a decision, not a failure: the deploy prints that
   nothing was changed and exits 0. A rotated password or a renewed server certificate is such a
-  change -- `--restart` is no longer the only way to apply one. It is deliberately a decision
+  change. It is deliberately a decision
   of its own: dropping messaging traffic is not something a script should do by accident.
 - **Broker not running** -- nothing to protect, so nothing is asked. Docker runs `compose up
   -d` without `--force-recreate`: compose starts an unchanged container and, because the
@@ -1087,7 +1129,7 @@ builds (a label value stops at 63 characters; the digest is 64). On every platfo
 certificate digest covers the `tls.cas` chain too, so a renewed CA is noticed like a renewed
 certificate. The rule is the same everywhere, and since the name is derived the comparison
 decides alone: a **matching** one leaves the secret as it is; a **different or missing** one
-(a host or cluster an earlier build deployed) means it is applied and, **if the broker is
+means it is applied and, **if the broker is
 running**, you are asked before it restarts -- `--restart` or `--no-prompt` answers, and a
 non-interactive run without either fails before it changes anything on docker and podman
 (Kubernetes leaves it running and says how to finish). A broker that is not running is
@@ -1099,15 +1141,11 @@ operator may already be rolling the pods with the new Secret mounted, and declin
 the right answer. `broker configure server-certs` is the way to apply a renewed certificate
 with no restart at all.
 
-Earlier builds wrote podman's bundle to `<podman.baseDir>/<container.name>-tls-servercertificate.pem`
-instead, `0600` and owned by container root, which the default non-root broker could not
-read. `podman.baseDir` is no longer a key and nothing deletes that file any more: a host that
-still holds one has the private key on disk, so delete it by hand.
+A file named `<name>-tls-servercertificate.pem` left on a host holds the server's private key.
+solace-util does not read it and does not delete it: delete it by hand.
 
-**Nothing prints the secret values on a container platform any more.** There used to be a
-renderer that emitted `podman secret create` commands and `export` lines for running compose
-by hand; it went with the `generate secrets` sub-tree, because the only thing it could print
-WAS the values and `broker deploy` creates them itself -- podman through its secret store,
+**Nothing prints the secret values on a container platform.** `broker deploy` creates them
+itself -- podman through its secret store,
 docker by passing them to the compose child's environment. If you run `docker compose up`
 by hand against the generated file, you must export the variables it names yourself; unset,
 compose refuses.
@@ -1125,7 +1163,7 @@ the unit it is about to write and the IDs the podman store holds now. Any differ
 failure to read either side, counts as changed and reloads systemd, so a deploy that stopped
 after writing the unit and before the container restarted is finished by the next one.
 
-**A secret the env file no longer names stays.** Deploy and remove act only on the secret
+**A secret the env file does not name stays.** Deploy and remove act only on the secret
 names the current env file derives; nothing an earlier file made is looked for. The exception
 is podman `remove`, which reads the deployed quadlet unit before deleting it and removes the
 secrets its `Secret=` lines name that carry this deployment's secret-name prefix (a dropped
@@ -1154,7 +1192,7 @@ See a bare `solace-util examples`, or the same text at [env/sample.yaml](../env/
 apply before it touches a cluster or a host. There is no `--dry-run` and no per-command
 render flag. It prints to stdout and changes nothing: it runs no external command at all,
 which is what makes it the safe way to inspect an env file you did not write (see
-[The command fields are executable content](configuration.md#the-command-fields-are-executable-content)).
+[The client keys are executable content](configuration.md#the-client-keys-are-executable-content)).
 On podman it is also the one command that does not check `podman.rootful` against your
 account, for the same reason -- a rootless file renders under `sudo` and a rootful one
 renders on a laptop, so what you read is the artifact the file describes:
@@ -1207,8 +1245,7 @@ output is safe to review, diff and share.
 **On Kubernetes the opposite is true, and there is only one command.** A Secret manifest IS
 the artifact, so `broker generate` and `operator generate` carry the admin password, the
 pre-shared key, the TLS private key and the registry credential in base64. There is no
-secret-free variant to reach for -- the `generate secrets` sub-tree was removed precisely
-because splitting the stream in two made the ordering the operator's problem. Treat that
+secret-free variant to reach for. Treat that
 output exactly like the env file it came from.
 
 `operator deploy` issues up to three applies when registry credentials are configured
@@ -1243,14 +1280,37 @@ reference, or the one
 it generates ([The admin Secret](configuration.md#the-admin-secret)) -- so the only data keys
 that matter are `username_admin_password` and `username_monitor_password`.
 
+## Converting a bash env file
+
+`solace-util convert` turns a bash env file (the shell file the bash deployment scripts source through `000-env.sh`) into the YAML this tool reads:
+
+```
+solace-util convert bash/env/prod -o prod.yaml                 # kubernetes flavour
+solace-util convert bash/docker-podman/env/prod -o prod.yaml   # docker/podman flavour
+solace-util validate -e prod.yaml
+```
+
+It names every variable it cannot carry over on stderr, never drops one silently, and writes only
+what the file set. The mappings for `KUBE`, `CONTAINER_RUNTIME` and the Secret names, and what
+is left out, are in
+[configuration.md](configuration.md#converting-a-bash-env-file-solace-util-convert). A
+Secret the bash file names with the password behind it is written as material (`semp.adminPass`)
+with a warning that the Secret stays behind in the cluster: this tool builds its own under the
+derived name, and the one it left is yours to delete when nothing uses it.
+
+`convert` re-reads and validates what it wrote, and says so when the result will not load. Check
+the result yourself with `validate`: it reads the whole file; the shared check prints every problem at once, one per line, each with
+the key's full path and never its value, and this tool's own rules then report the first
+failure. Fix and run it again. Every other command
+needs only the keys it uses, so a file with fewer keys can run `broker status`.
+
 ## Removing a broker: what stays, what goes
 
 There is one removal per noun: **`broker remove`** and **`operator remove`**. Each keeps the
 layer that is expensive or impossible to get back **by default** -- the broker's persistent
 data (Kubernetes PVCs, or the container's data directory), and the operator's CRDs.
 
-`broker remove` also owns what used to be separate `remove secrets` and `remove namespace`
-commands: it deletes the broker resource, then this deployment's secrets, then considers the
+`broker remove` deletes the broker resource, then this deployment's secrets, then considers the
 namespace. `operator remove` never removes the operator's own namespace, and prints the
 `kubectl delete namespace` line to finish by hand, so the outcome is stated rather than
 inferred. The operator's image-pull secret is removed either way.
@@ -1331,9 +1391,10 @@ An occupied namespace is **listed and kept, on every path, both flags included**
 namespace takes everything in it, including objects another team put there, and this tool
 may not have created it in the first place.
 
-The gate is the one `solmq-conn-util` runs, and it **never fails the removal**: by the time it
-runs the broker, its data (if asked) and its Secrets are already gone, so every way out short
-of a confirmed delete keeps the namespace with a warning and the command still succeeds. It
+The gate is the one `solmq-conn-util` runs, and it **does not fail the removal** except for a
+delete that runs out its bound (see [A delete is bounded](#a-delete-is-bounded)): by the time it
+runs the broker, its data (if asked) and its Secrets are already gone, so every other way out
+short of a confirmed delete keeps the namespace with a warning and the command still succeeds. It
 runs in this order, stopping at the first step that does not pass:
 
 1. The four Kubernetes system namespaces -- `default`, `kube-system`, `kube-public`,
@@ -1386,8 +1447,8 @@ merely stays.
 
 **Docker and Podman have their own teardown wrinkles**, on top of the `--delete-data` layer.
 The sequence is: stop the container and remove it (Docker: `compose down`, fed the file
-rendered now on stdin, so there is no compose file to find or leave behind; a compose file an
-earlier build wrote is not read and may be deleted), remove the quadlet unit on podman, remove
+rendered for this run on stdin, so there is no compose file to find or leave behind; a compose
+file on disk is not read and may be deleted), remove the quadlet unit on podman, remove
 the engine secrets, then ask about the data directory -- whose CONTENTS are what
 `--delete-data` removes; the directory stays. `compose down` needs every secret *defined* but
 never reads one, so it gets placeholders and a certificate that has since moved cannot block a
@@ -1399,6 +1460,17 @@ teardown.
   server certificate, `<name>-tls-servercertificate`: failing to remove that one
   is **fatal** (after every other secret has been attempted), because leaving a private key
   on the host is the worst outcome available.
+- **A removal can be repeated.** What is already gone is a success: one `[info]` line says so
+  for each thing, then `[ ok ]` closes the command and it exits 0. On podman, systemd is asked
+  whether it knows the unit. A unit it does not know cannot be running, so the stop is skipped
+  (`[info] <name>.service is not installed; nothing to stop` when there is no unit file, `is
+  not loaded; nothing to stop` when there is one that systemd has not loaded). A unit file that
+  is there is removed and systemd reloaded; with no unit file neither happens. The removal goes
+  on. With no unit file the secrets removed are the ones the env file names; with one they are
+  the ones the unit mounts.
+- After the unit is removed (podman) or `compose down` has run (docker), the engine is asked
+  whether the container is gone. A container still listed, or a listing that cannot be read,
+  fails the remove and the secrets are kept.
 - If `systemctl stop` (Podman) fails, the removal aborts before touching the unit, the
   container, or the data directory -- it continues only when the broker is *confirmed* down:
   systemd reporting `inactive`, `failed` or `unknown`. "Still running" and "could not be
@@ -1408,6 +1480,24 @@ teardown.
   `compose down`, whose own failure fails the removal.
 - `broker remove` against a host with nothing deployed -- no container, no project by that
   name -- is a no-op rather than an error, matching `--ignore-not-found` elsewhere.
+
+### A delete is bounded
+
+Every delete a removal makes on Kubernetes -- the broker, the operator's objects, the
+namespace -- waits for the cluster up to 300 seconds. When that runs out, kubectl stops waiting
+and the remove fails with exit 1. The cause is printed once, and the closing line is the bare
+`[fail] remove kubernetes`:
+
+```
+[fail] the deletion was asked for and goes on in the cluster: kubectl stopped waiting after 300s
+     > run remove again to see whether it has finished
+[warn] namespace "dev" kept: a delete was still in progress
+[fail] remove kubernetes
+```
+
+Nothing after the delete is run. A broker delete that ran out its bound keeps the namespace, as
+the `[warn]` line shows. Run the removal again: what is already gone is a success, so it carries
+on with what is left.
 
 ### Removing the operator does not always remove it
 
@@ -1440,8 +1530,9 @@ asserting there makes that node's router and message-VPN configuration the copy 
 pushes to the primary -- though only once its read has shown it holds activity; it never asks
 on Kubernetes or on the primary. A terminal is asked `[y/N]`; a
 session without one, and without `--no-prompt`, fails at once with exit 1 and an error that
-names `--no-prompt`, rather than destroying anything unattended. Declining at a terminal is an
-answer, not a failure: it prints nothing more and exits 0. The one question that never fails
+names `--no-prompt`, rather than destroying anything unattended. `--no-prompt` is accepted on every
+platform by every command that takes it; where a command asks nothing, it is ignored. Declining at a terminal is an
+answer, not a failure: it prints `[info] cancelled; nothing was changed` and exits 0. The one question that never fails
 the command is the namespace question that ends `broker remove`: by then the removal has
 happened, so with no terminal and no `--no-prompt` the namespace is kept with a warning that
 names `--no-prompt`, and the command exits 0 (see
@@ -1477,9 +1568,10 @@ nothing is deleted.
 a namespace but never a cluster -- which cluster a `kubectl` call reaches is decided entirely
 by the kubeconfig's current context, so a `dev.yaml` run against a context that has drifted to
 `prod` looks identical right up until the delete lands. That fact is surfaced twice. First,
-the startup preamble prints `:: kube-context: <name>` beside the `:: using kubectl: <path>`
-line, read from `kubectl config current-context` -- a kubeconfig read, not a cluster round
-trip, so it costs nothing and still prints against an unreachable cluster. Second, the prompt
+the platform line at startup names it, `:: platform: kubernetes (from <path>; context <name>)`,
+beside the `:: using kubectl: <path>` line, read from `kubectl config current-context` -- a
+kubeconfig read, not a cluster round trip, so it costs nothing and still prints against an
+unreachable cluster. Second, the prompt
 repeats both facts: `broker remove` and `broker restart` read "... in namespace `<ns>`
 (context `"<ctx>"`)". The context is quoted because it comes from `kubectl config
 current-context` rather than from the env file. The namespace question names its own
@@ -1487,6 +1579,17 @@ namespace as part of the sentence and appends only the context clause. `operator
 namespace rather than repeating the broker's, since the two can differ and naming the wrong
 one would be worse than naming none. The context clause is dropped entirely, never rendered as
 an empty `(context )`, on a kubeconfig with no current context or on a non-Kubernetes platform.
+
+The context is also **pinned**. The run reads it once, and every `kubectl` call of the run
+carries it, so a kubeconfig that drifts during the run cannot move a later call to another
+cluster. A `kubernetes.context` in the env file is that context and nothing is read. A
+kubeconfig with no current context (kubectl inside a pod) leaves the run unpinned, and the
+platform line says so: `:: platform: kubernetes (from <path>; no kubeconfig context; acting as
+the pod's service account)`. A context that cannot be read for any other reason stops the run
+before it does anything, exit 1: `[fail] <command> kubernetes: the kubeconfig context could not
+be read: <reason>`, then `set kubernetes.context in env.yaml, or fix the kubeconfig`. A
+replication site with its own cluster (`via.kubernetes`) is pinned the same way, to the context
+its own kubeconfig names, so every call to the mate lands in one cluster.
 
 ## Exporting and importing configuration
 
@@ -1714,7 +1817,7 @@ each is worth knowing before running `import-config` against a Kubernetes broker
   not care -- it needs no broker credential -- but the admin Secret the CR uses still
   holds the old value. The HA standby and monitor pods then fail their readiness
   probe (a standalone pod and the active node probe only the unauthenticated health
-  check and stay Ready), the operator's startup script can no longer reach SEMP, and
+  check and stay Ready), the operator's startup script cannot reach SEMP, and
   the operator cannot repair that on its own. Update the Secret to match: set
   `semp.adminPass` and redeploy when this tool builds it, or update the referenced or
   operator-generated Secret itself.
@@ -1810,11 +1913,8 @@ the mate configuration genuinely differs from the env file:
    Then `shutdown` on any VPN the file does not list that this broker currently has
    replication enabled for -- skipped when phase 1 already stopped it.
 
-   This is why phase 1 is the only thing that interrupts replication. An earlier version
-   cycled every listed VPN down and back up to change its role, which stopped replication on
-   each of them on every run, including runs where the mate had not changed and nothing
-   needed to stop. **If the mate configuration already matches your env file, this command
-   now interrupts nothing.**
+   This is why phase 1 is the only thing that interrupts replication. **If the mate
+   configuration already matches your env file, this command interrupts nothing.**
 
 Phase 1's shutdown is broader than the listed VPNs: it stops replication on **every** VPN this
 broker currently has replication enabled for, including ones the file does not mention,
@@ -1839,7 +1939,7 @@ connected; what a failure interrupts is the feed to the mate. The error names wh
 phase stopped and states plainly what that leaves running or stopped, and points at
 `show replication` and `show message-vpn * replication` to read the rest back. **Re-running is
 SAFE** -- the whole script is recomputed from a fresh read of the broker rather than replayed,
-which also re-picks the queue-guard keyword from what the broker now reports -- but it is
+which also re-picks the queue-guard keyword from what the broker reports -- but it is
 **sufficient only when the cause was transient**: a line the broker refuses for a reason in the environment is
 refused again at the same place. A re-run after a successful phase 1 is cheaper than the
 first attempt, because the mate now matches and that phase is skipped.
@@ -1929,7 +2029,7 @@ block; `configure` needs none. The key that is present is the mechanism
 
 | `via:` | What it does |
 | --- | --- |
-| `kubernetes` | Runs that site's own cluster CLI (`kubectl --context dr ...`) and drives the broker CLI in its primary pod, exactly as this tool drives a local one. The client keys (`cli`, `contextFile`, `context`) go through the same allowlist as `kubernetes.cli` |
+| `kubernetes` | Runs that site's own cluster CLI (`kubectl --context dr ...`) and drives the broker CLI in its primary pod, exactly as this tool drives a local one. The client keys (`cli`, `contextFile`, `context`) are held to the same rules as `kubernetes.cli` (one program, no shell, no escalation wrapper) |
 | `semp` | Posts SEMP v1 requests, with `curl` exec'd inside THIS broker's own container -- so it needs no second kubeconfig and no new binary on your machine. The password is the MATE's admin password, never this deployment's |
 
 The SEMP leg has one advantage worth knowing when a run is being debugged: a SEMP reply
@@ -1959,11 +2059,9 @@ solace-util broker deploy -e dev.yaml
 
 `broker deploy` re-applies the custom resource; the operator sees the new tag and rolls the
 pods itself (monitor, then backup, then the active node). Any CR change does the same, and one
-can arrive with an upgrade of this tool rather than an edit: an env file with no
-`semp.monitorPass` now omits `spec.monitoringCredentialsSecret`, and one that sets
-`semp.adminPass` now always builds `<kubernetes.name>-admin` instead of the Secret a
-`kubernetes.adminSecret` named (default `solace-admin-secret`). Either way the first deploy
-after upgrading rolls the pods -- see [Secrets](configuration.md#secrets) and [The admin
+can follow from the env file alone: one with no `semp.monitorPass` omits
+`spec.monitoringCredentialsSecret`, and one that sets `semp.adminPass` always builds
+`<kubernetes.name>-admin`. See [Secrets](configuration.md#secrets) and [The admin
 Secret](configuration.md#the-admin-secret).
 **Kubernetes, `updateStrategy: manualPodRestart`**
 
@@ -2146,7 +2244,7 @@ The env file names a namespace, never a cluster: which cluster every `kubectl` c
 is decided entirely by the kubeconfig's current context, so a `dev.yaml` run against a
 context that has drifted to a prod cluster looks identical to a real dev run right up until a
 destructive command lands. Before answering `yes` to any removal or restart prompt, check its
-`(context <name>)` clause -- or the `:: kube-context: <name>` line printed at startup -- against
+`(context <name>)` clause -- or the context on the `:: platform:` line printed at startup -- against
 `kubectl config current-context` (list all of them with `kubectl config get-contexts`), and
 switch with `kubectl config use-context <name>` first if it does not match what you expect.
 `--kubeconfig`/`KUBECONFIG` pointed at the wrong file produces the same symptom: the tool has
@@ -2187,8 +2285,7 @@ A `cli` key (`kubernetes.cli`, `docker.cli`, `podman.cli`) names one program: a 
 found on `PATH` or an absolute path. A wrapper that is two words, such as `microk8s kubectl`
 or `lima nerdctl`, is refused for its whitespace, and so is a privilege-escalation wrapper
 (`sudo`). Name a single program that runs it -- `microk8s.kubectl`, or the absolute path of a
-script -- and the tool says `running <program> in place of kubectl` and goes on. There is no
-`--allow-command` any more. See
+script -- and the tool says `running <program> in place of kubectl` and goes on. See
 [The client keys are executable content](configuration.md#the-client-keys-are-executable-content).
 
 ### Podman: podman.cli is not the podman systemd runs

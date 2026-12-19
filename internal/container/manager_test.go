@@ -110,6 +110,25 @@ func newCapMgr(cfg *config.Config, p config.Platform) (*Manager, *runnertest.Fak
 	return m, rr, buf
 }
 
+// podmanUnit makes a capFake answer a podman remove's two reads: the unit's LoadState
+// (loadState; empty answers nothing) and the engine's listing, one row for each name in
+// listed. Everything else answers nothing.
+func podmanUnit(rr *runnertest.Fake, loadState string, listed ...string) {
+	capOutFor(rr, func(name string, args []string) []byte {
+		switch {
+		case name == "systemctl" && slices.Contains(args, "LoadState") && loadState != "":
+			return []byte("LoadState=" + loadState + "\n")
+		case slices.Contains(args, "ps"):
+			var rows string
+			for _, n := range listed {
+				rows += psRow(n)
+			}
+			return []byte(rows)
+		}
+		return nil
+	})
+}
+
 // callIndex is hasCall's answer with the position, for the cases where the ORDER
 // of two calls is the property under test. -1 when the call is absent.
 func callIndex(rr *runnertest.Fake, name string, args []string) int {
@@ -1812,6 +1831,7 @@ func TestManagerDeletePodmanRemovesUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -1826,12 +1846,11 @@ func TestManagerDeletePodmanRemovesUnit(t *testing.T) {
 	}
 }
 
-// TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval covers B2: a
-// stop failure alone proves nothing -- "podman info" (Preflight) only shows the
-// engine is reachable -- so a unit that serviceActive still reports active must
-// block the unit removal, the daemon-reload, and (via Delete's purge gate) the
-// data-directory rm, rather than reporting success over a broker that is still
-// serving traffic.
+// TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval covers B2: a failed stop
+// proves nothing was stopped -- "podman info" (Preflight) only shows the engine is
+// reachable -- so it blocks the unit removal, the daemon-reload, and (via Delete's purge
+// gate) the data-directory rm, rather than reporting success over a broker that may still
+// be serving traffic.
 func TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval(t *testing.T) {
 	dir := t.TempDir()
 	cfg := ctrCfg(config.Podman, "false")
@@ -1841,11 +1860,11 @@ func TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	capFail(rr, failOn("stop"))
-	capOut(rr, []byte("active\n")) // serviceActive's `is-active` probe
 	err := m.Delete(context.Background(), true)
 	if err == nil {
-		t.Fatal("Delete must fail when stop fails and the unit is still active")
+		t.Fatal("Delete must fail when stop fails")
 	}
 	if !strings.Contains(err.Error(), "sol-pod.service") {
 		t.Errorf("error should name the unit, got: %v", err)
@@ -1861,40 +1880,80 @@ func TestManagerDeletePodmanStopFailsServiceActiveBlocksRemoval(t *testing.T) {
 	}
 }
 
-// TestManagerDeletePodmanStopFailsServiceInactiveProceeds is the same failed
-// stop, but serviceActive confirms the unit is already down -- the benign
-// "already stopped" case, which still proceeds exactly as before.
+// TestManagerDeletePodmanStopFailsServiceInactiveProceeds: a unit systemd does not know
+// (LoadState not-found) and that has no unit file is not installed. There is nothing to
+// stop and no reload to ask for, so a repeat remove says so and goes on to the secrets the
+// env file names.
 func TestManagerDeletePodmanStopFailsServiceInactiveProceeds(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	m, rr, buf := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "not-found")
+	capFail(rr, failOn("stop")) // a stop here would fail, as systemctl stop does for a unit it does not know
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if hasCall(rr, "systemctl", []string{"stop", "sol-pod.service"}) {
+		t.Errorf("a unit that is not installed must not be stopped:\n%+v", rr.Calls())
+	}
+	if hasCall(rr, "systemctl", []string{"daemon-reload"}) {
+		t.Errorf("nothing changed, so there is nothing to reload:\n%+v", rr.Calls())
+	}
+	for _, want := range []string{"[info] sol-pod.service is not installed; nothing to stop",
+		"[info] no unit file; removing the secrets the env file names"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("a repeat remove should say %q:\n%s", want, buf.String())
+		}
+	}
+	for _, s := range render.ContainerSecrets(cfg, config.Podman) {
+		if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", s.Name}) {
+			t.Errorf("a repeat remove should still remove the derived secret %s:\n%+v", s.Name, rr.Calls())
+		}
+	}
+}
+
+// TestManagerDeletePodmanUnitFileOnDiskIsStoppedEvenWhenNotLoaded: a unit systemd does not
+// know is never stopped, even with its file on disk: the remove says it is not loaded, removes
+// the file, reloads systemd, reads the secrets from the file and ends clean.
+func TestManagerDeletePodmanUnitFileOnDiskIsStoppedEvenWhenNotLoaded(t *testing.T) {
 	dir := t.TempDir()
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = dir
 	unit := filepath.Join(dir, "sol-pod.container")
-	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o600); err != nil {
+	if err := os.WriteFile(unit, []byte("[Container]\nSecret=sol-pod-admin-password,type=mount\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m, rr, buf := newCapMgr(cfg, config.Podman)
-	capFail(rr, failOn("stop"))
-	capOut(rr, []byte("inactive\n"))
+	podmanUnit(rr, "not-found")
+	capFail(rr, failOn("stop")) // a stop here would fail, as systemctl stop does for a unit it does not know
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	if hasCall(rr, "systemctl", []string{"stop", "sol-pod.service"}) {
+		t.Errorf("a unit systemd does not know is never stopped:\n%+v", rr.Calls())
+	}
+	if !strings.Contains(buf.String(), "[info] sol-pod.service is not loaded; nothing to stop") {
+		t.Errorf("the remove should say the unit is not loaded:\n%s", buf.String())
+	}
 	if fileExists(unit) {
-		t.Error("an inactive unit's quadlet file should still be removed")
+		t.Error("the unit file should be removed")
 	}
 	if !hasCall(rr, "systemctl", []string{"daemon-reload"}) {
-		t.Errorf("Delete should still daemon-reload:\n%+v", rr.Calls())
+		t.Errorf("a removed unit file needs a daemon-reload:\n%+v", rr.Calls())
 	}
-	if !strings.Contains(buf.String(), "inactive") {
-		t.Errorf("Delete should warn about the failed stop and name the confirmed state:\n%s", buf.String())
+	if strings.Contains(buf.String(), "no unit file") {
+		t.Errorf("the unit file was on disk, so the secrets come from it:\n%s", buf.String())
+	}
+	if !hasCall(rr, "podman", []string{"secret", "rm", "--ignore", "sol-pod-admin-password"}) {
+		t.Errorf("the secret the unit names should be removed:\n%+v", rr.Calls())
 	}
 }
 
-// TestManagerDeletePodmanStopFailsStateUnknownBlocksRemoval is the case the
-// whole guard exists for: `systemctl stop` failed AND `systemctl is-active`
-// could not answer either -- which is what an unreachable rootless user session
-// looks like, while `podman info` (Preflight) succeeds on the engine socket.
-// Reading that silence as "already stopped" is what would delete a live broker's
-// message spool, so it must refuse exactly as a confirmed-active unit does.
+// TestManagerDeletePodmanStopFailsStateUnknownBlocksRemoval is the case the whole guard
+// exists for: the load state cannot be read -- which is what an unreachable rootless user
+// session looks like, while `podman info` (Preflight) succeeds on the engine socket. Reading
+// that silence as "not installed" is what would delete a live broker's message spool, so
+// nothing is stopped, removed or purged.
 func TestManagerDeletePodmanStopFailsStateUnknownBlocksRemoval(t *testing.T) {
 	dir := t.TempDir()
 	cfg := ctrCfg(config.Podman, "false")
@@ -1904,20 +1963,100 @@ func TestManagerDeletePodmanStopFailsStateUnknownBlocksRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
-	capFail(rr, failOn("stop"))
-	// rr.out deliberately unset: the is-active probe answers nothing at all.
+	// rr's answers are unset: the LoadState read answers nothing at all.
 	err := m.Delete(context.Background(), true)
 	if err == nil {
-		t.Fatal("Delete must fail when the stop failed and the state probe answered nothing")
+		t.Fatal("Delete must fail when the load state cannot be read")
 	}
-	if !strings.Contains(err.Error(), "NOT confirmed stopped") {
-		t.Errorf("error should say the unit is not confirmed stopped, got: %v", err)
+	if !strings.Contains(err.Error(), "load state of sol-pod.service") || !strings.Contains(err.Error(), "run remove again") {
+		t.Errorf("error should name the unit and say to run remove again, got: %v", err)
 	}
 	if !fileExists(unit) {
-		t.Error("an unconfirmed unit must not have its quadlet unit removed")
+		t.Error("an unread unit must not have its quadlet unit removed")
 	}
-	if hasCall(rr, "rm", []string{"-rf", "/opt/solace/data"}) {
-		t.Errorf("the data-dir purge must never be reached on an unconfirmed stop:\n%+v", rr.Calls())
+	if hasCall(rr, "systemctl", []string{"stop", "sol-pod.service"}) || hasCall(rr, "rm", []string{"-rf", "/opt/solace/data"}) {
+		t.Errorf("nothing may be stopped or purged on an unread load state:\n%+v", rr.Calls())
+	}
+}
+
+// TestManagerDeletePodmanWithoutASessionFails: a rootless user session that cannot be found
+// is the systemd client's error, said before any unit is read or removed.
+func TestManagerDeletePodmanWithoutASessionFails(t *testing.T) {
+	m, rr, _ := rootlessMgr()
+	m.Cfg.Podman.QuadletDir = t.TempDir()
+	fakeEnv(m, nil).noDir = true
+	err := m.deletePodman(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "load state of sol-pod.service") {
+		t.Errorf("deletePodman without a session = %v, want the load-state error", err)
+	}
+	for _, c := range rr.Calls() {
+		if c.Name() == "systemctl" {
+			t.Errorf("a refused session reached systemctl: %+v", c)
+		}
+	}
+}
+
+// TestManagerDeletePodmanContainerStillThereFailsBeforeTheSecrets: after the unit is gone the
+// engine is asked whether the container is, and the remove fails if it is not, with no secret
+// removed and no data purged. A listing that cannot be read fails it too, and so does a
+// podman.cli the module refuses.
+func TestManagerDeletePodmanContainerStillThereFailsBeforeTheSecrets(t *testing.T) {
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = t.TempDir()
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded", "sol-pod")
+	err := m.Delete(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "container sol-pod is still on this host") {
+		t.Fatalf("Delete with the container still listed = %v, want the still-there error", err)
+	}
+	for _, c := range rr.Calls() {
+		if c.Name() == "find" || (c.Name() == "podman" && len(c.Args()) > 0 && c.Args()[0] == "secret") {
+			t.Errorf("no secret may be removed and no data purged while the container is there: %+v", c)
+		}
+	}
+
+	m, rr, _ = newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
+	capOutFail(rr, func(name string, args []string) error {
+		if slices.Contains(args, "ps") {
+			return runnertest.Exit("injected failure for ps", 1)
+		}
+		return nil
+	})
+	if err := m.Delete(context.Background(), false); err == nil || !strings.Contains(err.Error(), "could not confirm that container sol-pod is gone") {
+		t.Errorf("Delete with an unreadable listing = %v, want the could-not-confirm error", err)
+	}
+
+	m, rr = refusedPodman()
+	m.Cfg.Podman.QuadletDir = t.TempDir()
+	fakeEnv(m, nil)
+	podmanUnit(rr, "loaded")
+	if err := m.containerGone(context.Background()); err == nil {
+		t.Error("containerGone must fail on a refused podman.cli")
+	}
+}
+
+// TestManagerDeletePodmanRepeatRemoveEndsClean: the second remove of the same deployment,
+// with the unit file and the unit both gone, succeeds.
+func TestManagerDeletePodmanRepeatRemoveEndsClean(t *testing.T) {
+	dir := t.TempDir()
+	cfg := ctrCfg(config.Podman, "false")
+	cfg.Podman.QuadletDir = dir
+	if err := os.WriteFile(filepath.Join(dir, "sol-pod.container"), []byte("[Unit]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, rr, buf := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("first Delete: %v", err)
+	}
+	podmanUnit(rr, "not-found")
+	buf.Reset()
+	if err := m.Delete(context.Background(), false); err != nil {
+		t.Fatalf("second Delete: %v", err)
+	}
+	if !strings.Contains(buf.String(), "is not installed; nothing to stop") {
+		t.Errorf("the repeat should say nothing was installed:\n%s", buf.String())
 	}
 }
 
@@ -1931,6 +2070,7 @@ func TestManagerDeletePodmanRemovesSecrets(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
 	m, rr, buf := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	capFail(rr, failOn("secret"))
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete should tolerate a failing secret rm: %v", err)
@@ -1966,6 +2106,7 @@ func TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -1988,6 +2129,7 @@ func TestManagerDeletePodmanRemovesWhatTheDeployedUnitNames(t *testing.T) {
 	}
 	rr2 := capFake()
 	capFail(rr2, failOn("sol-pod-tls-servercertificate"))
+	podmanUnit(rr2, "loaded")
 	m = NewManager(rr2, cfg, config.Podman, nil, io.Discard)
 	m.Geteuid = func() int { return -1 }
 	err := m.Delete(context.Background(), false)
@@ -2003,6 +2145,7 @@ func TestManagerDeletePodmanWithNoUnitRemovesTheNamesTheEnvFileDerives(t *testin
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -2025,6 +2168,7 @@ func TestManagerDeletePodmanRemovesAnUnresolvedPassphraseSecret(t *testing.T) {
 	cfg.Podman.QuadletDir = t.TempDir()
 	cfg.TLS.CertPassphraseEnv = "SOLACE_UTIL_TEST_UNSET_PASSPHRASE"
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	if err := m.Delete(context.Background(), false); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -2150,6 +2294,33 @@ func TestManagerDeleteDockerNeedsNoComposeFile(t *testing.T) {
 	}
 	if !hasCall(rr, "docker", []string{"compose", "-f", "-", "-p", "solace-event-brokers", "--project-directory", ".", "down"}) {
 		t.Errorf("Delete should compose down with the file on stdin:\n%+v", rr.Calls())
+	}
+}
+
+// TestManagerDeleteDockerContainerStillThereFails: after the project is down the engine is
+// asked whether the container is gone, and the remove fails if it is not, with the data
+// directory untouched. A listing that cannot be read fails it too.
+func TestManagerDeleteDockerContainerStillThereFails(t *testing.T) {
+	cfg := ctrCfg(config.Docker, "false")
+	m, rr, _ := newCapMgr(cfg, config.Docker)
+	dockerHost(rr, true, "")
+	err := m.Delete(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "container "+m.name()+" is still on this host") {
+		t.Fatalf("Delete with the container still listed = %v, want the still-there error", err)
+	}
+	if hasCall(rr, "find", []string{"/opt/solace/data", "-mindepth", "1", "-delete"}) {
+		t.Errorf("the data directory must not be emptied under a container that is still there:\n%+v", rr.Calls())
+	}
+
+	m, rr, _ = newCapMgr(cfg, config.Docker)
+	capOutFail(rr, func(_ string, args []string) error {
+		if slices.Contains(args, "ps") {
+			return runnertest.Exit("injected failure for ps", 1)
+		}
+		return nil
+	})
+	if err := m.Delete(context.Background(), false); err == nil || !strings.Contains(err.Error(), "could not confirm that container") {
+		t.Errorf("Delete with an unreadable listing = %v, want the could-not-confirm error", err)
 	}
 }
 
@@ -2908,16 +3079,11 @@ func TestManagerDeployDockerRestartFlagOnAStoppedContainer(t *testing.T) {
 	}
 }
 
-// The podman "a failed stop is tolerated" case is now
-// TestManagerDeletePodmanStopFailsServiceInactiveProceeds, which says the same
-// thing with the fact B2 added: tolerated only once systemd has CONFIRMED the
-// unit down. The unconditional version this replaced could not tell "already
-// stopped" from "could not ask", which is the whole hazard.
-
 func TestManagerDeletePodmanDaemonReloadError(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = t.TempDir()
 	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	capFail(rr, failOn("daemon-reload"))
 	if err := m.Delete(context.Background(), false); err == nil {
 		t.Fatal("Delete should propagate a daemon-reload failure")
@@ -2935,7 +3101,8 @@ func TestManagerDeletePodmanRemoveUnitError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(unit, "keep"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err) // non-empty dir -> os.Remove fails with a non-IsNotExist error
 	}
-	m, _, _ := newCapMgr(cfg, config.Podman)
+	m, rr, _ := newCapMgr(cfg, config.Podman)
+	podmanUnit(rr, "loaded")
 	if err := m.Delete(context.Background(), false); err == nil {
 		t.Fatal("Delete should fail when the quadlet unit cannot be removed")
 	}

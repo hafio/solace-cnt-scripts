@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/capturetest"
+	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/spf13/cobra"
 
@@ -547,17 +548,18 @@ func TestLogOptionsBuildsOneSetForBothPlatforms(t *testing.T) {
 		t.Errorf("logOptions = %+v, want %+v", got, want)
 	}
 
-	// --tail 0 is the from-now request (a Tail of 0 would ask for every line), `all` is every
-	// line, and anything else that is not a count is a usage error.
+	// --tail 0 is the from-now request (a Tail of 0 would ask for every line), an empty
+	// flag is every line, and anything else that is not a count, the word `all` included, is a
+	// usage error.
 	if o, err := logOptions(&App{tail: "0"}); err != nil || !o.FromNow || o.Tail != 0 {
 		t.Errorf("logOptions(--tail 0) = %+v, %v; want FromNow", o, err)
 	}
-	if o, err := logOptions(&App{tail: "all"}); err != nil || o != (runner.LogOptions{}) {
-		t.Errorf("logOptions(--tail all) = %+v, %v; want every line", o, err)
-	}
-	for _, bad := range []string{"many", "-5"} {
-		if _, err := logOptions(&App{tail: bad}); err == nil {
+	for _, bad := range []string{"all", "many", "-5"} {
+		_, err := logOptions(&App{tail: bad})
+		if err == nil {
 			t.Errorf("--tail %q must be refused", bad)
+		} else if !exitcode.IsUsage(err) {
+			t.Errorf("--tail %q: err = %v, want a usage error (exit 2)", bad, err)
 		}
 	}
 

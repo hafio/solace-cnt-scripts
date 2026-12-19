@@ -104,10 +104,9 @@ func ulimits(cb config.Container) ([]workload.Ulimit, *workload.FieldError) {
 // compose.File: one service under the project docker.projectName. The project is declared,
 // not left to be derived: with no `name:`, compose takes the project from the basename of
 // the directory holding the file, so the name changes when the file is generated somewhere
-// else, and the old project's containers, network and volumes become orphans `down` no
-// longer finds. It is written in the file rather than passed as `compose -p` so it is
-// visible in `generate broker`, and so COMPOSE_PROJECT_NAME keeps working as an override
-// (compose's own precedence puts that variable above a file's `name:` and below `-p`).
+// else, and the project's containers, network and volumes become orphans `down` cannot
+// find. It is written in the file so it is visible in `generate broker`, and the tool's own
+// compose calls pass it as `-p`.
 //
 // The deploy digest rides as the container label DeployDigestLabel, interpolated from the
 // compose child's environment (DeployDigestEnvVar) so a redeploy can ask the running

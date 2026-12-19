@@ -2,13 +2,16 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/broker"
 	"solace/internal/config"
@@ -636,7 +639,11 @@ func opK8sOperatorRemove(a *App) error {
 		warn("%d broker resource(s) still exist, so the operator CRDs are kept "+
 			"(deleting them would cascade-delete every one): %s", len(refs), strings.Join(refs, ", "))
 	}
-	return c.OperatorRelease(bg(), deleteCRDs)
+	err := c.OperatorRelease(bg(), deleteCRDs)
+	if deleteBounded(err) {
+		return alreadyReported{err}
+	}
+	return err
 }
 
 // opK8sOperatorStart / opK8sOperatorStop scale the controller Deployment.
@@ -739,13 +746,35 @@ func opK8sRemoveBroker(a *App) error {
 		return err
 	}
 	if err := c.DeleteBroker(ctx, purge); err != nil {
-		return err
+		return removeStopped(a, err)
 	}
 	if err := c.DeleteSecrets(ctx); err != nil {
-		return err
+		return removeStopped(a, err)
 	}
-	removeNamespaceIfEmpty(a, c)
-	return nil
+	return removeNamespaceIfEmpty(a, c)
+}
+
+// deleteBounded reports whether err is a delete that ran out its bound (runner.ErrTimedOut),
+// and says what that means when it is: kubectl stopped waiting, the deletion was asked for and
+// goes on in the cluster, and a second remove finishes the job.
+func deleteBounded(err error) bool {
+	if !errors.Is(err, runner.ErrTimedOut) {
+		return false
+	}
+	progress().Fail("the deletion was asked for and goes on in the cluster: kubectl stopped waiting after %ds\n"+
+		"run remove again to see whether it has finished", int(kube.DefaultDeleteTimeout.Seconds()))
+	return true
+}
+
+// removeStopped is the end of a broker remove that stopped on err. A delete that reached its
+// bound also keeps the namespace, with a warning, since a delete is still in progress in it;
+// the remove fails either way and nothing after the delete is run.
+func removeStopped(a *App, err error) error {
+	if deleteBounded(err) {
+		warn("namespace %q kept: a delete was still in progress", a.Cfg.K8s.Namespace)
+		return alreadyReported{err}
+	}
+	return err
 }
 
 // warnWhereTheAdminPasswordIs says where the broker's admin password is when this env file
@@ -760,7 +789,7 @@ func warnWhereTheAdminPasswordIs(a *App) {
 	cli := clusterCLILine(a.Cfg)
 	name, ns, gen := a.Cfg.K8s.Name, a.Cfg.K8s.Namespace, a.Cfg.OperatorAdminSecretName()
 	if live, found, err := k8sCluster(a).LiveAdminSecret(bg()); err == nil && found && live != "" && live != gen {
-		warn("broker %s's CR keeps its admin password in the Secret %s, which this env file no longer names. "+
+		warn("broker %s's CR keeps its admin password in the Secret %s, which this env file does not name. "+
 			"broker remove leaves that Secret in place; to deploy onto the kept data later, set "+
 			"kubernetes.secrets.credentials.existing: %s (or semp.adminPass to its password)", name, live, live)
 		return
@@ -794,54 +823,62 @@ func warnWhereTheAdminPasswordIs(a *App) {
 //  4. `delete namespaces` is probed BEFORE the question, so nobody is asked and then refused;
 //  5. the questions, when Decide said to ask: a yes, then the namespace's name typed in
 //     full; a decline, a wrong name or a failed prompt keeps the namespace;
-//  6. the delete, whose failure is a warning too.
+//  6. the delete, whose failure is a warning too -- but one that ran out its bound fails the
+//     remove, since the deletion goes on in the cluster.
 //
 // A check that cannot run keeps the namespace. That direction is the safety property: a
 // namespace wrongly reported empty gets cascade-deleted, while one wrongly reported
 // occupied merely stays.
-func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) {
+//
+// The one thing it returns is a namespace delete that reached its bound: the deletion goes on
+// in the cluster, so the remove fails and says so (deleteBounded).
+func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) error {
 	ns := a.Cfg.K8s.Namespace
 	if nsgate.Protected(ns) {
 		warn("namespace %q is a Kubernetes namespace and is never removed by this tool", ns)
-		return
+		return nil
 	}
 	action, why := nsgate.Decide(nsgate.Facts{Terminal: a.prompter().Terminal(), NoPrompt: a.noPrompt,
 		DeleteNamespace: a.delNS})
 	if action == nsgate.Keep {
 		warn("namespace %q kept: %s", ns, why)
-		return
+		return nil
 	}
 	occupants, answered, err := c.NamespaceOccupants(bg())
 	if err != nil {
 		warn("%v", err)
-		return
+		return nil
 	}
 	if !answered {
 		warn("namespace %q kept: what is in it could not be read", ns)
-		return
+		return nil
 	}
 	if len(occupants) > 0 {
 		c.ReportNamespaceOccupied(occupants)
-		return
+		return nil
 	}
 	if err := c.PreflightAll(bg(), nsgate.DeleteProbeFor(ns)); err != nil {
 		warn("namespace %q kept: %v", ns, err)
-		return
+		return nil
 	}
 	if action == nsgate.Ask {
 		ok, err := askDeleteNamespace(a, ns)
 		if err != nil {
 			warn("namespace %q kept: %v", ns, err)
-			return
+			return nil
 		}
 		if !ok {
 			warn("namespace %q kept: the removal was not confirmed", ns)
-			return
+			return nil
 		}
 	}
 	if err := c.DeleteNamespace(bg()); err != nil {
+		if deleteBounded(err) {
+			return alreadyReported{err}
+		}
 		warn("namespace %q kept: could not delete it: %v", ns, err)
 	}
+	return nil
 }
 
 // askDeleteNamespace is the two questions of the namespace gate: a yes, then the name of

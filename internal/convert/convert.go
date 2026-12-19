@@ -65,9 +65,9 @@ const legacyAdminSecretDefault = "solace-admin-secret"
 
 // secretBehindNote is how a warning ends when the source names a Kubernetes Secret and
 // also holds the material it was built from: this tool builds its own Secret from the
-// material under a derived name, and the old one is left in the cluster.
-const secretBehindNote = " stays behind in the cluster: delete it by hand once the broker runs on the new one " +
-	"(docs/migration.md)"
+// material under a derived name, and the Secret the source names is left in the cluster.
+const secretBehindNote = " stays behind in the cluster: delete it by hand once the broker runs on the Secret " +
+	"this tool builds"
 
 // Convert parses a legacy bash env file and returns the equivalent YAML.
 //
@@ -249,11 +249,11 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 	if prefix != "" && name != "" {
 		name = prefix + "/" + name
 		warns = append(warns, "IMAGEREPO_HOST carried a path after the registry host; image.registry is the host "+
-			"alone now, so the path was moved to the front of image.name")
+			"alone, so the path was moved to the front of image.name")
 	}
 	if prefix != "" && name == "" {
 		warns = append(warns, "IMAGEREPO_HOST carried a path after the registry host, but SOLBK_IMAGE is empty, so "+
-			"the path was dropped: image.registry is the host alone now and the path belongs in front of image.name; "+
+			"the path was dropped: image.registry is the host alone and the path belongs in front of image.name; "+
 			"set image.name to the full path and image name")
 	}
 	d.section("image", func(d *doc) {
@@ -277,7 +277,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 		// container platforms no longer diverge. A source that named something else gets
 		// told, because that IS a behaviour change for the deployment it describes.
 		if u := v.s("SOLBK_ADM_USER"); u != "" && u != "admin" {
-			warns = append(warns, `SOLBK_ADM_USER="`+u+`" was dropped: the broker admin user is now `+
+			warns = append(warns, `SOLBK_ADM_USER="`+u+`" was dropped: the broker admin user is `+
 				`always "admin". Any script or client logging in as "`+u+`" must be updated`)
 		}
 		d.kv("adminPass", v.s("SOLBK_ADM_PASS"))
@@ -328,7 +328,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 		if v.s(spoolVars[0]) != "" {
 			pick = spoolVars[0]
 			if v.s(spoolVars[1]) != "" {
-				warns = append(warns, spoolVars[0]+" and "+spoolVars[1]+" are now the single key "+
+				warns = append(warns, spoolVars[0]+" and "+spoolVars[1]+" map to the single key "+
 					"scaling.maxSpoolUsageMB; "+spoolVars[0]+" was used, the other dropped")
 			}
 		}
@@ -355,7 +355,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 	replMate, replConnSSL, replPSK := v.s("REPL_MATE"), v.l("REPL_CONN_SSL"), v.s("REPL_PSK")
 	if replMate != "" || len(replConnSSL) > 0 || replPSK != "" {
 		warns = append(warns, "REPL_MATE/REPL_CONN_SSL/REPL_PSK were NOT carried over: the replication: "+
-			"block now describes both sites of the pair and needs values this file does not hold. "+
+			"block describes both sites of the pair and needs values this file does not hold. "+
 			"Write it by hand -- see the replication: section of `solace-util examples --platform full`")
 	}
 
@@ -384,7 +384,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 			})
 			if folder != "" {
 				warns = append(warns, "SOLBK_DOMAINCERT_FOLDER was joined onto each SOLBK_DOMAINCERT_FILES "+
-					"entry to make broker.domainCerts.files, whose values are now full host paths; "+
+					"entry to make broker.domainCerts.files, whose values are full host paths; "+
 					"broker.domainCerts.dirs was left unset")
 			}
 		} else if folder != "" {
@@ -442,7 +442,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				// so the variable counts as mapped rather than resurfacing in the
 				// unmapped list.
 				if v.s("SOLBK_MSGNODE_CPU") != "" {
-					warns = append(warns, `SOLBK_MSGNODE_CPU is no longer supported: broker CPU is fixed by the scaling `+
+					warns = append(warns, `SOLBK_MSGNODE_CPU is not supported: broker CPU is fixed by the scaling `+
 						`tier and derived from scaling.maxConnections, so it was omitted. `+
 						`Check that SOLBK_SCALING_MAXCONN names the tier you sized for`)
 				}
@@ -546,7 +546,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				// into. The read still happens so the variable counts as mapped rather
 				// than resurfacing in the unmapped list.
 				if strings.EqualFold(strings.TrimSpace(v.s("DOCKER_MODE")), "run") {
-					warns = append(warns, `DOCKER_MODE="run" is no longer supported: docker deploys through compose only, `+
+					warns = append(warns, `DOCKER_MODE="run" is not supported: docker deploys through compose only, `+
 						`so it was dropped. Set docker.compose if this host uses the standalone docker-compose binary`)
 				}
 				// docker.composeFile was retired the same way: the compose file goes to
@@ -554,7 +554,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				// read still happens so the variable counts as mapped, and a value says
 				// that it is no longer used.
 				if f := strings.TrimSpace(v.s("DOCKER_COMPOSE_FILE")); f != "" {
-					warns = append(warns, fmt.Sprintf("DOCKER_COMPOSE_FILE=%q is no longer used: the compose file is "+
+					warns = append(warns, fmt.Sprintf("DOCKER_COMPOSE_FILE=%q is not used: the compose file is "+
 						"fed to compose on stdin and never written to disk, so it was dropped", f))
 				}
 			} else {
@@ -608,7 +608,7 @@ func emitYAML(v *vars, p config.Platform, source string) (string, []string) {
 				{"SOLBK_ULIMIT_MEMLOCK", "ulimits.memlock", config.ContainerMemLock},
 			} {
 				if got := v.s(r.name); got != "" {
-					warns = append(warns, fmt.Sprintf("%s is no longer supported: %s has no key and is fixed "+
+					warns = append(warns, fmt.Sprintf("%s is not supported: %s has no key and is fixed "+
 						"at %s, so it was dropped (the source set %q)", r.name, r.key, r.fixed, got))
 				}
 			}
@@ -701,7 +701,7 @@ type legacySecrets struct{ credentials, tls, imagePull string }
 //
 // This tool builds each Secret from the material in the file under a derived name, or
 // uses the one named in existing, never both. So a source that holds the material as well
-// as a name keeps the material, and the name is dropped with a warning that the old Secret
+// as a name keeps the material, and the name is dropped with a warning that the Secret the source names
 // stays behind in the cluster (answer C2). A name with no material behind it is the
 // Secret the broker runs with, and is written as existing.
 //
@@ -725,7 +725,7 @@ func kubeSecrets(v *vars) (legacySecrets, []string) {
 			adminSecret = legacyAdminSecretDefault
 		}
 		warns = append(warns, fmt.Sprintf("SOLBK_ADM_PASS was written as semp.adminPass, so this tool builds the "+
-			"credentials Secret as <kubernetes.name>-admin; the old Secret %q%s", adminSecret, secretBehindNote))
+			"credentials Secret as <kubernetes.name>-admin; the Secret the source names %q%s", adminSecret, secretBehindNote))
 	} else {
 		if adminSecret == "" {
 			adminSecret = legacyAdminSecretDefault
@@ -735,7 +735,7 @@ func kubeSecrets(v *vars) (legacySecrets, []string) {
 	if name := v.s("SOLBK_SVR_SECRET"); name != "" {
 		if v.s("SOLBK_TLS_CERT") != "" || v.s("SOLBK_TLS_CERTKEY") != "" {
 			warns = append(warns, fmt.Sprintf("SOLBK_TLS_CERT and SOLBK_TLS_CERTKEY were written as tls.cert and "+
-				"tls.certKey, so this tool builds the TLS Secret as <kubernetes.name>-tls; the old Secret %q%s",
+				"tls.certKey, so this tool builds the TLS Secret as <kubernetes.name>-tls; the Secret the source names %q%s",
 				name, secretBehindNote))
 		} else {
 			out.tls = name

@@ -649,6 +649,7 @@ func TestCertSecretRemovalFailureIsFatal(t *testing.T) {
 
 	m, rr, _ := newCapMgr(cfg, config.Podman)
 	m.Geteuid = func() int { return -1 }
+	podmanUnit(rr, "loaded")
 	capFail(rr, failOn(name))
 	err := m.Delete(context.Background(), false)
 	if err == nil {

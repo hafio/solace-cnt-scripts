@@ -113,8 +113,7 @@ var unknownFieldRE = regexp.MustCompile(`line (\d+): field (\S+) not found in ty
 var typeErrorRE = regexp.MustCompile("line (\\d+): cannot unmarshal !!(\\w+)(?: `(?s:.*?)`)? into (\\S+)")
 
 // decodeError words a decode failure for the operator. Each unknown key is named by its
-// full key path and line, with the two pages that list the keys (an old key of an earlier
-// release is an unknown one now); each value of the wrong kind is named by its key path
+// full key path and line, with the page that lists the keys; each value of the wrong kind is named by its key path
 // and the kind of value the key takes. Neither shows the value or a Go type. Any other
 // error -- a file that is not YAML -- is returned as it is.
 func decodeError(err error, raw []byte) error {
@@ -149,7 +148,7 @@ func decodeError(err error, raw []byte) error {
 	})
 	if unknown {
 		msg += "\n  A key this tool does not read is refused: check its spelling and its place against " +
-			"docs/configuration.md; a key renamed or removed in this release is listed in docs/migration.md"
+			"docs/configuration.md"
 	}
 	return errors.New(msg)
 }
@@ -242,13 +241,13 @@ func valuePathAt(root *yaml.Node, line int, tag string) string {
 }
 
 // bashAssignRE matches a shell variable assignment at the start of a line -- the
-// shape of the legacy bash env files, which are the one thing users are likely
-// to hand to -e by mistake.
+// shape of the bash env files (the format bash/000-env.sh sources), which are the one thing
+// users are likely to hand to -e by mistake.
 var bashAssignRE = regexp.MustCompile(`(?m)^\s*(declare\s+(-[Aa]\s+)?|export\s+)?[A-Z][A-Z0-9_]*=`)
 
 // parseError turns a decode failure into an actionable one. A file that is not
 // YAML at all is the interesting case: say so plainly, and point at `solace
-// convert` when it looks like a legacy bash env file. A file that *is* valid
+// convert` when it looks like a bash env file. A file that *is* valid
 // YAML but carries an unknown key keeps the plain strict-decoding error, since
 // the schema, not the format, is the problem.
 func parseError(path string, raw []byte, err error) error {
@@ -257,12 +256,12 @@ func parseError(path string, raw []byte, err error) error {
 		return fmt.Errorf("parse env file %q: %w", path, err)
 	}
 	if bashAssignRE.Match(raw) || bytes.HasPrefix(raw, []byte("#!")) {
-		return fmt.Errorf("parse env file %q: not valid YAML -- this looks like a legacy bash env file: %w\n"+
+		return fmt.Errorf("parse env file %q: not valid YAML -- this looks like a bash env file: %w\n"+
 			"  convert it first:  solace-util convert %s -o <name>.yaml", path, err, path)
 	}
 	return fmt.Errorf("parse env file %q: not valid YAML: %w\n"+
 		"  the env file must be YAML -- see env/sample.yaml for the schema.\n"+
-		"  converting a legacy bash env file:  solace-util convert <bash-env-file> -o <name>.yaml", path, err)
+		"  converting a bash env file:  solace-util convert <bash-env-file> -o <name>.yaml", path, err)
 }
 
 // EnvFileDefault is the env file name used when -e/--env is omitted.

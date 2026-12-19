@@ -1880,6 +1880,7 @@ func TestErrorPaths(t *testing.T) {
 		}
 	})
 	t.Run("bad k8s role leaf", func(t *testing.T) {
+		fakeBinaryOnPath(t, "kubectl")
 		_, err := runRoot(t, withEnv("broker", "logs", "--pod", "bogus", "--platform", "kubernetes"))
 		if err == nil || !strings.Contains(err.Error(), "invalid node role") {
 			t.Fatalf("k8s logs broker --pod bogus err = %v, want 'invalid node role'", err)
@@ -3374,7 +3375,7 @@ func TestBashEnvGivenToEnvFlag(t *testing.T) {
 	if err == nil {
 		t.Fatal("a bash env file should not load")
 	}
-	for _, want := range []string{"not valid YAML", "this looks like a legacy bash env file", "solace-util convert"} {
+	for _, want := range []string{"not valid YAML", "this looks like a bash env file", "solace-util convert"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err.Error(), want)
 		}
@@ -3563,6 +3564,7 @@ func TestK8sRestartConfirmGate(t *testing.T) {
 		}
 	})
 	t.Run("bad role rejected before any prompt", func(t *testing.T) {
+		fakeBinaryOnPath(t, "kubectl")
 		_, err := runRoot(t, withEnv("broker", "restart", "--pod", "bogus", "--platform", "kubernetes"))
 		if err == nil || !strings.Contains(err.Error(), "invalid node role") {
 			t.Fatalf("restart broker --pod bogus err = %v, want 'invalid node role'", err)
@@ -4173,7 +4175,9 @@ func firstLine(s string) string {
 func fakeBinaryOnPath(t *testing.T, base string) (name, path string) {
 	t.Helper()
 	dir := t.TempDir()
-	file, body, mode := base, "#!/bin/sh\nexit 0\n", os.FileMode(0o755)
+	// `config current-context` answers a context, as a kubeconfig with one does, so a run that
+	// pins to the current context goes on.
+	file, body, mode := base, "#!/bin/sh\nif [ \"$1\" = config ]; then echo test-context; fi\nexit 0\n", os.FileMode(0o755)
 	if runtime.GOOS == "windows" {
 		// LookPath resolves a bare name through PATHEXT, which includes .BAT -- the
 		// same assumption engine's TestResolveRefusesCurrentDirectory makes.
@@ -4766,6 +4770,7 @@ func TestConfigureServerCertsRefusesASecretItDoesNotOwn(t *testing.T) {
 		t.Fatalf("write env: %v", err)
 	}
 
+	fakeBinaryOnPath(t, "kubectl")
 	_, err := runRoot(t, []string{"broker", "configure", "server-certs", "--env", path, "--platform", "kubernetes"})
 	if err == nil {
 		t.Fatal("rotating a Secret this env file supplies no files for must fail loud")

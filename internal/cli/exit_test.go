@@ -46,6 +46,7 @@ func TestExitCodeContract(t *testing.T) {
 		{"role positional where none is taken", k8sEnv("broker", "logs", "primary"), exitcode.Usage},
 		{"unknown word where none is taken", k8sEnv("broker", "logs", "bogus"), exitcode.Usage},
 		{"bad --pod value", k8sEnv("broker", "status", "--pod", "nope"), exitcode.Usage},
+		{"--tail given the word all", k8sEnv("broker", "logs", "--tail", "all"), exitcode.Usage},
 		{"unparseable --since value", k8sEnv("broker", "logs", "--since", "half an hour"), exitcode.Usage},
 		{"bad --platform value", withEnv("broker", "status", "--platform", "nope"), exitcode.Usage},
 		{"--platform naming an undeclared section",

@@ -11,6 +11,7 @@ import (
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/output"
+	"github.com/hafio/go-deploy-utility/runner"
 
 	"solace/internal/render"
 )
@@ -207,6 +208,11 @@ func (c *Cluster) DeleteBroker(ctx context.Context, purge bool) error {
 		pvc := pvcName(c.Cfg, role)
 		c.logf("deleting PVC %s", pvc)
 		if err := c.deleteNamed(ctx, "pvc", pvc); err != nil {
+			// A delete that reached its bound was asked for and goes on in the cluster; nothing
+			// is deleted after it, so a repeat remove finishes the job from one place.
+			if errors.Is(err, runner.ErrTimedOut) {
+				return fmt.Errorf("deleting PVC %s: %w", pvc, err)
+			}
 			// Logged per PVC as it happens, so the operator sees each failure even
 			// though the loop keeps going to give every role a chance to delete.
 			c.progress().Warn("could not delete PVC %s: %v", pvc, err)

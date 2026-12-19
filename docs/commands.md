@@ -642,7 +642,7 @@ Also available as: lg
 | `--pod` | (none) | role to act on: primary (p), backup (b) or monitor (m). Kubernetes: which pod. Docker/podman: which node THIS host is, detected from this host's name or address when omitted (kubernetes only) |
 | `-p`, `--previous` | `false` | read the PREVIOUS container's logs instead of the current one (kubernetes only) |
 | `--since` | (none) | read only lines newer than this duration (e.g. 30s, 5m, 2h) |
-| `--tail` | (none) | print only this many trailing lines (a count, or `all`) |
+| `--tail` | (none) | print only the last `count` lines (0: only what is logged next); leave it out for every line |
 | `--timestamps` | `false` | prefix each line with its timestamp |
 
 
@@ -977,6 +977,10 @@ deleting anything.
 
 This takes messaging down until `broker start` brings it back.
 
+On docker, with docker.restart `always` (the default), the container starts
+again when the docker daemon or the host restarts. On podman the unit stays
+stopped until the next boot; a rootless unit starts at boot with linger.
+
 ```
 solace-util broker stop
 ```
@@ -1002,10 +1006,10 @@ Reads the whole env file and runs the full check. Every other command needs only
 
 ### solace-util convert
 
-Convert a legacy bash env file into a YAML env file
+Convert a bash env file into a YAML env file
 
-Convert a legacy bash env file -- the pre-Go format sourced by bash/000-env.sh --
-into the YAML env file this CLI reads.
+Convert a bash env file -- the shell file the bash deployment scripts source
+through 000-env.sh -- into the YAML env file this CLI reads.
 
 The target platform section is detected from the variables present; pass
 --platform to choose it yourself. Variables with no YAML equivalent are
@@ -1017,7 +1021,7 @@ never commit it.
 
   solace-util convert bash/env/prod -o prod.yaml
   solace-util convert bash/env/prod --platform podman -o prod.yaml
-  solace-util check deploy -e prod.yaml
+  solace-util validate -e prod.yaml
 
 ```
 solace-util convert <bash-env-file> [flags]
@@ -1158,7 +1162,7 @@ Applies to: kubernetes. On any other platform this command fails rather than doi
 | --- | --- | --- |
 | `-f`, `--follow` | `false` | keep streaming new lines instead of exiting |
 | `--since` | (none) | read only lines newer than this duration (e.g. 30s, 5m, 2h) |
-| `--tail` | (none) | print only this many trailing lines (a count, or `all`) |
+| `--tail` | (none) | print only the last `count` lines (0: only what is logged next); leave it out for every line |
 | `--timestamps` | `false` | prefix each line with its timestamp |
 
 
@@ -1315,6 +1319,8 @@ platform that built it -- useful to paste alongside a support request.
 A release binary (built by scripts/dev.sh or dev.ps1) reports the git tag
 it shipped as, e.g. v1.2.3 -- matching the GitHub release exactly. A plain
 `go build .` with no version stamped reports "dev".
+
+The version line is followed by a blank line and a one-line support notice.
 
 ```
 solace-util version

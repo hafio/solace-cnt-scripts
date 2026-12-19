@@ -1668,7 +1668,7 @@ func TestLoadBashEnvFileHint(t *testing.T) {
 	if err == nil {
 		t.Fatal("a bash env file should not load")
 	}
-	for _, want := range []string{"not valid YAML", "this looks like a legacy bash env file", "solace-util convert"} {
+	for _, want := range []string{"not valid YAML", "this looks like a bash env file", "solace-util convert"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err.Error(), want)
 		}
@@ -1690,7 +1690,7 @@ func TestLoadNotYAMLHint(t *testing.T) {
 	}
 	// The generic hint mentions converting a bash env file, so the check is for
 	// the identification phrase the bash-specific branch adds, not the words.
-	if strings.Contains(err.Error(), "this looks like a legacy bash env file") {
+	if strings.Contains(err.Error(), "this looks like a bash env file") {
 		t.Errorf("a plain non-YAML file must not be identified as a bash env file: %v", err)
 	}
 }
@@ -2358,10 +2358,10 @@ func TestDefaultsLandBeforeTheSharedCheck(t *testing.T) {
 }
 
 // TestLoadIgnoresTheOldSecretNameKeys: kubernetes.adminSecret, tlsServerSecret and
-// imagePullSecret are read and ignored in this release (docs/migration.md), so a file still
-// carrying them loads under both checks, with no rule held to their values. The Secret
-// names come from kubernetes.secrets and the material alone: derived when the file gives
-// the material, the existing name when it names one, none otherwise -- never an old value.
+// imagePullSecret are read and ignored, so a file carrying them loads under both checks,
+// with no rule held to their values. The Secret names come from kubernetes.secrets and the
+// material alone: derived when the file gives the material, the existing name when it names
+// one, none otherwise -- never the value of one of those keys.
 func TestLoadIgnoresTheOldSecretNameKeys(t *testing.T) {
 	const image = "image:\n  name: solace/broker\n  tag: \"10.26.0\"\n"
 	const kube = "kubernetes:\n  name: b\n  namespace: ns\n  storage:\n    msgNodeSize: 10Gi\n" +
@@ -2620,7 +2620,7 @@ func loadTestUnknownKeyRefused(t *testing.T, doc string, line int, path string) 
 	if !strings.Contains(msg, want) {
 		t.Errorf("%s: error %q does not say %q", path, msg, want)
 	}
-	for _, hint := range []string{"docs/configuration.md", "docs/migration.md"} {
+	for _, hint := range []string{"docs/configuration.md"} {
 		if !strings.Contains(msg, hint) {
 			t.Errorf("%s: error %q does not point at %s", path, msg, hint)
 		}
@@ -2655,9 +2655,9 @@ func TestDecodeStrictRefusesAnUnknownKeyInEverySection(t *testing.T) {
 	}
 }
 
-// TestDecodeStrictRefusesOldKeysAsUnknown: a key renamed or removed in this release is an
-// unknown key like any other -- none is kept only to be refused by name -- and the message
-// sends the operator to docs/migration.md, which lists each with its replacement. The
+// TestDecodeStrictRefusesOldKeysAsUnknown: a key the schema does not read is an unknown key
+// like any other -- none is kept only to be refused by name -- and the message sends the
+// operator to docs/configuration.md, which lists the keys. The
 // three old Kubernetes Secret keys are read and ignored instead
 // (TestLoadIgnoresTheOldSecretNameKeys), and scaling.maxPool is refused by the scaling
 // block (TestScalingMaxPoolIsAnUnknownKey in scaling_test.go).
@@ -2748,12 +2748,12 @@ func TestDecodeErrorFallbacks(t *testing.T) {
 	raw := []byte("image:\n  name: solace/broker\n")
 	err := decodeError(errors.New("yaml: unmarshal errors:\n  line 9: field ghost not found in type config.Config"), raw)
 	if err == nil || !strings.Contains(err.Error(), "line 9: the key ghost is not one this tool reads") ||
-		!strings.Contains(err.Error(), "docs/migration.md") {
+		!strings.Contains(err.Error(), "docs/configuration.md") {
 		t.Errorf("unknown key off the document: err = %v", err)
 	}
 	err = decodeError(errors.New("yaml: unmarshal errors:\n  line 7: cannot unmarshal !!str `x` into int"), raw)
 	if err == nil || !strings.Contains(err.Error(), "line 7: the value takes a number") ||
-		strings.Contains(err.Error(), "docs/migration.md") {
+		strings.Contains(err.Error(), "docs/configuration.md") {
 		t.Errorf("wrong kind off the document: err = %v", err)
 	}
 	other := errors.New("yaml: line 1: did not find expected key")

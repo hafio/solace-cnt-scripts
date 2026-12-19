@@ -221,7 +221,7 @@ func resolvePlatform(a *App) (config.Platform, error) {
 			return "", fmt.Errorf("--platform %s: env file %q declares no %s: section (it declares %s)",
 				p, path, p, declaredList(found))
 		}
-		step("platform: %s (--platform)", p)
+		a.announcePlatform(p, "--platform")
 		return p, nil
 	}
 	switch len(found) {
@@ -229,7 +229,7 @@ func resolvePlatform(a *App) (config.Platform, error) {
 		return "", fmt.Errorf("env file %q declares no platform section: add kubernetes:, docker: or podman: "+
 			"(an empty section is enough, e.g. `docker: {}`) -- see env/sample.yaml", path)
 	case 1:
-		step("platform: %s (from %s)", found[0], path)
+		a.announcePlatform(found[0], "from "+path)
 		return found[0], nil
 	}
 	if !a.prompter().Terminal() {
@@ -240,8 +240,34 @@ func resolvePlatform(a *App) (config.Platform, error) {
 	if err != nil {
 		return "", err
 	}
-	step("platform: %s (selected)", p)
+	a.announcePlatform(p, "selected")
 	return p, nil
+}
+
+// announcePlatform prints the platform line. Kubernetes holds its line back in a.platformNote:
+// the line is printed once, with the context the run is pinned to, by load.
+func (a *App) announcePlatform(p config.Platform, note string) {
+	if p == config.K8s {
+		a.platformNote = note
+		return
+	}
+	step("platform: %s (%s)", p, note)
+}
+
+// kubePlatformLine prints the one Kubernetes platform line: the note resolvePlatform kept
+// and extra (the context, or that there is none), joined with "; " inside one parenthesis.
+// With neither it prints nothing.
+func (a *App) kubePlatformLine(extra string) {
+	var notes []string
+	for _, n := range []string{a.platformNote, extra} {
+		if n != "" {
+			notes = append(notes, n)
+		}
+	}
+	if len(notes) > 0 {
+		step("platform: %s (%s)", config.K8s, strings.Join(notes, "; "))
+	}
+	a.platformNote = ""
 }
 
 // declaredList renders what a file did declare, for the error raised when

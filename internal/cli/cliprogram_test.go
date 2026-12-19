@@ -33,10 +33,9 @@ func writeRuntimeEnv(t *testing.T, cli string) string {
 	return path
 }
 
-// TestAllowCommandIsGone: the approval flag and the allowlist it fed are removed. No
-// command in the tree registers --allow-command, and passing it is a usage error on a
-// command that executes and on one that only renders alike. A cli key names any program
-// instead (docs/migration.md), so there is nothing left to approve.
+// TestAllowCommandIsGone: no command in the tree registers --allow-command, and passing it
+// is a usage error on a command that executes and on one that only renders alike. A cli key
+// names any program, so there is nothing to approve.
 func TestAllowCommandIsGone(t *testing.T) {
 	root := newRootCmd(&App{})
 	var walk func(c *cobra.Command)
@@ -112,9 +111,11 @@ func TestGenPathNeverExecutes(t *testing.T) {
 }
 
 // TestAnnounceKubeContext: the context every kubectl call lands in is read through the
-// client's Pin and named before any prompt. With kubernetes.context set it is that one and
-// nothing runs; otherwise it is the kubeconfig's current context, read by `config
-// current-context`; a kubeconfig with none is skipped in silence.
+// client's Pin, named on the platform line before any prompt, and written into the run's
+// config so every client of the run carries it. With kubernetes.context set it is that one
+// and nothing runs; otherwise it is the kubeconfig's current context, read by `config
+// current-context`; a kubeconfig with none says the run acts as the pod's service account and
+// pins nothing.
 func TestAnnounceKubeContext(t *testing.T) {
 	t.Run("a configured context is named without running anything", func(t *testing.T) {
 		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
@@ -124,7 +125,7 @@ func TestAnnounceKubeContext(t *testing.T) {
 		cfg.K8s.Context = "dev-cluster"
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
 		got := capturetest.Stderr(t, a.announceKubeContext)
-		if a.kubeContext != "dev-cluster" || !strings.Contains(got, `kube-context: "dev-cluster"`) {
+		if a.kubeContext != "dev-cluster" || !strings.Contains(got, ":: platform: kubernetes (context dev-cluster)") {
 			t.Errorf("kubeContext = %q, stderr = %q, want the configured context named", a.kubeContext, got)
 		}
 	})
@@ -144,8 +145,59 @@ func TestAnnounceKubeContext(t *testing.T) {
 		}
 		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
 		got := capturetest.Stderr(t, a.announceKubeContext)
-		if a.kubeContext != "prod-cluster" || !strings.Contains(got, `kube-context: "prod-cluster"`) {
+		if a.kubeContext != "prod-cluster" || !strings.Contains(got, ":: platform: kubernetes (context prod-cluster)") {
 			t.Errorf("kubeContext = %q, stderr = %q, want the current context named", a.kubeContext, got)
+		}
+		if a.Cfg.K8s.Context != "prod-cluster" || a.Cfg.KubeConfig().Context != "prod-cluster" {
+			t.Errorf("the run's config holds context %q, want the pinned prod-cluster", a.Cfg.K8s.Context)
+		}
+	})
+	t.Run("a kubeconfig with no current context says so and pins nothing", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the stub is a shell script")
+		}
+		dir := t.TempDir()
+		stub := "#!/bin/sh\necho 'error: current-context is not set' >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+			t.Fatalf("write stub: %v", err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
+		got := capturetest.Stderr(t, a.announceKubeContext)
+		want := ":: platform: kubernetes (no kubeconfig context; acting as the pod's service account)"
+		if !strings.Contains(got, want) {
+			t.Errorf("stderr = %q, want %q", got, want)
+		}
+		if a.kubeContext != "" || a.Cfg.K8s.Context != "" || a.contextErr != nil {
+			t.Errorf("kubeContext = %q, config context = %q, err = %v, want nothing pinned and no error",
+				a.kubeContext, a.Cfg.K8s.Context, a.contextErr)
+		}
+	})
+	t.Run("a kubectl that cannot answer stops the run and pins nothing", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the stub is a shell script")
+		}
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write stub: %v", err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cfg, err := config.Load(writeStandaloneEnv(t), config.K8s)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		a := &App{Cfg: cfg, Platform: config.K8s, Runner: engine.NewExec(os.Stderr, false)}
+		capturetest.Stderr(t, a.announceKubeContext)
+		if a.kubeContext != "" || a.Cfg.K8s.Context != "" {
+			t.Errorf("kubeContext = %q, config context = %q, want nothing pinned", a.kubeContext, a.Cfg.K8s.Context)
+		}
+		if a.contextErr == nil || !strings.Contains(a.contextErr.Error(), "the kubeconfig context could not be read") ||
+			!strings.Contains(a.contextErr.Error(), "set kubernetes.context in env.yaml, or fix the kubeconfig") {
+			t.Errorf("contextErr = %v, want the unreadable-context error with its hint", a.contextErr)
 		}
 	})
 	t.Run("a platform that is not kubernetes names nothing", func(t *testing.T) {
@@ -158,6 +210,37 @@ func TestAnnounceKubeContext(t *testing.T) {
 			t.Errorf("kubeContext = %q, stderr = %q, want nothing on docker", a.kubeContext, got)
 		}
 	})
+}
+
+// TestKubePlatformLineIsOneLine: the Kubernetes platform line is printed once, its source note
+// first and the context after it, joined with "; " inside one parenthesis; with no note and no
+// context it prints nothing.
+func TestKubePlatformLineIsOneLine(t *testing.T) {
+	for _, tc := range []struct{ note, extra, want string }{
+		{"from ./env.yaml", "context prod", ":: platform: kubernetes (from ./env.yaml; context prod)"},
+		{"--platform", "context prod", ":: platform: kubernetes (--platform; context prod)"},
+		{"from ./env.yaml", "no kubeconfig context; acting as the pod's service account",
+			":: platform: kubernetes (from ./env.yaml; no kubeconfig context; acting as the pod's service account)"},
+		{"selected", "", ":: platform: kubernetes (selected)"},
+		{"", "", ""},
+	} {
+		a := &App{platformNote: tc.note}
+		got := strings.TrimSpace(capturetest.Stderr(t, func() { a.kubePlatformLine(tc.extra) }))
+		if got != tc.want {
+			t.Errorf("note %q, extra %q: line = %q, want %q", tc.note, tc.extra, got, tc.want)
+		}
+		if a.platformNote != "" {
+			t.Errorf("the note must be spent once printed, got %q", a.platformNote)
+		}
+	}
+	// resolvePlatform holds a Kubernetes line back and prints a container one at once.
+	a := &App{}
+	if got := capturetest.Stderr(t, func() { a.announcePlatform(config.K8s, "from e.yaml") }); got != "" || a.platformNote != "from e.yaml" {
+		t.Errorf("kubernetes: stderr = %q, note = %q, want it held for load", got, a.platformNote)
+	}
+	if got := capturetest.Stderr(t, func() { a.announcePlatform(config.Podman, "selected") }); !strings.Contains(got, ":: platform: podman (selected)") {
+		t.Errorf("podman: stderr = %q, want its line at once", got)
+	}
 }
 
 // TestClusterCLILine: the cluster command shown in a warning is the program, then the

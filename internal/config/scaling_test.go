@@ -850,8 +850,8 @@ func TestScalingMaxPoolIsAnUnknownKey(t *testing.T) {
 	if strings.Contains(err.Error(), "was removed") {
 		t.Errorf("the removal message is gone with the key, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "docs/migration.md") {
-		t.Errorf("an unknown scaling key should point at docs/migration.md like every unknown key, got: %v", err)
+	if !strings.Contains(err.Error(), "expected one of:") {
+		t.Errorf("an unknown scaling key should list the keys the block takes, got: %v", err)
 	}
 }
 

@@ -193,7 +193,10 @@ const brokerStartLong = "Starts what `broker deploy` already created; it does no
 
 const brokerStopLong = "Scales the broker to zero replicas, or stops the container, without\n" +
 	"deleting anything.\n\n" +
-	"This takes messaging down until `broker start` brings it back."
+	"This takes messaging down until `broker start` brings it back.\n\n" +
+	"On docker, with docker.restart `always` (the default), the container starts\n" +
+	"again when the docker daemon or the host restarts. On podman the unit stays\n" +
+	"stopped until the next boot; a rootless unit starts at boot with linger."
 
 func newBrokerStartCmd(app *App) *cobra.Command {
 	return withLong(dispatchLeaf(app, "start", "Start a broker that is deployed but not running",
@@ -829,7 +832,7 @@ func newValidateCmd(app *App) *cobra.Command {
 // deliberately NOT here, because only the broker has a previous container to read.
 func addLogFlags(c *cobra.Command, app *App) {
 	c.Flags().BoolVarP(&app.follow, "follow", "f", false, "keep streaming new lines instead of exiting")
-	c.Flags().StringVar(&app.tail, "tail", "", "print only this many trailing lines (a count, or `all`)")
+	c.Flags().StringVar(&app.tail, "tail", "", "print only the last `count` lines (0: only what is logged next); leave it out for every line")
 	c.Flags().StringVar(&app.since, "since", "", "read only lines newer than this duration (e.g. 30s, 5m, 2h)")
 	c.Flags().BoolVar(&app.timestamps, "timestamps", false, "prefix each line with its timestamp")
 	registerFlagCompletion(c, "tail", cobra.NoFileCompletions)
@@ -840,8 +843,8 @@ func addLogFlags(c *cobra.Command, app *App) {
 // kubectl client and the container engines read the same options, so the flags are read in
 // one place and a second copy is not how one of them would quietly lose one.
 //
-// --tail is a count or `all`: `all` (and unset) mean every line, a count is Tail, and `0`
-// is FromNow, since a Tail of 0 asks for every line. --since is canonicalised through Go's
+// --tail is a count and never a word: unset means every line, a count is Tail, and `0` is
+// FromNow, since a Tail of 0 asks for every line. --since is canonicalised through Go's
 // duration parser first, so a free-form operator string never needs charset checking --
 // round-tripping through a trusted parser beats enumerating bad characters.
 func logOptions(a *App) (runner.LogOptions, error) {
@@ -850,13 +853,13 @@ func logOptions(a *App) (runner.LogOptions, error) {
 		return runner.LogOptions{}, err
 	}
 	o := runner.LogOptions{Follow: a.follow, Timestamps: a.timestamps, Since: since}
-	if a.tail == "" || a.tail == "all" {
+	if a.tail == "" {
 		return o, nil
 	}
 	n, err := strconv.Atoi(a.tail)
 	if err != nil || n < 0 {
 		return runner.LogOptions{}, exitcode.AsUsage(fmt.Errorf(
-			"--tail %q is not a line count: use a whole number, 0 for only what is logged next, or all", a.tail))
+			"--tail %q is not a line count: use a whole number, or 0 for only what is logged next; leave --tail out for every line", a.tail))
 	}
 	if n == 0 {
 		o.FromNow = true

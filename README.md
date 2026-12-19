@@ -48,7 +48,6 @@ needs and is safe to re-run.
 | [docs/configuration.md](docs/configuration.md) | The env file: keys, platform detection, scaling, secrets, replication, the client keys, `convert` |
 | [docs/operations.md](docs/operations.md) | Day-2: preflight, config order, HA mechanics, re-deploying, removal, data replication, upgrades, troubleshooting |
 | [docs/developer.md](docs/developer.md) | Build, dev-script tasks, gates, goldens, releases, repo layout |
-| [docs/migration.md](docs/migration.md) | Moving an env file from an earlier release: old and new key paths, keys that went, new defaults, the Secret change |
 | [docs/container-security.md](docs/container-security.md) | The container security rules every platform must satisfy, and how each is expressed -- written to be reused in other projects |
 | [docs/parity.md](docs/parity.md) | Where this tool and its sibling solmq-conn-util agree and differ on Docker, Podman and Kubernetes |
 | [env/sample.yaml](env/sample.yaml) | The annotated schema -- what a bare `solace-util examples` prints, committed for reference |
@@ -73,10 +72,13 @@ needs) are in
 ## Get the binary
 
 Download the release binary for your platform. `solace-util version` prints its version,
-the Go toolchain, and the OS/arch it was built for:
+the Go toolchain, and the OS/arch it was built for, then a blank line and a one-line
+support notice:
 
 ```
 solace-util v1.2.3 go1.27.0 linux/amd64
+
+Supported by Solace Professional Services only
 ```
 
 ## Shell completion
@@ -159,8 +161,7 @@ At minimum set `image.name`, `image.tag`, `kubernetes.name`, `kubernetes.namespa
 want the operator to generate one -- see
 [The admin Secret](docs/configuration.md#the-admin-secret). Only `validate`, `deploy` and
 `generate` need the whole file; every other command needs only the keys it uses
-([How the file is loaded](docs/configuration.md#how-the-file-is-loaded)). An env file from an
-earlier release needs its keys moved first: [docs/migration.md](docs/migration.md).
+([How the file is loaded](docs/configuration.md#how-the-file-is-loaded)).
 
 1. Render the broker manifest to see exactly what would be applied. This needs no cluster
    at all -- `generate` never contacts one and runs nothing:
@@ -318,7 +319,7 @@ The full surface -- every command, argument, and flag with its default -- is
 | `broker perform shell-script <file>` | all | Run a host shell script inside the broker |
 | `broker perform data-replication` | all | Move each message-VPN's replication role across the DR pair; **interrupts message flow for every VPN it moves** |
 | `examples` | all | Write a starting env file (`--platform <p>`, `-o <file>`). Bare, it writes the full schema |
-| `convert <bash-env-file>` | all | Turn a legacy bash env file into YAML |
+| `convert <bash-env-file>` | all | Turn a bash env file into YAML |
 
 Two rules apply everywhere:
 
@@ -358,8 +359,8 @@ command that cannot use it is refused by name rather than quietly ignored.
 
 The program a command runs is named by the env file's `cli` keys (`kubernetes.cli`,
 `docker.cli`, `podman.cli`): any single program, a bare name or an absolute path, run
-directly. When it is not the standard one the tool says so once, up front, and goes on; there
-is no `--allow-command`. See [The client keys are
+directly. When it is not the standard one the tool says so once, up front, and goes on. See
+[The client keys are
 executable content](docs/configuration.md#the-client-keys-are-executable-content).
 
 There is no global `--yes` and no `--dry-run`. Confirmation is per-command: only the
@@ -370,3 +371,21 @@ an artifact instead of applying it, use `generate <target>`.
 
 Before anything changes, every mutating command runs one cheap read-only probe -- see
 [The preflight](docs/operations.md#the-preflight).
+
+## Output and exit codes
+
+Every message starts with a lower-case tag: `[ ok ]`, `[warn]`, `[fail]`, `[info]` or
+`[skip]`. A step in progress is marked `::`, and a message that continues on further lines
+starts each with `>`. Every command that changes something ends with one closing line
+(`[ ok ] deploy podman`). A command that checks or reports (`validate`, `status`) ends with
+`--- summary` and one line with the tally (`[fail] validate: 2 ok, 0 warn, 1 skip, 1 fail`). A
+command whose stdout is the artifact, and `logs`, `cli` and `shell`, print none.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | It did what it was asked, or a question was answered no and nothing was changed |
+| 1 | The request was sensible and could not be done, or a row of a check is `[fail]` |
+| 2 | The request itself was wrong: the command line or the env file |
+
+A script may retry a 1 and must not retry a 2. See [Output](docs/operations.md#output) and
+[Exit codes](docs/operations.md#exit-codes).

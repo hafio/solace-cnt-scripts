@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/hafio/go-deploy-utility/output"
 	"solace/internal/config"
 	"solace/internal/engine"
+	"solace/internal/k8s"
 )
 
 // App is the shared context threaded through every command: the parsed global
@@ -77,7 +79,7 @@ type App struct {
 	restart     bool     // deploy broker --restart (bounce a running broker)
 	out         string   // --out/-o: write the rendered artifact here instead of stdout
 	follow      bool     // logs --follow/-f: keep streaming instead of printing a snapshot
-	tail        string   // logs --tail: how many trailing lines (a count, or "all")
+	tail        string   // logs --tail: how many trailing lines (a count; empty is every line)
 	since       string   // logs --since: how far back to read, canonicalised as a duration
 	timestamps  bool     // logs --timestamps: prefix each line with its time
 	previous    bool     // logs broker --previous: the PREVIOUS container's logs (kubernetes only)
@@ -150,6 +152,14 @@ type App struct {
 	// could not be resolved, when the platform is not Kubernetes, or under a
 	// test-supplied runner -- the prompts drop the clause rather than guess.
 	kubeContext string
+
+	// platformNote is the Kubernetes platform line's own note ("from ./env.yaml",
+	// "--platform", "selected"), held by resolvePlatform until load prints the line.
+	platformNote string
+
+	// contextErr is why the run's kubeconfig context could not be read (announceKubeContext):
+	// the run ends with it before its command does anything (wireClosing).
+	contextErr error
 }
 
 // load resolves the env file for the app's platform and builds the config +
@@ -195,12 +205,17 @@ func (a *App) load(cmd *cobra.Command) error {
 		// A test-supplied runner: it does not execute, so there are no binaries
 		// worth resolving and announcing.
 		a.Runner = a.NewRunner(a)
+		if a.Platform == config.K8s {
+			a.kubePlatformLine("")
+		}
 		return nil
 	}
 	a.Runner = engine.NewExec(os.Stderr, a.Verbose)
 	if a.willExecute(cmd) {
 		a.announceCommands()
 		a.announceKubeContext()
+	} else if a.Platform == config.K8s {
+		a.kubePlatformLine("")
 	}
 	return nil
 }
@@ -266,8 +281,9 @@ func (a *App) hostname() (string, error) {
 	return strings.TrimSpace(h), err
 }
 
-// announceKubeContext resolves and reports the kubeconfig context every kubectl
-// call in this run will land in, beside the `using kubectl:` line.
+// announceKubeContext resolves the kubeconfig context every kubectl call in this run will
+// land in, pins the run to it, and reports it as the platform line, beside the `using
+// kubectl:` line.
 //
 // It is the one fact the preamble was missing that an operator cannot recover
 // from anywhere else. The env file names a namespace, never a cluster: which
@@ -279,26 +295,37 @@ func (a *App) hostname() (string, error) {
 //
 // The client's Pin reads `config current-context`, which reads the kubeconfig file and
 // contacts nothing, so this costs no round trip and works against an unreachable
-// cluster. With kubernetes.context set the context is that one and nothing runs.
+// cluster. With kubernetes.context set the context is that one and nothing runs. The answer
+// is written into the run's config (Config.K8s.Context), which every client of the run is
+// built from, so no later call can land in a context the kubeconfig has drifted to since.
 //
-// Like announceCommands it never fails: a kubeconfig with no current context is
-// a real state (a fresh install, or kubernetes.contextFile pointing somewhere bare) and
-// the first real call reports it far better than a preamble could. kubectl's own
-// stderr still reaches the operator when that happens, which is left alone deliberately:
-// a kubeconfig with no current context is about to fail every call, and saying so once
-// here is a head start, not noise.
+// With no current context at all (kubectl inside a pod) nothing is pinned and the line says
+// the run acts as the pod's service account. Either way the line is the run's one Kubernetes
+// platform line, its source note first (kubePlatformLine). Any other failure to read it stops
+// the run: a context that cannot be read could land the work in a cluster nobody chose, so
+// contextErr ends the run before its command does anything.
 func (a *App) announceKubeContext() {
 	if a.Platform != config.K8s {
 		return
 	}
 	kc, err := kube.New(engine.Setup(engine.NoEnv(a.Runner)), a.Cfg.KubeConfig())
 	if err != nil {
+		a.kubePlatformLine("")
 		return
 	}
 	pinned, _, err := kc.Pin(bg())
-	if ctx := pinned.Context(); err == nil && ctx != "" {
+	switch ctx := pinned.Context(); {
+	case errors.Is(err, runner.ErrNoContext):
+		a.kubePlatformLine("no kubeconfig context; acting as the pod's service account")
+	case err == nil && ctx != "":
 		a.kubeContext = ctx
-		step("kube-context: %q", ctx) // engine output, so quoted before it reaches a terminal
+		a.Cfg.K8s.Context = ctx
+		a.kubePlatformLine("context " + ctx)
+	default:
+		a.kubePlatformLine("")
+		if err != nil {
+			a.contextErr = k8s.ContextUnreadable(err)
+		}
 	}
 }
 

@@ -81,10 +81,20 @@ func wireClosing(app *App, c *cobra.Command) *cobra.Command {
 	}
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		app.tally = &output.Tally{}
+		if app.contextErr != nil {
+			return app.closeCommand(cmd, app.contextErr)
+		}
 		return app.closeCommand(cmd, run(cmd, args))
 	}
 	return c
 }
+
+// alreadyReported is an error whose cause is already on the screen as its own [fail] row, so
+// the command ends with the bare closing line, `[fail] <what>`, and no second copy of the cause.
+type alreadyReported struct{ err error }
+
+func (e alreadyReported) Error() string { return e.err.Error() }
+func (e alreadyReported) Unwrap() error { return e.err }
 
 // closeCommand is the one ending of every wrapped command, from its function's error.
 func (a *App) closeCommand(cmd *cobra.Command, err error) error {
@@ -103,6 +113,11 @@ func (a *App) closeCommand(cmd *cobra.Command, err error) error {
 	if err != nil {
 		if output.Printed(err) {
 			return err
+		}
+		var rep alreadyReported
+		if errors.As(err, &rep) {
+			progress().Fail("%s", what)
+			return fmt.Errorf("%w: %w", &output.FailedError{What: what, Failed: 1}, err)
 		}
 		return fmt.Errorf("%s: %w", what, err)
 	}

@@ -14,9 +14,11 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/spf13/cobra"
 
 	"solace/internal/config"
 	"solace/internal/engine"
+	"solace/internal/k8s"
 )
 
 // runCtrStderr runs args against the container-standalone env over the echo seam and returns
@@ -156,6 +158,39 @@ func TestEachKindOfEndingClosesAsDeclared(t *testing.T) {
 	a.out = "x.yaml"
 	if errOut := capturetest.Stderr(t, func() { _ = a.closeCommand(gen, nil) }); !strings.Contains(errOut, "[ ok ] generate docker") {
 		t.Errorf("an artifact written to a file: stderr %q, want the closing line", errOut)
+	}
+	// An error whose cause is already on the screen ends with the bare closing line, once.
+	cause := alreadyReported{runner.ErrTimedOut}
+	if errOut := capturetest.Stderr(t, func() { err = a.closeCommand(gen, cause) }); errOut != "[fail] generate docker\n" ||
+		!output.Printed(err) || !errors.Is(err, runner.ErrTimedOut) || exitcode.Code(err) != 1 {
+		t.Errorf("an error already reported: stderr %q, err %v, want the bare closing line, printed, cause kept, exit 1", errOut, err)
+	}
+}
+
+// TestAnUnreadableContextEndsTheRunBeforeItsCommand: a kubeconfig context that could not be
+// read (App.contextErr) ends the command through the usual closing path -- the verb and the
+// platform, the cause, the way on, exit 1 -- and the command itself is never run.
+func TestAnUnreadableContextEndsTheRunBeforeItsCommand(t *testing.T) {
+	ran := false
+	cmd := &cobra.Command{Use: "remove", RunE: func(*cobra.Command, []string) error { ran = true; return nil }}
+	a := &App{Platform: config.K8s, contextErr: k8s.ContextUnreadable(errors.New("kubectl is broken"))}
+	wireClosing(a, cmd)
+	err := cmd.RunE(cmd, nil)
+	if ran {
+		t.Error("the command ran although the context could not be read")
+	}
+	for _, want := range []string{"remove kubernetes: the kubeconfig context could not be read: kubectl is broken",
+		"set kubernetes.context in env.yaml, or fix the kubeconfig"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to say %q", err, want)
+		}
+	}
+	if got := exitcode.Code(err); got != 1 {
+		t.Errorf("exit code = %d, want 1", got)
+	}
+	a.contextErr = nil
+	if err := cmd.RunE(cmd, nil); err != nil || !ran {
+		t.Errorf("with a readable context: err = %v, ran = %v, want the command run", err, ran)
 	}
 }
 

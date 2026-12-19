@@ -33,8 +33,7 @@ explains the keys; those are the things you start from.
 - [Secrets](#secrets)
 - [Replication](#replication)
 - [The client keys are executable content](#the-client-keys-are-executable-content)
-- [Keys from earlier releases](#keys-from-earlier-releases)
-- [Migrating from the bash env files](#migrating-from-the-bash-env-files-solace-util-convert)
+- [Converting a bash env file](#converting-a-bash-env-file-solace-util-convert)
 
 ## Choosing the env file
 
@@ -58,20 +57,11 @@ Every command reads one YAML env file, selected with `-e`/`--env`. The value is 
 When no candidate exists the error names every path that was tried.
 
 Decoding is **strict**: an unknown or misspelled key is a hard error that names the key by
-its full path and its line, and points at this page and [migration.md](migration.md), which
-lists every key an earlier release spelled differently. A value of the wrong kind is named the
+its full path and its line, and points at this page. A value of the wrong kind is named the
 same way (`line 9: docker.network.ports takes a list`) and never echoed. A file that is not
-YAML at all is reported as such -- and if it looks like a legacy bash env file, the error
+YAML at all is reported as such -- and if it looks like a bash env file, the error
 points at `solace-util convert`
-([below](#migrating-from-the-bash-env-files-solace-util-convert)).
-
-A file written for an earlier release needs its keys moved by hand:
-[migration.md](migration.md) has the old and new path of every one.
-
-Rows marked *(step 2)* below are keys the loader checked from step 1 of the shared-module
-adoption and that take effect on the generated artifacts from step 2. They all apply now. The
-first deploy after upgrading redeploys, because the labels, the compose project name and the
-deploy digest in the artifacts changed (see [migration.md](migration.md)).
+([below](#converting-a-bash-env-file-solace-util-convert)).
 
 ### How the file is loaded
 
@@ -116,18 +106,17 @@ So `/srv/solace/env/prod.yaml` declaring `tls.cert: certs/tls.crt` means
 is left exactly as written.
 
 The reason is not tidiness. A **podman** `Volume=` source with no leading separator is read
-by podman as the name of a *named volume*, so a relative certificate path made podman
+by podman as the name of a *named volume*, so a relative certificate path makes podman
 create an empty volume and mount it over the real certificate -- no error, unit starts,
 broker starts, and TLS is not what you configured. systemd gives a unit no useful working
-directory, so there was never a current directory that would have made the relative form
-work.
+directory, so a relative path has nothing to resolve against.
 
 Two fields deliberately do **not** follow the rule:
 
 | Field | Why |
 | --- | --- |
 | `<docker\|podman>.dataDir` | **Required absolute** instead. It is the host side of a bind mount *and* what `broker remove --delete-data` empties (the directory itself stays), so quietly changing which directory that points at is not a fix. The starters already satisfy it: docker's `/opt/solace/data`, and podman's `~/solace/data`, which expands at load and sits where a rootless deploy can create it |
-| `kubernetes.contextFile`, `replication.sites[].via.kubernetes.contextFile` | Expanded (a leading `~`) but never rebased: the cluster CLI reads it as `--kubeconfig`, relative to the directory you run the command from, exactly as it always has |
+| `kubernetes.contextFile`, `replication.sites[].via.kubernetes.contextFile` | Expanded (a leading `~`) but never rebased: the cluster CLI reads it as `--kubeconfig`, relative to the directory you run the command from |
 
 Host paths are also **character-checked**, and the rule is deliberately looser than the one
 for the [client keys](#the-client-keys-are-executable-content): a path may carry a
@@ -144,7 +133,6 @@ resolution.
 
 **A leading `~` expands to your own home directory, in every path key, `kubernetes.contextFile`
 included.** `~`, or `~/...`, or `~\...`, expands to `os.UserHomeDir()` -- the home directory of
-field.** `~`, or `~/...`, or `~\...`, expands to `os.UserHomeDir()` -- the home directory of
 whoever is **running this tool** -- before the relative-path rule above ever sees it, so the
 expanded value is already absolute and is never joined onto the env file's directory. A tilde
 anywhere else in the value is left alone, which is what keeps an 8.3 short name like
@@ -235,7 +223,7 @@ Common optional knobs:
 | --- | --- | --- |
 | `redundancy.<primary\|backup\|monitor>.name` | this host's hostname (standalone containers only) | The broker's **routername**, and the container's hostname. Lower-case letters, digits, `-` and `.` only, as RFC 1123 host-name labels (a label may not start or end with `-`, or be empty): an upper-case letter is refused, never lowered. On docker/podman in HA all three are **mandatory**: each is the key of that node's entry in the group table every host renders (`redundancy_group_node_<name>_connectvia`), and a host knows its own name and no other machine's, so one it filled in itself would build a table the other two disagree with. In standalone it is optional -- there is one node, it is always this host, so the host's own OS hostname is used when the key is omitted, and the run says so; a hostname that breaks the rule above is refused and the key must be stated. Not read on Kubernetes, where the operator names the pods after `kubernetes.name` |
 | `redundancy.enabled` | `false` | `true` = HA group (primary+backup+monitor); `false` = single standalone broker. HA provisions three brokers, so it must be asked for explicitly. The group's members live under `redundancy.<primary\|backup\|monitor>.<name\|addr>` and the key they authenticate with under `redundancy.psk` |
-| `extraHosts` *(step 2)* | -- | docker and podman only: entries for the container's `/etc/hosts`, each `ip` (an IPv4 or IPv6 literal, or `host-gateway`, which podman accepts from 5.3) with a list of `hostnames`, each name once across the whole list. Written to docker's `extra_hosts` and podman's `AddHost=`. `AddHost=` needs podman 5.3: `validate` errors on a podman below 5.3 (the message ends "or remove extraHosts") and `deploy` warns and goes on; a podman version that cannot be read is a warning in both. **Refused at load on Kubernetes, by every command**: the operator's resource has no field for host entries, so the pods would never get them -- resolve the names in the cluster's DNS instead |
+| `extraHosts` | -- | docker and podman only: entries for the container's `/etc/hosts`, each `ip` (an IPv4 or IPv6 literal, or `host-gateway`, which podman accepts from 5.3) with a list of `hostnames`, each name once across the whole list. Written to docker's `extra_hosts` and podman's `AddHost=`. `AddHost=` needs podman 5.3: `validate` errors on a podman below 5.3 (the message ends "or remove extraHosts") and `deploy` warns and goes on; a podman version that cannot be read is a warning in both. **Refused at load on Kubernetes, by every command**: the operator's resource has no field for host entries, so the pods would never get them -- resolve the names in the cluster's DNS instead |
 | `replication.*` | -- | A DR pair: two SEPARATE brokers, each message-VPN active at one site and standby at the other. Not `redundancy`, which is the three nodes of one HA group -- a replicated deployment usually has both, an HA group at each site. Omit the section entirely unless this broker replicates; see [Replication](#replication) |
 | `image.registry` | docker.io | The registry host alone, with an optional `:port` (`registry.example.com:5000`); a path is refused here and goes in `image.name`. All `image.*` parts are held to the image-reference grammar at load, since each is written as-is into the quadlet unit, the compose file and the CR, where a newline or a space would add keys of its own |
 | `kubernetes.storage.class` | cluster default | StorageClass for the broker PVCs, a DNS-1123 subdomain |
@@ -248,11 +236,11 @@ Common optional knobs:
 | `docker.cli` | `docker` | The engine program, held to the same rules as `kubernetes.cli` and run with `docker`'s arguments; the tool says when it is not `docker`. A program that is not `docker` must accept the same arguments |
 | `docker.compose` | `plugin` | `plugin` (`docker compose`, the default) or `standalone` (the v1 `docker-compose` binary, for a host that carries only that). The compose file goes to it on stdin (`-f -`), with `--project-directory` set to the env file's directory, and is never written to disk. `standalone` has no `--context` flag, so it cannot be combined with `docker.context` |
 | `docker.context` | -- | The docker context every docker and compose command runs against, passed as `--context` |
-| `docker.projectName` *(step 2)* | `solace-event-brokers` | The compose project name: lower-case letters, digits, `_` and `-`, starting with a letter or digit. Written as the compose file's `name:`. An earlier build derived the project from `docker.name`, lower-cased with anything outside `[a-z0-9_-]` folded to `-`, so **take the old project down first** -- see [migration.md](migration.md#before-you-start-take-the-old-compose-project-down) |
-| `<docker\|podman>.restart` *(step 2)* | `always` | The restart policy, written to the compose file or the quadlet unit. docker: `no`, `always`, `unless-stopped` or `on-failure`; podman: `no`, `on-success`, `on-failure`, `on-abnormal`, `on-watchdog`, `on-abort` or `always` |
-| `<docker\|podman>.imagePullPolicy` *(step 2)* | `missing` | When the engine pulls the image, written to the compose file or the quadlet unit. docker: `always`, `missing`, `never`, `daily`, `weekly` or `if_not_present`; podman: `always`, `missing`, `never` or `newer` |
-| `<docker\|podman>.runAs` | the image's own user | The `uid:gid` the container runs as, numbers only. The word `default` says the same as leaving it out: this tool's default, which is `1000001:0` on docker and rootful podman and `1000:0` on rootless podman. Replaces `container.runUser`, which also took names |
-| `<docker\|podman>.readOnlyRoot` *(step 2)* | `false` | `true` or `false`. This tool supports no read-only root file system, so `true` is refused at load by every command, naming the key: remove it or set `false` |
+| `docker.projectName` | `solace-event-brokers` | The compose project name: lower-case letters, digits, `_` and `-`, starting with a letter or digit. Written as the compose file's `name:`. The `docker compose up` and `down` calls this tool makes pass it as `-p` |
+| `<docker\|podman>.restart` | `always` | The restart policy, written to the compose file or the quadlet unit. docker: `no`, `always`, `unless-stopped` or `on-failure`; podman: `no`, `on-success`, `on-failure`, `on-abnormal`, `on-watchdog`, `on-abort` or `always` |
+| `<docker\|podman>.imagePullPolicy` | `missing` | When the engine pulls the image, written to the compose file or the quadlet unit. docker: `always`, `missing`, `never`, `daily`, `weekly` or `if_not_present`; podman: `always`, `missing`, `never` or `newer` |
+| `<docker\|podman>.runAs` | `1000001:0` (docker, rootful podman); `1000:0` (rootless podman) | The `uid:gid` the container runs as, numbers only. The word `default` says the same as leaving it out: this tool's default, which is `1000001:0` on docker and rootful podman and `1000:0` on rootless podman. |
+| `<docker\|podman>.readOnlyRoot` | `false` | `true` or `false`. This tool supports no read-only root file system, so `true` is refused at load by every command, naming the key: remove it or set `false` |
 | `<docker\|podman>.dataDir` | `/opt/solace/data` | **Absolute** host directory bind-mounted as the broker's data, below the file system root (`/` is refused, however it is spelled), and in a Windows form (a drive letter, a leading `\`) only on Windows, and held to the grammar of the file that carries it (compose for docker, the quadlet unit for podman): a `:` after the root, and on podman whitespace, `$`, a quote or a backtick, are refused; also what `broker remove --delete-data` empties (the directory itself stays). See [above](#relative-paths-resolve-against-the-env-file-not-the-current-directory) |
 | `<docker\|podman>.healthCheck.enabled` | `false` | Adds an engine health check polling the broker's own `/health-check/readiness` on port 5550 every 5s, so `docker ps` and podman's auto-restart see readiness rather than liveness. Needs broker **10.26 or later** and a version-numbered `image.tag`; set `healthCheck.cmd` to supply your own probe instead (which skips the version check). A custom probe runs inside the container under `no-new-privileges`, so it cannot use `su`, `sudo` or a setuid helper -- see [What the broker cannot gain](operations.md#what-the-broker-cannot-gain). It may not have an empty argument, a control or invisible character, or a byte that is not valid UTF-8; on **podman** a token may not hold whitespace or a shell character either (load refuses it, naming `podman.healthCheck`), because the unit carries the probe as one command line. Its `interval`, `timeout` and `startPeriod` are **whole seconds** (`5s`, `1m30s`; `1.5s` and `500ms` are refused): `startPeriod` may be `0s`, the other two must be above zero, and `retries` is 1 or more. Container-only by design -- on Kubernetes the operator already probes the pods |
 | `kubernetes.secrets.tls.existing` | -- | Name of a TLS Secret that already exists. Naming it **is** what enables the CR's TLS block when this file holds no certificate; with `tls.cert`/`tls.certKey` set the Secret is built by this tool as `<kubernetes.name>-tls` and naming one as well is an error -- see [Bring your own TLS Secret](#bring-your-own-tls-secret). The cert/key files themselves stay platform-neutral under `tls.*` |
@@ -265,15 +253,20 @@ Common optional knobs:
 | `kubernetes.imagePullPolicy` | `IfNotPresent` | `Always` \| `IfNotPresent` \| `Never` |
 | `kubernetes.secrets.credentials.existing` | -- | Name of a Secret that already exists and holds the broker's admin credentials, which the CR's `adminCredentialsSecret` references. With `semp.adminPass` set this tool builds `<kubernetes.name>-admin` instead and naming one as well is an error; with neither, the operator generates `<kubernetes.name>-pubsubplus-admin-creds`. See [The admin Secret](#the-admin-secret) |
 | `kubernetes.secrets.additionalUsers.existing` | -- | Name of a Secret that already exists and carries the additional users' credentials; with `semp.additionalUsers` set this tool builds `<kubernetes.name>-additional-users` instead |
-| `kubernetes.resources.memory` | the tier's memory | Message-node pod memory, a Kubernetes quantity (`3410Mi`, `4Gi`), at least the tier's memory (see [Scaling tiers](#scaling-tiers)). Replaces `kubernetes.msgNode.mem`. There is no cpu key: CPU is fixed by `scaling.maxConnections` |
+| `kubernetes.resources.memory` | the tier's memory | Message-node pod memory, a Kubernetes quantity (`3410Mi`, `4Gi`), at least the tier's memory (see [Scaling tiers](#scaling-tiers)). There is no cpu key: CPU is fixed by `scaling.maxConnections` |
 | `kubernetes.service.type` | `LoadBalancer` | `ClusterIP`, `NodePort` or `LoadBalancer`: the broker Service's type |
 | `kubernetes.service.loadBalancer.ip` / `.ipPool` | -- | The MetalLB requested address and address-pool name; allowed only with type `LoadBalancer`. `ip` is one IP address, or for a dual-stack Service one IPv4 and one IPv6 address joined by a comma, as MetalLB's `loadBalancerIPs` annotation reads it; `ipPool` names an IPAddressPool, a DNS-1123 subdomain |
 | `kubernetes.service.annotations` | -- | A map of extra Service annotations; key and value are quoted for you. An empty key is refused |
-| `kubernetes.placement.spread` *(step 2)* | `preferred` | `none`, `preferred` or `required`: how the built-in one-broker-per-host spread is asked for: `none` writes no built-in anti-affinity term, `preferred` writes a preferred term weighted by `antiAffinityWeight`, `required` writes a required term (which has no weight). `kubernetes.placement.podAntiAffinity` is refused unless `spread` is `none`, since the spread is the built-in anti-affinity term. |
+| `kubernetes.placement.spread` | `preferred` | `none`, `preferred` or `required`: how the built-in one-broker-per-host spread is asked for: `none` writes no built-in anti-affinity term, `preferred` writes a preferred term weighted by `antiAffinityWeight`, `required` writes a required term (which has no weight). `kubernetes.placement.podAntiAffinity` is refused unless `spread` is `none`, since the spread is the built-in anti-affinity term. |
 | `kubernetes.placement.antiAffinityNamespaces` | `kubernetes.namespace` | The namespaces the built-in spread term looks in for other brokers, each a DNS-1123 label |
 | `kubernetes.placement.nodeAffinity` | -- | `preferred` (weighted terms, each a `match` list) and `required` (one `match` list) of node-label expressions: a `key`, an `operator` (`In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt` or `Lt`, held to that list by every command, since the CR writes it bare) and `values` (required by `In`, `NotIn`, `Gt` and `Lt`) |
+| `kubernetes.placement.tolerationsPrimary` / `tolerationsBackup` / `tolerationsMonitor` | -- | Tolerations of that role's pods, a list of `key[=value]:effect` strings (`dedicated=solace:NoSchedule`; with no `=value` the toleration is `Exists`). Written into the CR's `nodeAssignment` for the role |
+| `kubernetes.placement.labelsPrimary` / `labelsBackup` / `labelsMonitor` | -- | Node labels the role's pods select, a list of `key: value` strings, each with a key, written as the role's `nodeSelector`. These are selectors: this tool never labels a node |
+| `kubernetes.placement.podAffinity` | -- | Pod affinity terms for every broker role: a list of `{weight, topologyKey, matchLabels, namespaces}`. `weight` 0 makes the term required and 1 to 100 makes it a preference with that weight; `topologyKey` is required (`kubernetes.io/hostname`); the pod selector is `matchLabels` only |
+| `kubernetes.placement.podAntiAffinity` | -- | The same shape as `podAffinity`, for anti-affinity terms. Refused unless `placement.spread` is `none` |
 | `kubernetes.operator.namespace` | `pubsubplus-operator-system` | Namespace the cluster-scoped EventBroker Operator is installed to and addressed in. Two rules, neither of which asks the cluster: use this when set, otherwise the fixed default `operator deploy` installs to. So every operator command resolves the SAME namespace, and this tool never searches a cluster to find one -- an unanchored name match could resolve to another team's operator. It is also the ONLY namespace the installed operator is looked for in when the identity may not list Deployments cluster-wide, so with such an identity set it to where an existing operator runs (see [Bringing up a fresh cluster](operations.md#bringing-up-a-fresh-cluster)). Stays optional; most deployments never set it |
 | `kubernetes.operator.image.name` / `.tag` | `solace/pubsubplus-eventbroker-operator`; `1.4.2` | The operator image `operator deploy` installs, in two parts. The operator states no registry of its own (`kubernetes.operator.image.registry` is an unknown key): the image is always `image.registry` followed by the name and tag, or the name and tag alone when `image.registry` is empty, and the operator's `regcred` Secret carries the `image.*` account. A tag starting `sha256:` is written as a digest reference |
+| `kubernetes.operator.watchBrokerNamespace` | `true` | `true` or `false`: whether the operator also watches `kubernetes.namespace`. `false` with an empty `watchNamespaces` watches every namespace |
 | `kubernetes.operator.watchNamespaces` | `""` | Comma-separated namespaces the operator watches, each a DNS-1123 label. `operator deploy` unions it with what the installed operator already watches (for an identity that may not list Deployments cluster-wide, an operator in `kubernetes.operator.namespace`), and adds `kubernetes.namespace` unless `watchBrokerNamespace: false`; `false` with an empty list watches every namespace |
 | `kubernetes.operator.resources.cpu` / `.memory` | `500m` / `512Mi` | The operator container's limits, Kubernetes quantities (no sign or exponent). These four operator keys are substituted into the operator bundle as-is, so each is checked at load |
 | `semp.additionalUsers` | -- | Extra CLI (management) users, each `{username, accessLevel, password\|passwordEnv}` with `accessLevel` one of `none`, `read-only`, `mesh-manager`, `read-write`, `admin`. Created at boot on every platform. The username starts with a lower-case letter, then lower-case letters, digits, `-` and `.`, 1-32 characters in all; on Kubernetes it may not contain `.` or `-` either, because the credentials ride the pod environment there and the kubelet drops variables whose names are not identifiers. See [Extra CLI users differ by platform](operations.md#extra-cli-users-differ-by-platform) |
@@ -284,7 +277,9 @@ Common optional knobs:
 | `broker.productKeys` | -- | The Solace licence keys `broker configure product-keys` applies. Strings, not paths |
 | `broker.domainCerts` | -- | CA certificates `broker configure domain-certs` loads: `dirs`, a list of directories walked one level deep, plus `files`, explicit `CA-NAME: full host path` entries. Neither is defaulted, so an env file configuring neither is a no-op. A `files` key is checked at LOAD against the same charset and 64-character cap a directory-derived name meets by construction, and an entry with no path is refused there too. The directory WALK waits for the command, since a directory absent from this machine must not fail a `deploy` that never touches certificates. See [operations.md](operations.md#post-deployment-configuration-order) |
 | `kubernetes.securityContext` | -- | `runAsUser` and `fsGroup` for the pod: both or neither, each a whole number in plain decimal digits, or the word `default` on both. A pair left unset (both ids) is written as `1000001` (user) and `1000002` (group and `fsGroup`), in each of the two blocks separately, so an unstated file gets both blocks. The word `default` on a pair writes no block for it, leaving the ids to the cluster: **OpenShift users write `default`**, since the cluster's security context constraint assigns the ids. `0` is refused: the operator would read it as its default, and it never meant root. The value is written into the CR unquoted, where `010` would be read as 8 and a newline as extra YAML, hence the strictness |
-| `kubernetes.containerSecurity` | -- | `runAsUser` and `runAsGroup` for the broker container, with the same rule (unset ids filled with `1000001` and `1000002`, `default` writing no block). `readOnlyRootFilesystem` is not a key: a read-only root filesystem is not supported, so it is an unknown key (see [migration.md](migration.md)). The CR has no `privileged` or `allowPrivilegeEscalation` field, so a rendered CR shows neither; the bundled operator 1.4.2 pins `privileged: false`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `capabilities: drop: [ALL]` and `seccompProfile: RuntimeDefault` on the broker container itself -- which makes the operator version part of the security posture, see [container-security.md](container-security.md) |
+| `kubernetes.containerSecurity` | -- | `runAsUser` and `runAsGroup` for the broker container, with the same rule (unset ids filled with `1000001` and `1000002`, `default` writing no block). `readOnlyRootFilesystem` is not a key: a read-only root filesystem is not supported, so it is an unknown key. The CR has no `privileged` or `allowPrivilegeEscalation` field, so a rendered CR shows neither; the bundled operator 1.4.2 pins `privileged: false`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `capabilities: drop: [ALL]` and `seccompProfile: RuntimeDefault` on the broker container itself -- which makes the operator version part of the security posture, see [container-security.md](container-security.md) |
+| `kubernetes.podAnnotations` | -- | Annotations written to the broker pods, a map of key to string value (`prometheus.io/scrape: "true"`). Keys and values are quoted for you. Written as the CR's `spec.podAnnotations` |
+| `kubernetes.podLabels` | -- | Labels written to the broker pods, a map of key to string value (`example.com/tier: messaging`). Keys and values are quoted for you. Written as the CR's `spec.podLabels` |
 | `kubernetes.service.ports` | -- (the operator's default) | The broker Service's ports, a list of `{name, port, targetPort, protocol}`: `port` is the Service's, `targetPort` the container's (unset: the same), `protocol` `TCP` (the default) or `UDP`. Every entry needs a `name` of at most 15 characters, which the operator copies to the broker container's port; two entries may not share a container port, and the shared check refuses two Service ports with the same port and protocol. **Unset, the CR carries no `service.ports`**, so the installed operator's own default list applies -- for the bundled operator, the 17 ports `solace-util examples` shows commented out, SSH on 2222 among them. A list you set REPLACES that default whole, so keep `tcp-ssh` if you want CLI over SSH; an empty list is the same as unset |
 | `scaling.*` | see [Scaling](#scaling) | Broker sizing, applied on every platform -- the CR's `spec.systemScaling` on Kubernetes, container environment variables on docker and podman |
 | `scaling.maxConnections` | `100` (Kubernetes) / `1000` (container) | The Solace scaling tier. Fixes how many cores the broker gets and defaults its memory on every platform -- see [Scaling tiers](#scaling-tiers) |
@@ -292,8 +287,11 @@ Common optional knobs:
 | `<docker\|podman>.resources.cpuset` | `0-(cores-1)` from the tier | WHICH host cpus the MESSAGING nodes may use -- `cpuset:` in the compose file, `PodmanArgs=--cpuset-cpus=` in the quadlet unit. A list or range of cpu ids (`0-3`, `0,2,4`) naming EXACTLY as many cpus as the tier sizes the broker for; which ones is yours. There is no `resources.cpu` key on docker or podman: it is an unknown key |
 | `<docker\|podman>.resources.monitorCpuset` | `0` | WHICH host cpu the HA monitor runs on. Exactly one id: the monitor gets a fixed 1 cpu and 2g whatever the tier, since it arbitrates quorum and carries no spool |
 | `<docker\|podman>.ulimits.core` | `-1` | The core-dump size limit: `-1` for unlimited -- Solace's recommendation, so a crash can be diagnosed -- or a size in bytes as a plain whole number. A dump is a copy of the broker's memory, credentials included, so `0` is the setting for a host where none may reach disk; whether one is written at all is still the host's `kernel.core_pattern`. Rendered as `core:` in the compose file and as both `Ulimit=core=` and `LimitCORE=` in the quadlet unit. The one tunable limit: `nofile` and `memlock` stay fixed |
-| `<docker\|podman>.network.mode` | -- (project network; podman `private`) | Every word is written as stated. Docker: `bridge`, `host` or `none`. Podman: `private`, `bridge`, `pasta`, `slirp4netns`, `host` or `none`. **Unset** is the project network on docker and `private` on podman, and the loader fills no default. A written `bridge` is docker's shared bridge, and on rootless podman it is podman's bridge. **`bridge` publishes `network.ports` and nothing else**, and `host` and `none` publish no ports at all (a `network.ports` list beside them is refused at load). Earlier builds defaulted to `host`, so a file that relied on that must now say `mode: host` or list `network.ports` -- see [the upgrade note](operations.md#what-the-broker-cannot-gain). `host` is an opt-in widening ([container-security.md](container-security.md), rule 1): the container shares the host's network namespace and every broker listener binds directly on the host's interfaces -- SEMP on 8080 (and 1943 with TLS), SMF on 55555, SSH on 2222 and the rest of the image's defaults -- so what can reach the broker is decided by the host firewall, not by this file. Either way the container listens only on unprivileged ports (8008/1443/1943 rather than 80/443/843), which is what lets it run as a non-root user. |
-| `<docker\|podman>.network.ports` | -- (publishes nothing) | What `bridge` publishes, never defaulted: with no list nothing is published on the host's interfaces, so other machines cannot reach the broker -- though containers on the same engine network, and on a rootful engine the host itself, still can at the container's own address. This tool reaches its own broker through `<runtime> exec`, which needs no published port; only an HA primary's calls to its backup do. Each entry is `host:container`, optionally bound to one address (`127.0.0.1:8080:8080`, `[::1]:8080:8080`) and suffixed `/tcp` or `/udp`; either side may be a `lo-hi` range, and a container range needs a host range of the same size. A bare port or range with no address (`8080`, `8300-8302/tcp`) is the same port on both sides, and the artifact writes it with both sides (`8080:8080`), since an engine handed it bare would publish it on a random host port; an entry with both sides is written as given. Checked in either mode, since each entry is written into the quadlet unit and the compose file. An HA member on bridge publishes its redundancy ports itself -- 8300-8302, 8741 and 55555 -- and, for `broker perform redundancy-test`, the backup's SEMP port (8080, or 1943 with TLS) must be reachable from the primary ([operations.md](operations.md#docker-and-podman-mechanics)). Binding a port to `127.0.0.1` keeps it off the network |
+| `<docker\|podman>.network.mode` | -- (project network; podman `private`) | Every word is written as stated. Docker: `bridge`, `host` or `none`. Podman: `private`, `bridge`, `pasta`, `slirp4netns`, `host` or `none`. **Unset** is the project network on docker and `private` on podman, and the loader fills no default. A written `bridge` is docker's shared bridge, and on rootless podman it is podman's bridge. **`bridge` publishes `network.ports` and nothing else**, and `host` and `none` publish no ports at all (a `network.ports` list beside them is refused at load). A broker that must stay on the host's network says `mode: host`, and one on `bridge` lists `network.ports` (see [Networking](operations.md#what-the-broker-cannot-gain)). `host` is an opt-in widening ([container-security.md](container-security.md), rule 1): the container shares the host's network namespace and every broker listener binds directly on the host's interfaces -- SEMP on 8080 (and 1943 with TLS), SMF on 55555, SSH on 2222 and the rest of the image's defaults -- so what can reach the broker is decided by the host firewall, not by this file. Either way the container listens only on unprivileged ports (8008/1443/1943 rather than 80/443/843), which is what lets it run as a non-root user. |
+| `<docker\|podman>.network.ports` | -- (publishes nothing) | What `bridge` publishes, never defaulted: with no list nothing is published on the host's interfaces, so other machines cannot reach the broker -- though containers on the same engine network, and on a rootful engine the host itself, still can at the container's own address. This tool reaches its own broker through `<runtime> exec`, which needs no published port; only an HA primary's calls to its backup do. Each entry is `host:container`, optionally bound to one address (`127.0.0.1:8080:8080`, `[::1]:8080:8080`) and suffixed `/tcp` or `/udp`; either side may be a `lo-hi` range, and a container range needs a host range of the same size. A bare port or range with no address (`8080`, `8300-8302/tcp`) is the same port on both sides, and the artifact writes it with both sides (`8080:8080`), since an engine handed it bare would publish it on a random host port; an entry with both sides is written as given. Checked in either mode, since each entry is written into the quadlet unit and the compose file. An HA member on bridge must list its redundancy ports itself -- 8300-8302, 8741 and 55555 -- and, for `broker perform redundancy-test`, the backup's SEMP port (8080, or 1943 with TLS) must be reachable from the primary ([operations.md](operations.md#docker-and-podman-mechanics)). Binding a port to `127.0.0.1` keeps it off the network |
+
+A file named `<name>-tls-servercertificate.pem` left on a host holds the server's private key.
+solace-util does not read it and does not delete it: delete it by hand.
 
 The `broker.*` keys sit at the top level rather than under `kubernetes.*` because every
 platform runs these same post-deployment steps identically. `cliScriptsDir`,
@@ -348,10 +346,10 @@ is, and who owns it -- the same states the TLS and image-pull Secrets have:
 The same rule holds for the TLS, image-pull and additional-users Secrets: **material in this
 file builds a Secret under a derived name** (`<kubernetes.name>-admin`, `-tls`, `-image-pull`,
 `-additional-users`); **no material and an `existing` name references that Secret**; both for
-one kind is an error. The old keys `kubernetes.adminSecret`, `tlsServerSecret` and
-`imagePullSecret` are still read but ignored by every command, without a warning: a file that
-still carries one loads, and the name it holds does nothing -- see
-[migration.md](migration.md#the-secret-change).
+one kind is an error. The keys `kubernetes.adminSecret`, `tlsServerSecret` and
+`imagePullSecret` are read and ignored by every command, without a warning: a file that
+carries one loads, and the name it holds does nothing. A Secret that exists already is named
+in `kubernetes.secrets.<kind>.existing`.
 
 Without `semp.adminPass`, `broker perform semp-login-check` reads the password back from
 whichever Secret the broker uses, which needs `get secrets` in the namespace.
@@ -395,12 +393,11 @@ pods would never become Ready, and nothing would hold the working password. So:
   goes on -- set `semp.adminPass` first if an earlier broker's data may still be there. Claims under a custom volume mount are not checked, since they exist
   before a first deploy.
 
-**The derived name moves an old Secret.** Earlier builds could name the admin Secret
-(`kubernetes.adminSecret`, defaulting to `solace-admin-secret`). Material in the file now always
-builds `<kubernetes.name>-admin`: the next deploy builds that Secret and the CR switches to it --
-under `updateStrategy: automatedRolling` the operator rolls the pods, while `manualPodRestart`
-waits for `broker restart` -- and the old Secret stays behind, where it keeps the namespace
-from being offered for deletion. Delete it by hand after the redeploy. To keep using a Secret
+**The derived name leaves a named Secret behind.** Material in the file always builds
+`<kubernetes.name>-admin`: a deploy builds that Secret and the CR switches to it -- under
+`updateStrategy: automatedRolling` the operator rolls the pods, while `manualPodRestart` waits
+for `broker restart` -- and a Secret the running CR names stays behind, where it keeps the
+namespace from being offered for deletion. Delete it by hand after the redeploy. To keep using a Secret
 under a name of your own instead, drop `semp.adminPass` and name it in
 `kubernetes.secrets.credentials.existing`.
 
@@ -428,7 +425,7 @@ hold a contradiction is worse than one that refuses it.
 | `maxBridges` | `system_scaling_maxbridgecount` |
 | `maxSubscriptions` | `system_scaling_maxsubscriptioncount` |
 | `maxGuaranteedMsgMB` | `system_scaling_maxguaranteedmessagesize` |
-| `maxSpoolUsageMB` | `messagespool_maxspoolusage` (now the same name on every platform) |
+| `maxSpoolUsageMB` | `messagespool_maxspoolusage` (the same name on every platform) |
 
 Every destination name above is the name BOTH platforms use: the key inside the CR's
 `spec.systemScaling`, and the environment variable on docker and podman. That is a constraint
@@ -536,10 +533,7 @@ is a literal password, never expanded.
 The pre-shared key is **mandatory on docker and podman when `redundancy.enabled` is true**
 and **optional on Kubernetes**, and it is refused at load when it is missing where it is
 required -- the error carries the
-`openssl rand -base64 32` command. **Nothing in this tool generates it.** An earlier version
-made one on a first HA deploy and rewrote the env file; that is gone, because it only ever
-ran on one host, the value still had to be copied to the other two by hand, and a deploy
-that edits the file it was handed is a surprise on a file that may be version-controlled. Nothing distributes a key across three container hosts, so each host's
+`openssl rand -base64 32` command. **Nothing in this tool generates it**, and no deploy edits the env file it was handed. Nothing distributes a key across three container hosts, so each host's
 env file must carry the same value or the group cannot form. On Kubernetes the operator
 generates and distributes one itself when the key is empty, and the CR's
 `spec.preSharedAuthKeySecret` is then omitted entirely; set it and the value is written as the
@@ -556,11 +550,8 @@ naming the admin Secret without that entry would point the broker's monitor user
 that is not there. Nothing in this tool logs in as the monitor user, and it never enables the
 operator's Prometheus exporter, that user's only consumer. Switching between the two on a live
 broker changes the CR spec, which the operator applies like any other spec change -- a rolling
-restart under `updateStrategy: automatedRolling`. **Upgrading this tool is such a switch** for
-an env file with no `semp.monitorPass`: earlier builds named the admin Secret for the
-monitor user regardless, so the first `broker deploy` after the upgrade drops the field and
-rolls the pods, with no edit to the env file. Schedule that deploy, or set `semp.monitorPass`
-first to keep the CR as it was (the admin Secret then moves to its derived name as well, see
+restart under `updateStrategy: automatedRolling`. An env file with no
+`semp.monitorPass` leaves `spec.monitoringCredentialsSecret` out of the CR (see
 [The admin Secret](#the-admin-secret)).
 
 The tool never echoes a secret. Values piped to a command on stdin show as
@@ -638,7 +629,7 @@ replication:
 | `endpoints[].host` / `.port` | The address, port 1-65535. Against an **appliance** mate every endpoint must carry the same host and a distinct transport: that grammar has one `connect-via` address and one non-repeatable `connect-port` per transport, so a second host or a second port of the same transport is refused when the lines are rendered rather than silently dropped |
 | `endpoints[].transport` | `plainText` (what an omitted transport means), `compressed` or `ssl`. `encrypted` is the routing name for the same thing and is refused by name, pointing at `ssl` |
 | `sites[].via` | How **this tool** reaches that site when it is the mate. Exactly one child, `kubernetes:` or `semp:` -- the key present IS the mechanism, so a `via` cannot name one thing and configure another. Read only from the OTHER site's entry: a broker takes its own access from this file's `kubernetes:`/`docker:`/`podman:` section like every other command |
-| `via.kubernetes.cli` / `.contextFile` / `.context` | The cluster client this tool runs to reach that site: the same three keys as the `kubernetes` section -- `cli` (any program, default `kubectl`), the mate's `contextFile` (a leading `~` expands) and a `context` of it. Carry the mate's cluster in them rather than beside them. **Restricted** -- see [The client keys are executable content](#the-client-keys-are-executable-content). Replaces the single `command` string |
+| `via.kubernetes.cli` / `.contextFile` / `.context` | The cluster client this tool runs to reach that site: the same three keys as the `kubernetes` section -- `cli` (any program, default `kubectl`), the mate's `contextFile` (a leading `~` expands) and a `context` of it. Carry the mate's cluster in them rather than beside them. **Restricted** -- see [The client keys are executable content](#the-client-keys-are-executable-content) |
 | `via.kubernetes.namespace` / `.name` | The mate's namespace, and its PubSubPlusEventBroker name, which its pod is named after |
 | `via.semp.host` / `.port` | The mate's SEMP address. **Not derived from `endpoints`**: replication runs over the message backbone, so a reachable replication endpoint proves nothing about SEMP reachability |
 | `via.semp.tls` / `.insecure` | `https` rather than `http`, and whether to skip certificate verification for a self-signed mate. Declared, never inferred from this broker's own posture -- this hop is a WAN rather than a rack |
@@ -713,8 +704,7 @@ env file names is resolved and printed as `:: using <name>: <resolved path>`.
 A wrapper such as `microk8s kubectl` or `lima nerdctl` is two tokens and has no key: name a
 single program instead, one that is on `PATH` under that name (`microk8s.kubectl`) or an
 absolute path to a script that runs it. Whatever program a key names must take the platform's
-own arguments. `--allow-command` is gone -- there is nothing left to approve. See
-[migration.md](migration.md#the-client-programs-and---allow-command).
+own arguments. Nothing is approved: a client key that breaks the rules fails at load.
 
 **Privilege escalation is never accepted**, in any client key: `sudo`, `sudoedit`,
 `doas`, `su`, `pkexec`, `run0`, `runuser`, `sg`, `systemd-run`, `machinectl`, `setpriv`,
@@ -752,23 +742,14 @@ parsing would fix either:
 
 Rendering executes nothing: every `generate` command only ever calls the templating package,
 never an external command, so pointing one at an env file you did not write cannot run
-anything**. Note that it still *loads* the file, so one whose client key breaks the rules
+anything. Note that it still *loads* the file, so one whose client key breaks the rules
 above fails there rather than printing an artifact -- which is itself the answer you wanted
 about that file. To read a client key without loading anything at all, open the file.
 
-## Keys from earlier releases
+## Converting a bash env file (`solace-util convert`)
 
-A key an earlier release spelled differently, or dropped, is an **unknown key** now: the
-strict decoder refuses the file, naming the key by its full path and line and pointing at
-[migration.md](migration.md). That page lists the old and new path of every moved key, the
-keys that went, the new keys, and the rules that got narrower. The by-name refusals of earlier
-releases (`kubernetes.runtime`, `broker.cliScriptsFolder`, `kubernetes.msgNode.cpu` and the
-rest) are gone with them.
-
-## Migrating from the bash env files (`solace-util convert`)
-
-The pre-Go scripts kept their configuration in shell files under `bash/env/`, sourced by
-`000-env.sh`. `solace-util convert` turns one into the YAML this CLI reads:
+The bash deployment scripts keep their configuration in shell files (`env/<name>`) that their
+`000-env.sh` sources. `solace-util convert` turns one into the YAML this CLI reads:
 
 ```
 solace-util convert bash/env/prod -o prod.yaml                 # kubernetes flavour
@@ -810,10 +791,11 @@ The three Secret names follow [the Secret rule](#the-admin-secret). `SOLBK_USR_S
 `kubernetes.secrets.credentials.existing`, `.tls.existing` and `.imagePull.existing` -- but only
 when the source holds no material for that Secret. When it holds both the name and the
 material (`SOLBK_ADM_PASS` for the admin Secret), `convert` writes the material and warns that
-the old Secret stays behind in the cluster: this tool builds its own under the derived name
-(`<kubernetes.name>-admin`, `-tls`, `-image-pull`) and the old one is yours to delete. With no
-admin password and no `SOLBK_USR_SECRET`, `solace-admin-secret` -- the bash tool's default, which
-the legacy broker was built under -- is written as the existing name. On a docker/podman
+the Secret the source named stays behind in the cluster: this tool builds its own under the
+derived name (`<kubernetes.name>-admin`, `-tls`, `-image-pull`) and the one the source named is
+yours to delete. With no
+admin password and no `SOLBK_USR_SECRET`, `solace-admin-secret` -- the bash tool's default -- is
+written as the existing name. On a docker/podman
 conversion the TLS and image-pull names are dropped with a warning naming that kubernetes-only
 home -- they name Kubernetes Secret objects, which have no container equivalent. Each
 `SOLBK_USR_PASS` entry becomes an `semp.additionalUsers` entry with
@@ -824,7 +806,7 @@ privileged one and says so; raise it per user as needed.
 becomes `cli: kubectl` and `contextFile`; `kubectl --context <name>` becomes `cli: kubectl` and
 `context`; the program may be any single one (a path to the binary included); anything else -- a
 wrapper such as `microk8s kubectl` or `sudo kubectl`, other flags -- becomes `cli: kubectl` with a
-warning naming what was dropped, so put a `kubectl` on `PATH` that does what the old value did.
+warning naming what was dropped, so put a `kubectl` on `PATH` that does what the value did.
 `KUBE=echo` is dropped with a warning. `CONTAINER_RUNTIME` becomes the platform's `cli` when it is
 one program (`nerdctl`, `/opt/bin/docker`); the other engine's name, two words or a
 privilege-escalation wrapper are dropped with a warning.
@@ -833,5 +815,4 @@ privilege-escalation wrapper are dropped with a warning.
 the scaling tier rather than set by hand (see [Scaling](#scaling)), and docker always deploys
 through compose, so there is no `docker.mode` key. `QUADLET_DIR` has no key either: the unit
 directory follows from `podman.rootful`. The two bash spool variables become the single
-`scaling.maxSpoolUsageMB`, with a warning. To carry an old file forward by hand instead, see
-[migration.md](migration.md).
+`scaling.maxSpoolUsageMB`, with a warning.

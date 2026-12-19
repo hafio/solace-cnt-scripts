@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
+
 	"solace/internal/config"
 )
 
@@ -131,6 +134,70 @@ func TestNewMateChannelUsesTheSiteNotTheLocalDeployment(t *testing.T) {
 	if pod != "dr-broker-pubsubplus-p-0" {
 		t.Errorf("pod = %q, want one named from the site's broker name %q, not the local %q",
 			pod, "dr-broker", cfg.K8s.Name)
+	}
+}
+
+// pinnedFake is the Fake p scripts, with `config current-context` answered by pin.
+func pinnedFake(p *replies, pin runnertest.Reply) *runnertest.Fake {
+	rest := p.script()
+	return &runnertest.Fake{Script: func(n int, c runnertest.Call) runnertest.Reply {
+		if c.HasToken("current-context") {
+			return pin
+		}
+		return rest(n, c)
+	}}
+}
+
+// TestNewMateChannelPinsTheContextTheMateNames: a site that sets no context has its own
+// kubeconfig asked once for the current one, and every call of the channel carries it. A
+// kubeconfig with none goes on unpinned, and a preview asks nothing.
+func TestNewMateChannelPinsTheContextTheMateNames(t *testing.T) {
+	// The site's keys are read from the env file by its name, so the context is cleared there.
+	site := replSite()
+	cfg := replCfg(t)
+	cfg.Replication.Sites[1].Via.Kubernetes.Context = ""
+
+	r := pinnedFake(&replies{out: []byte(unconfiguredReplication)}, runnertest.Reply{Stdout: "dr-ctx\n"})
+	c, err := NewMateChannel(r, cfg, site, nil)
+	if err != nil {
+		t.Fatalf("NewMateChannel: %v", err)
+	}
+	if err := c.Preflight(context.Background()); err != nil {
+		t.Fatalf("Preflight: %v", err)
+	}
+	if got := strings.Join(r.Calls()[0].Args(), " "); got != "config current-context" {
+		t.Errorf("first call = kubectl %s, want `config current-context`", got)
+	}
+	if len(r.Calls()) != 4 {
+		t.Fatalf("made %d calls, want the pin, an upload, an exec and a cleanup: %+v", len(r.Calls()), r.Calls())
+	}
+	for _, call := range r.Calls()[1:] {
+		if call.Args()[0] != "--context=dr-ctx" {
+			t.Errorf("call %v is not pinned to the context the mate's kubeconfig names", call.Args())
+		}
+	}
+
+	r = pinnedFake(&replies{out: []byte(unconfiguredReplication)},
+		runnertest.Reply{Stderr: "error: current-context is not set\n", Code: 1})
+	c, err = NewMateChannel(r, cfg, site, nil)
+	if err != nil {
+		t.Fatalf("NewMateChannel: %v", err)
+	}
+	if err := c.Preflight(context.Background()); err != nil {
+		t.Fatalf("Preflight with no context: %v", err)
+	}
+	for _, call := range r.Calls()[1:] {
+		if strings.HasPrefix(call.Args()[0], "--context") {
+			t.Errorf("call %v is pinned although the mate's kubeconfig has no context", call.Args())
+		}
+	}
+
+	var preview strings.Builder
+	if _, err := NewMateChannel(runner.Echo{W: &preview}, cfg, site, nil); err != nil {
+		t.Fatalf("NewMateChannel (preview): %v", err)
+	}
+	if preview.Len() != 0 {
+		t.Errorf("a preview must not ask for the current context, echoed %q", preview.String())
 	}
 }
 
@@ -299,6 +366,62 @@ func TestReadSecretKeyArgvAndDecoding(t *testing.T) {
 	// redirect of it into a file would leave them on disk.
 	if strings.Contains(strings.Join(c.Args(), " "), "-o yaml") {
 		t.Error("only the one key is fetched; -o yaml would carry every other one with it")
+	}
+}
+
+// TestAContextThatCannotBeReadFailsTheSitesCluster: a Pin failure other than "no current
+// context" fails the mate channel and the secret read of a site's own cluster with the same
+// cause and hint, and nothing is sent to that cluster.
+func TestAContextThatCannotBeReadFailsTheSitesCluster(t *testing.T) {
+	cfg := replCfg(t)
+	cfg.Replication.Sites[1].Via.Kubernetes.Context = ""
+	site := replSite()
+	ref := &config.ReplPassSecret{Namespace: "solace-dr", Name: "dr-creds", Key: "adminpass"}
+	broken := runnertest.Reply{Stderr: "error: kubeconfig is unreadable\n", Code: 1}
+	check := func(what string, r *runnertest.Fake, err error) {
+		t.Helper()
+		for _, want := range []string{"the kubeconfig context could not be read",
+			"set kubernetes.context in env.yaml, or fix the kubeconfig"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want it to say %q", what, err, want)
+			}
+		}
+		if len(r.Calls()) != 1 {
+			t.Errorf("%s: made %d calls, want only the failed context read: %+v", what, len(r.Calls()), r.Calls())
+		}
+	}
+	r := pinnedFake(&replies{}, broken)
+	_, err := NewMateChannel(r, cfg, site, nil)
+	check("mate channel", r, err)
+	r = pinnedFake(&replies{}, broken)
+	_, err = ReadSecretKey(r, cfg, site, ref)
+	check("secret read", r, err)
+}
+
+// TestReadSecretKeyPinsTheContextOfTheSitesOwnCluster: a site with its own cluster and no
+// context has that kubeconfig asked once for its current one, and the read carries it; a site
+// with no cluster of its own reads through this env file's client, pinned by the run, so no
+// extra call is made.
+func TestReadSecretKeyPinsTheContextOfTheSitesOwnCluster(t *testing.T) {
+	ref := &config.ReplPassSecret{Namespace: "solace-dr", Name: "dr-creds", Key: "adminpass"}
+	site := replSite()
+	cfg := replCfg(t)
+	cfg.Replication.Sites[1].Via.Kubernetes.Context = ""
+	r := pinnedFake(&replies{out: []byte("czNjcmV0\n")}, runnertest.Reply{Stdout: "dr-ctx\n"})
+	if _, err := ReadSecretKey(r, cfg, site, ref); err != nil {
+		t.Fatalf("ReadSecretKey: %v", err)
+	}
+	if len(r.Calls()) != 2 || strings.Join(r.Calls()[0].Args(), " ") != "config current-context" ||
+		r.Calls()[1].Args()[0] != "--context=dr-ctx" {
+		t.Errorf("calls = %+v, want the pin, then a read carrying --context=dr-ctx", r.Calls())
+	}
+
+	r = fakeFrom(replies{out: []byte("czNjcmV0\n")})
+	if _, err := ReadSecretKey(r, replCfg(t), sempSite(), sempSite().Via.SEMP.PassSecret); err != nil {
+		t.Fatalf("ReadSecretKey (no own cluster): %v", err)
+	}
+	if len(r.Calls()) != 1 {
+		t.Errorf("made %d calls, want the one read: this env file's own context is pinned by the run", len(r.Calls()))
 	}
 }
 

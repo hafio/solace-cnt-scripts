@@ -125,8 +125,7 @@ module's client rules, enforced **twice from that one definition**: at load (the
 `containercli.New`, `podman.New`). A `cli` is any single program, a bare name or an absolute path,
 run directly and never through a shell; a privilege-escalation wrapper (sudo, doas, pkexec, run0,
 nsenter, runuser, chroot and the rest) is refused, and the tool prints an info line when the
-program is not the standard one. There is no `--allow-command`, no schema key to approve a binary
-and no env var.
+program is not the standard one. No flag, schema key or env var approves a binary.
 Executors are handed a `*config.Config` directly and **must not assume `config.Load` ran** --
 if you add one, build its client from the keys, which checks them again.
 
@@ -137,10 +136,9 @@ unchecked value carrying a newline adds keys of its own -- a `[Service]` `ExecSt
 `internal/config/artifactvalues.go` (or beside the field's other rules), with the injection
 cases in the test. A new schema field that reaches an artifact does neither by default.
 
-**An old key is a plain unknown key.** No key is kept in the schema only to refuse it by
-name: a file carrying one fails strict decoding like any typo, and the decoder's hint for an
-unknown key names docs/migration.md, which lists the keys that went. Do the same for any
-future rename.
+**An unknown key is a typo.** No key is kept in the schema only to refuse it by name: a file
+carrying an unknown key fails strict decoding, and the decoder's hint names
+docs/configuration.md.
 
 **Home expansion is one rule: a LEADING `~` resolves everywhere, an EMBEDDED one is an ordinary
 character everywhere.** It is one pass, `expandHomePaths`, which runs the shared
@@ -212,7 +210,7 @@ You do not run the gates. Hand over the invocation and continue from the output 
 | Data replication and DR switchover | [docs/operations.md](docs/operations.md) | `internal/broker/{replication,replicationops,matechannel,switchplan,sempmate}.go` |
 | Docker and Podman internals | [docs/operations.md](docs/operations.md) | `internal/container`, `internal/render` |
 | Docker, Podman and Kubernetes parity with the sibling solmq-conn-util | [docs/parity.md](docs/parity.md) | `internal/container`, `internal/k8s`, `internal/engine` |
-| Bash env-file migration | [docs/configuration.md](docs/configuration.md) | `internal/convert` |
+| Converting a bash env file | [docs/configuration.md](docs/configuration.md) | `internal/convert` |
 | Build, dev-script tasks, releases | [docs/developer.md](docs/developer.md) | `scripts/dev.sh`, `scripts/dev.ps1` |
 
 Those packages carry their reasoning in their own file-level comments, which is where a design

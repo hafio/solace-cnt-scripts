@@ -128,7 +128,7 @@ means a future image tag silently changes who your broker runs as. The one place
 unset is Kubernetes when the operator or an OpenShift SecurityContextConstraints object (an
 SCC, OpenShift's admission policy for pod identities and privileges) assigns the ids for you -- then
 document the default you inherit (the Solace operator's 1000001/1000002 with
-`runAsNonRoot: true`), because that default is now part of your posture. This tool writes
+`runAsNonRoot: true`), because that default is part of your posture. This tool writes
 `1000001` (user) and `1000002` (group and `fsGroup`) into the CR itself for each pair left
 unset, and writes no block for a pair stated as `default`: OpenShift users write `default`.
 
@@ -158,10 +158,10 @@ the host-side owner is a subuid nobody can become.
 
 ### 4. Bind only non-root ports
 
-Binding below 1024 needs a root capability, so the broker's defaults moved up and a
-non-root container is only possible if nothing asks for the old numbers:
+Binding below 1024 needs a root capability, so the broker listens on unprivileged ports and a
+non-root container is only possible if nothing asks for the privileged numbers:
 
-| Service | Port | Was |
+| Service | Port | Instead of |
 | --- | --- | --- |
 | Web transport | 8008 | 80 |
 | Web transport over TLS | 1443 | 443 |
@@ -358,7 +358,7 @@ The port grep matches the three shapes a port takes in a rendered artifact -- `h
 published pair), `containerPort: 80` (a Kubernetes Service, anchored to the port keys so a
 pod-affinity `weight: 80` does not match) and `tcp-web=80` (a named list); a `<file>:80` line
 reference in a comment is its expected false positive. The identity grep's expected false
-positive here is a legacy env file's `image.user` under `internal/convert/testdata`, this
+positive here is a bash env file's `image.user` under `internal/convert/testdata`, this
 project's own fixture directory -- a lifted copy substitutes its own. The last grep
 excludes this document, which would otherwise match itself; a real hit there is an OpenShift
 or SCC check in the Kubernetes package, not a mention of `oc` or of `"0"` auto-assignment in a

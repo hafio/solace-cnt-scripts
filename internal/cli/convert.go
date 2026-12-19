@@ -10,16 +10,16 @@ import (
 	"solace/internal/convert"
 )
 
-// newConvertCmd builds `solace-util convert`, the migration aid from the pre-Go bash
+// newConvertCmd builds `solace-util convert`, the converter from the bash
 // env format to the YAML env file every other command reads. It sits at the root
 // rather than under a platform because it loads no config of its own: the file
 // it reads is the argument, not -e/--env, so the app context stays unused.
 func newConvertCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "convert <bash-env-file>",
-		Short: "Convert a legacy bash env file into a YAML env file",
-		Long: "Convert a legacy bash env file -- the pre-Go format sourced by bash/000-env.sh --\n" +
-			"into the YAML env file this CLI reads.\n\n" +
+		Short: "Convert a bash env file into a YAML env file",
+		Long: "Convert a bash env file -- the shell file the bash deployment scripts source\n" +
+			"through 000-env.sh -- into the YAML env file this CLI reads.\n\n" +
 			"The target platform section is detected from the variables present; pass\n" +
 			"--platform to choose it yourself. Variables with no YAML equivalent are\n" +
 			"reported on stderr rather than dropped silently.\n\n" +
@@ -28,7 +28,7 @@ func newConvertCmd(app *App) *cobra.Command {
 			"never commit it.\n\n" +
 			"  solace-util convert bash/env/prod -o prod.yaml\n" +
 			"  solace-util convert bash/env/prod --platform podman -o prod.yaml\n" +
-			"  solace-util check deploy -e prod.yaml",
+			"  solace-util validate -e prod.yaml",
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,

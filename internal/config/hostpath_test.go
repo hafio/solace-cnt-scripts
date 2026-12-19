@@ -724,7 +724,7 @@ func TestDomainCertsDirsAreNotDefaulted(t *testing.T) {
 // TestRetiredBrokerKeysAreUnknown pins the three broker keys an earlier release renamed
 // (the three .runtime keys have their own pin, TestRetiredRuntimeKeysAreUnknown, in
 // command_test.go): each is an unknown key now, named by its full path, with the page that
-// lists the renames. The replacement key is not guessed at by this tool.
+// lists the keys. The replacement key is not guessed at by this tool.
 func TestRetiredBrokerKeysAreUnknown(t *testing.T) {
 	cases := []struct {
 		name string
@@ -743,7 +743,7 @@ func TestRetiredBrokerKeysAreUnknown(t *testing.T) {
 			if err == nil {
 				t.Fatal("the old key must be refused")
 			}
-			for _, want := range []string{tc.want, "docs/migration.md"} {
+			for _, want := range []string{tc.want, "docs/configuration.md"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %v, want it to contain %q", err, want)
 				}

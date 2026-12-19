@@ -1181,49 +1181,91 @@ func (m *Manager) Delete(ctx context.Context, purge bool) error {
 	return nil
 }
 
+// deletePodman is a remove that can be repeated. The unit's load state is read first: a unit
+// systemd does not know (LoadState not-found) is never stopped: with no unit file on disk it is
+// not installed, with one it is not loaded, and the remove goes on to what is left (the file
+// is removed and systemd reloaded). Any other unit is stopped,
+// and a stop that fails fails the remove: "podman info" (Preflight) proves the engine is
+// reachable, not that this unit stopped, and the data directory must not be emptied under a
+// broker that may still be serving. A load state that cannot be read fails it the same way.
+//
+// Once the unit is gone the engine is asked whether the container is, and the remove fails
+// if it is not. The secrets go only after that, so a unit that still runs never has its
+// credentials removed under it.
 func (m *Manager) deletePodman(ctx context.Context) error {
 	svc := m.name() + ".service"
-	if err := m.unitStop(ctx); err != nil {
-		// "podman info" (Preflight) proves the engine is reachable, not that this
-		// unit actually stopped, so a failed stop needs systemd's own confirmation
-		// before the unit is removed out from under a broker that is still serving
-		// traffic -- and before Delete goes on to rm -rf the data directory.
-		// Only a state that CONFIRMS the unit is stopped continues; "still active"
-		// and "no answer at all" both stop here, because the case this exists for
-		// (an unreachable rootless user session) produces the second one.
-		state, answered := m.serviceState(ctx)
-		// systemd.Stopped: inactive, failed and "unknown" (systemd saying it has no such
-		// unit, which is equally safe to remove) confirm it. Every other answer, no
-		// answer included, leaves the broker possibly serving, so a teardown refuses
-		// rather than guessing.
-		if !answered || !state.Stopped() {
-			reported := "state " + string(state)
-			if !answered {
-				reported = "nothing -- the state probe itself failed"
-			}
-			return fmt.Errorf("stop %s failed and it is NOT confirmed stopped (systemd reports %s); "+
-				"the quadlet unit and the data directory are left in place. Stop it by hand "+
-				"(`%s`) and re-run: %w",
-				svc, reported, m.statusCommand(svc), err)
-		}
-		m.progress().Warn("stopping %s failed but systemd reports it %s; continuing: %v", svc, state, err)
-	}
 	unit := filepath.ToSlash(filepath.Join(m.Cfg.Podman.QuadletDir, m.name()+".container"))
 	// The deployed unit names the secrets the container mounted, so it is read before it is
-	// removed. A unit that cannot be read leaves the names the env file derives.
-	deployed, _ := os.ReadFile(unit)
+	// removed. With no unit to read, the names are the ones the env file derives.
+	deployed, readErr := os.ReadFile(unit)
+	onDisk := readErr == nil || !os.IsNotExist(readErr)
+	absent := false
+	if !m.isEcho() {
+		c, err := m.systemdClient(ctx)
+		if err != nil {
+			return fmt.Errorf("read the load state of %s: %w", svc, err)
+		}
+		state, _, err := c.LoadState(ctx, svc)
+		if err != nil {
+			return fmt.Errorf("read the load state of %s: %w; nothing was removed. "+
+				"Check it by hand (`%s`) and run remove again", svc, err, m.statusCommand(svc))
+		}
+		absent = state == "not-found"
+	}
+	switch {
+	case absent && onDisk:
+		m.progress().Info("%s is not loaded; nothing to stop", svc)
+	case absent:
+		m.progress().Info("%s is not installed; nothing to stop", svc)
+	default:
+		if err := m.unitStop(ctx); err != nil {
+			return fmt.Errorf("stop %s failed; the quadlet unit and the data directory are left in place. "+
+				"Stop it by hand (`%s`) and run remove again: %w", svc, m.statusCommand(svc), err)
+		}
+	}
 	if m.isEcho() {
 		m.progress().Info("would remove quadlet unit %s (skipped in preview).", unit)
-	} else if err := os.Remove(unit); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove quadlet unit %q: %w", unit, err)
-	} else {
+	} else if err := os.Remove(unit); err == nil {
 		m.progress().OK("removed quadlet unit %s", unit)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("remove quadlet unit %q: %w", unit, err)
 	}
-	if err := m.daemonReload(ctx); err != nil {
+	if !absent || onDisk {
+		if err := m.daemonReload(ctx); err != nil {
+			return err
+		}
+	}
+	if err := m.containerGone(ctx); err != nil {
 		return err
+	}
+	if !onDisk {
+		m.progress().Info("no unit file; removing the secrets the env file names")
 	}
 	// With the other things the container consumed, now that the unit is gone.
 	return m.removePodmanSecrets(ctx, deployed)
+}
+
+// containerGone asks the engine whether this host's container is gone, stopped ones
+// included, and fails when it is not or when the engine cannot say. The name is matched in
+// Go (containercli.FindRow), never by the engines' unanchored name filter. A preview runs
+// nothing and so asks nothing.
+func (m *Manager) containerGone(ctx context.Context) error {
+	if m.isEcho() {
+		return nil
+	}
+	cl, err := m.engineClient(ctx)
+	if err != nil {
+		return err
+	}
+	rows, _, err := cl.List(ctx, containercli.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("could not confirm that container %s is gone: %w", m.name(), err)
+	}
+	if _, found := containercli.FindRow(rows, m.name()); found {
+		return fmt.Errorf("container %s is still on this host after the remove; stop and remove it by "+
+			"hand (`%s rm -f %s`) and run remove again", m.name(), m.Cfg.ContainerProgram(m.P), m.name())
+	}
+	return nil
 }
 
 // removePodmanSecrets removes the secrets this deployment loaded into podman's secret store.
@@ -1298,11 +1340,11 @@ func (m *Manager) removePodmanSecrets(ctx context.Context, deployed []byte) erro
 // project and its one service and nothing else (render.ComposeTeardown), so a remove needs
 // only docker.projectName and docker.name of the env file, and a moved certificate or an
 // unset secret cannot block a teardown: nothing is declared, so nothing is interpolated and
-// no value is read. compose finds the project by the file's own name: key, so a deployment an
-// earlier build created from a file on disk comes down the same way, and a project that is
-// not there is not an error. (The project is docker.projectName; an earlier build derived it
-// from docker.name, so a deployment of that build is taken down before the upgrade --
-// docs/migration.md.) The teardown file is the module's (compose.Teardown).
+// no value is read. compose finds the project by the file's own name: key, so a deployment
+// created from a file on disk comes down the same way, and a project that is not there is
+// not an error. The project is docker.projectName. Once it is down the engine is asked
+// whether the container is gone (containerGone), and the remove fails if it is not. The
+// teardown file is the module's (compose.Teardown).
 func (m *Manager) deleteDocker(ctx context.Context) error {
 	cl, err := m.engineClient(ctx)
 	if err != nil {
@@ -1312,9 +1354,11 @@ func (m *Manager) deleteDocker(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = cl.ComposeDown(ctx, containercli.ComposeOptions{File: file, Project: m.Cfg.Docker.ProjectName,
-		Dir: m.projectDir()})
-	return err
+	if _, err = cl.ComposeDown(ctx, containercli.ComposeOptions{File: file, Project: m.Cfg.Docker.ProjectName,
+		Dir: m.projectDir()}); err != nil {
+		return err
+	}
+	return m.containerGone(ctx)
 }
 
 // purgeData empties <platform>.dataDir and LEAVES THE DIRECTORY. Removing it would

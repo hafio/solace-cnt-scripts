@@ -412,7 +412,7 @@ func TestConvertRetiredContainerLimitsAreDropped(t *testing.T) {
 			{"SOLBK_ULIMIT_NOFILE", "ulimits.nofile", "2448:1048576"},
 			{"SOLBK_ULIMIT_MEMLOCK", "ulimits.memlock", "-1"},
 		} {
-			if !hasWarning(res.Warnings, tc.name+" is no longer supported") {
+			if !hasWarning(res.Warnings, tc.name+" is not supported") {
 				t.Errorf("%s: warnings = %v, want one naming %s", p, res.Warnings, tc.name)
 			}
 			if !hasWarning(res.Warnings, tc.key+" has no key and is fixed at "+tc.fixed) {
@@ -727,8 +727,8 @@ func TestConvertDockerComposeFileIsDropped(t *testing.T) {
 	if strings.Contains(string(res.YAML), "composeFile") || strings.Contains(string(res.YAML), "stack/compose.yml") {
 		t.Errorf("the retired key must not be carried over:\n%s", res.YAML)
 	}
-	if !hasWarning(res.Warnings, "DOCKER_COMPOSE_FILE") || !hasWarning(res.Warnings, "no longer used") {
-		t.Errorf("warnings should name DOCKER_COMPOSE_FILE as no longer used, got %v", res.Warnings)
+	if !hasWarning(res.Warnings, "DOCKER_COMPOSE_FILE") || !hasWarning(res.Warnings, "is not used") {
+		t.Errorf("warnings should name DOCKER_COMPOSE_FILE as not used, got %v", res.Warnings)
 	}
 	if hasWarning(res.Warnings, "no YAML equivalent") {
 		t.Errorf("the variable was read, so it must not be reported unmapped: %v", res.Warnings)

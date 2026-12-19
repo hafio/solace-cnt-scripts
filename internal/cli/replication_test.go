@@ -89,7 +89,13 @@ func siteNamed(t *testing.T, a *App, vrn string) config.ReplSite {
 // but the block -- and a site driven over the wrong one would report on a broker nobody
 // asked about.
 func TestMateChannelPicksTheMechanismTheSiteDeclares(t *testing.T) {
-	a := replApp(t, opFake(ops{}))
+	// The site names no context, so its kubeconfig is asked for the current one.
+	a := replApp(t, opFake(ops{output: func(c runnertest.Call) []byte {
+		if c.HasToken("current-context") {
+			return []byte("sg-context\n")
+		}
+		return nil
+	}}))
 
 	kube, err := mateChannel(a, k8sOps(a), siteNamed(t, a, "v:sg1"))
 	if err != nil {

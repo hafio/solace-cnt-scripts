@@ -48,7 +48,7 @@ func AdminSecretInUse(cfg *config.Config) string {
 // it was.
 func ReadAdminPassword(r runner.Runner, cfg *config.Config) (string, error) {
 	name := AdminSecretInUse(cfg)
-	pass, err := readSecretKey(r, cfg.KubeConfig(), cfg.K8s.Namespace, name, adminPassKey, fmt.Sprintf("broker %q", cfg.K8s.Name))
+	pass, err := readSecretKey(r, cfg.KubeConfig(), false, cfg.K8s.Namespace, name, adminPassKey, fmt.Sprintf("broker %q", cfg.K8s.Name))
 	if err == nil {
 		return pass, nil
 	}

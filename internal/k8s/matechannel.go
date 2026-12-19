@@ -54,6 +54,13 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 	if err != nil {
 		return nil, err
 	}
+	// The mate's own context is pinned like the run's: with none set the mate's kubeconfig
+	// is asked once for its current one, and every call of this channel carries it. A
+	// kubeconfig with none (a pod's service account) or a preview, which asks nothing, goes
+	// on unpinned; Pin hands back the client it was given with its error.
+	if kc, err = pinned(r, kc); err != nil {
+		return nil, err
+	}
 
 	// Always the site's PRIMARY pod. The replication role is `HA: yes` in the broker's
 	// own config-sync table, so a change written here reaches that site's HA backup
@@ -98,6 +105,28 @@ func NewMateChannel(r runner.Runner, cfg *config.Config, site config.ReplSite,
 	return broker.NewCLIMate(run, what), nil
 }
 
+// ContextUnreadable is the error of a kubeconfig context that could not be read (cause is
+// what Pin answered), with the way on.
+func ContextUnreadable(cause error) error {
+	return fmt.Errorf("the kubeconfig context could not be read: %w\n"+
+		"set kubernetes.context in env.yaml, or fix the kubeconfig", cause)
+}
+
+// pinned is kc bound to the context its kubeconfig names as current (kube.Client.Pin), so
+// every call of a client for another cluster lands in one context. A kubeconfig with no
+// current context (runner.ErrNoContext) and a preview, which asks nothing, leave kc as it is;
+// any other failure to read the context is ContextUnreadable.
+func pinned(r runner.Runner, kc *kube.Client) (*kube.Client, error) {
+	if engine.IsEcho(r) {
+		return kc, nil
+	}
+	p, _, err := kc.Pin(context.Background())
+	if err != nil && !errors.Is(err, runner.ErrNoContext) {
+		return nil, ContextUnreadable(err)
+	}
+	return p, nil
+}
+
 // ReadSecretKey reads one key out of a Kubernetes Secret, for a replication site whose
 // mate password lives in a cluster rather than in the env file.
 //
@@ -113,7 +142,9 @@ func ReadSecretKey(r runner.Runner, cfg *config.Config, site config.ReplSite,
 	if err != nil {
 		return "", err
 	}
-	return readSecretKey(r, kcfg, ref.Namespace, ref.Name, ref.Key,
+	// A site with its own cluster is pinned to that cluster's context; this env file's own is
+	// pinned already, by the run.
+	return readSecretKey(r, kcfg, site.Via.Kubernetes != nil, ref.Namespace, ref.Name, ref.Key,
 		fmt.Sprintf("replication site %q", site.VirtualRouterName))
 }
 
@@ -125,7 +156,7 @@ func ReadSecretKey(r runner.Runner, cfg *config.Config, site config.ReplSite,
 // goes on to a `curl -K -` config on stdin, where an embedded line break starts a new
 // directive. So a control character is refused here, naming its position and never the
 // value.
-func readSecretKey(r runner.Runner, kcfg kube.Config, namespace, name, key, whose string) (string, error) {
+func readSecretKey(r runner.Runner, kcfg kube.Config, pin bool, namespace, name, key, whose string) (string, error) {
 	// Checked here as well as in Validate, from config's one definition: this reader is
 	// handed values straight from a *config.Config and must not assume Load ran.
 	// Unchecked, a dash-led name or namespace is a kubectl flag.
@@ -135,6 +166,11 @@ func readSecretKey(r runner.Runner, kcfg kube.Config, namespace, name, key, whos
 	kc, err := kube.New(engine.Setup(engine.NoEnv(r)), kcfg)
 	if err != nil {
 		return "", err
+	}
+	if pin {
+		if kc, err = pinned(r, kc); err != nil {
+			return "", err
+		}
 	}
 	raw, _, err := kc.SecretValue(context.Background(), namespace, name, key)
 	switch {

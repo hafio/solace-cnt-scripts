@@ -12,8 +12,7 @@
 #
 # EVERY key the schema accepts appears below. A commented-out key is optional and shows
 # the default that applies when omitted. Decoding is strict: an unknown or misspelled
-# key is a hard error naming the key and its line. A file written for an earlier
-# release is converted by hand with docs/migration.md.
+# key is a hard error naming the key and its line.
 #
 # validate, deploy and generate read the whole file. Every other command needs only the
 # keys it uses: a broker command on Kubernetes needs kubernetes.name and namespace.

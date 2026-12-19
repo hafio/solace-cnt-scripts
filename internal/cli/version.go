@@ -34,7 +34,8 @@ func newVersionCmd() *cobra.Command {
 			"platform that built it -- useful to paste alongside a support request.\n\n" +
 			"A release binary (built by scripts/dev.sh or dev.ps1) reports the git tag\n" +
 			"it shipped as, e.g. v1.2.3 -- matching the GitHub release exactly. A plain\n" +
-			"`go build .` with no version stamped reports \"dev\".",
+			"`go build .` with no version stamped reports \"dev\".\n\n" +
+			"The version line is followed by a blank line and a one-line support notice.",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(*cobra.Command, []string) error {

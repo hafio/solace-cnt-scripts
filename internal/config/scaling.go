@@ -426,8 +426,8 @@ func (s *Scaling) decodeScalingEntry(
 	}
 	k, ok := index[name]
 	if !ok {
-		return []string{fmt.Sprintf("line %d: scaling.%s is not a scaling setting; expected one of: %s "+
-			"(docs/migration.md lists the keys that went)", keyNode.Line, name, scalingKeyList())}
+		return []string{fmt.Sprintf("line %d: scaling.%s is not a scaling setting; expected one of: %s",
+			keyNode.Line, name, scalingKeyList())}
 	}
 	if prev, dup := seen[k]; dup {
 		if prev.key == name {
