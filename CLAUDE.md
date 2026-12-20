@@ -12,9 +12,8 @@ describing behaviour and this file is describing a constraint: fix the drift, do
 A single Go binary, `solace-util`, that deploys and operates Solace PubSub+ Event Brokers on
 Kubernetes (via the Solace EventBroker Operator and its PubSubPlusEventBroker CRD), Docker and
 Podman. You describe the broker once in a YAML env file and drive the whole lifecycle from one
-standardized command tree. **Not a supported Solace product** -- supported only by Solace
-Professional Services. Every doc opens with the README's notice, verbatim
-(`TestEveryDocCarriesTheSupportNotice`); a new doc needs it too.
+standardized command tree. **Supported by Solace Professional Services only.** Every doc opens
+with the README's notice, verbatim (`TestEveryDocCarriesTheSupportNotice`); a new doc needs it too.
 
 [README.md](README.md) is the quick start. [docs/configuration.md](docs/configuration.md) is the
 env-file reference, [docs/operations.md](docs/operations.md) the day-2 lifecycle,
@@ -172,7 +171,7 @@ deliberately not `step`.
 redirecting stdout captures results rather than questions. `k8s` and `container` take a
 `Confirm` func seam that declines when nil (`k8s` also takes `ConfirmScope`).
 
-**A human is present when stdin is a terminal** (a character device, `confirm.StdinIsTerminal`).
+**A human is present when stdin is a terminal** (a character device, the shared terminal test).
 Without one, and without `--no-prompt`, a destructive gate fails at once with exit 1 and an error
 naming `--no-prompt`; a pipe is never read, and end of input at a terminal is an error too. A reply
 of `n` is a decision and exits 0. The prompts are the shared `confirm` package's, held on the App

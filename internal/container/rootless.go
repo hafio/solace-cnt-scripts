@@ -95,7 +95,7 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 
 	// Independent of the bus: podman reads its own id mapping, and the data
 	// directory is a plain filesystem fact.
-	if err := m.checkIDMapping(ctx, user); err != nil {
+	if err := m.checkIDMapping(ctx, euid); err != nil {
 		errs = append(errs, err)
 	}
 	if sessionErr == nil {
@@ -120,7 +120,7 @@ func (m *Manager) rootlessRows(ctx context.Context, euid int, fix bool) error {
 // a missing XDG_RUNTIME_DIR makes the bus unreachable for a reason that has nothing
 // to do with whether the host is ready.
 //
-// The rule is the shared rootless.UserSession: the runtime directory is proven to
+// The rule is the shared rootless.Host.UserSession: the runtime directory is proven to
 // EXIST before either variable is exported, since a derived path to a directory
 // that is not there is worse than no value at all -- it turns "you are under sudo,
 // or this user has no session" into an obscure systemctl or podman failure several
@@ -171,7 +171,7 @@ func (m *Manager) ensureUserSession(ctx context.Context) error {
 //
 // Without this the failure surfaces as `podman unshare chown` reporting a bare
 // "invalid argument" during prep, which names neither the id nor the range.
-func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
+func (m *Manager) checkIDMapping(ctx context.Context, euid int) error {
 	r := m.report()
 	runUser := m.Cfg.ContainerBlock(m.P).RunAs
 	uid, gid, numeric := runUserIDs(runUser)
@@ -190,76 +190,31 @@ func (m *Manager) checkIDMapping(ctx context.Context, user string) error {
 		return m.failRow(r, fmt.Errorf("reading the subuid/subgid ranges from `podman info` (--format .Host.IDMappings): %w", err),
 			"id mapping: cannot read this user's subuid/subgid ranges from `podman info`")
 	}
-	for _, k := range []struct {
-		file string
-		out  string
-		id   int
-	}{
-		{"subuid", maps.UID, uid},
-		{"subgid", maps.GID, gid},
-	} {
-		// This process already runs as the account the container will use, so an
-		// empty list is an answer about THAT account and not a gap in what was
-		// asked. `{{range}}` over an absent mapping yields nothing without erroring,
-		// and this branch is rootless-only, so empty means the account genuinely has
-		// no allocation -- the shape a `useradd --system` or a directory (LDAP/AD)
-		// account arrives in. Reported, not skipped: podman then maps only uid 0, so
-		// every non-zero podman.runAs is unusable and the reason is invisible. Id 0
-		// always passes (rootless.CheckIDMap): it is the invoking user itself.
-		if err := rootless.CheckIDMap(k.out, k.file, k.id, "podman.runAs", runUser); err != nil {
-			ranges := strings.TrimSpace(k.out)
-			if ranges == "" {
-				return m.failRow(r, m.idMappingErr(user, k.id, err),
-					"id mapping: this user has no %s allocation at all", k.file)
-			}
-			return m.failRow(r, m.idMappingErr(user, k.id, err),
-				"id mapping: %s %d is outside this user's %s ranges (%s)", k.file, k.id, k.file, ranges)
+	if refused := rootless.CheckIDMaps(maps, uid, gid); refused != nil {
+		cause := fmt.Errorf("podman.runAs %q: %w", runUser, refused)
+		err := m.idMappingErr(euid, uid, gid, cause)
+		if refused.Ranges == "" {
+			return m.failRow(r, err, "id mapping: this user has no %s allocation at all", refused.File)
 		}
+		return m.failRow(r, err, "id mapping: %s %d is outside this user's %s ranges (%s)",
+			refused.File, refused.ID, refused.File, refused.Ranges)
 	}
 	r.OK("id mapping: podman.runAs %s is inside this user's subuid/subgid ranges", runUser)
 	return nil
 }
 
-// idMappingErr is the shared remedy for both subid failures -- none allocated, and
-// allocated but too small. They differ only in the diagnosis, and the commands are
-// the same either way, so the commands live in one place: rootless.SubIDFix, fed the
-// range suggestSubIDRange computes from this host's own files.
+// idMappingErr is cause followed by how to fix it: the usermod line for this account and
+// the range, which is rootless.SubIDRefusal's to compute from this host's own files (read
+// through the shared Host, rootless.Host.SubIDs, no child process). It covers both maps, so
+// one command fixes either failure.
 //
 // The account is named LITERALLY rather than as `$(id -un)`: the privileged line is
 // meant to be forwarded to an administrator, and a command substitution would resolve
-// to whoever ends up running it. The range has to reach the id itself, so the count
-// is id+1 -- a uid of 1000 needs 1001, which is why the rootless default is a low id
-// rather than the image's own 1000001 (that would need 1000002).
-func (m *Manager) idMappingErr(user string, id int, diagnosis error) error {
-	start, end, computed := m.suggestSubIDRange(id + 1)
-	// The reasoning behind the range, the accounts that arrive without one, and the
-	// podman.runAs: "0:0" alternative are all in docs/operations.md. An error says what to
-	// run, not why.
-	return fmt.Errorf("%w.\n%s", diagnosis, rootless.SubIDFix(user, start, end, computed))
-}
-
-// suggestSubIDRange proposes a range that does not overlap anything already
-// allocated on this host (rootless.NextFreeRange). Overlap is the reason this is
-// computed rather than hardcoded: two accounts sharing a subuid range map to the same
-// host uids, which is a containment hole, and only the newer shadow-utils refuse to
-// create one.
-//
-// Both files are world-readable, so this needs no privilege even though applying the
-// result does; they are read through the shared Host (rootless.Host.SubIDs), no child
-// process. A read that fails is reported as such by the caller rather than being
-// passed off as a computed answer -- the fallback is a convention, and saying so is
-// what lets an administrator know to check it by hand.
-//
-// It cannot see ranges served by SSSD rather than the files (the `subid: sss` route),
-// so on a host configured that way the proposal is still worth checking.
-func (m *Manager) suggestSubIDRange(need int) (start, end int, computed bool) {
-	ids := m.Host.SubIDs()
-	if !ids.Readable {
-		start, end = rootless.NextFreeRange("", need)
-		return start, end, false
-	}
-	start, end = rootless.NextFreeRange(ids.Subuid+"\n"+ids.Subgid, need)
-	return start, end, true
+// to whoever ends up running it. The reasoning behind the range, the accounts that arrive
+// without one, and the podman.runAs: "0:0" alternative are all in docs/operations.md. An
+// error says what to run, not why.
+func (m *Manager) idMappingErr(euid, uid, gid int, cause error) error {
+	return rootless.SubIDRefusal(cause, m.Host.Login(euid), uid, gid, m.Host.SubIDs())
 }
 
 // hostUserName resolves the account this process runs as, for the commands handed to

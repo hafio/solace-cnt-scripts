@@ -441,8 +441,8 @@ func kvValue(report, key string) string {
 // mount paths come out of `<runtime> container inspect` -- data about a container this
 // tool did not necessarily create -- and land in a report a terminal renders. A terminal
 // escape inside one would be executed by the terminal reading it, so each passes through
-// inspect.Printable, which also drops the C1 controls a bare ESC filter misses. The
-// filter itself is tested in the shared package (inspect.TestPrintable).
+// runner.Printable, which also drops the C1 controls a bare ESC filter misses. The
+// filter itself is tested in the shared package (runner.TestPrintable).
 func TestReportStatePrintsEngineTextThroughPrintable(t *testing.T) {
 	const hostile = `[{"Name": "/solace", "State": {"Status": "exi\u009bted", "Running": false,
 	  "ExitCode": 1, "Error": "boom\u001b]0;pwned\u0007", "FinishedAt": "2026\u001b"},

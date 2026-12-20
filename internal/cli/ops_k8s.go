@@ -834,7 +834,7 @@ func warnWhereTheAdminPasswordIs(a *App) {
 // in the cluster, so the remove fails and says so (deleteBounded).
 func removeNamespaceIfEmpty(a *App, c *k8s.Cluster) error {
 	ns := a.Cfg.K8s.Namespace
-	if nsgate.Protected(ns) {
+	if kube.Protected(ns) {
 		warn("namespace %q is a Kubernetes namespace and is never removed by this tool", ns)
 		return nil
 	}
@@ -892,13 +892,11 @@ func askDeleteNamespace(a *App, ns string) (bool, error) {
 	if err != nil || !yes {
 		return false, err
 	}
-	matched, answered, err := p.AskName("This deletes everything in it. Type the namespace name ("+ns+
+	matched, err := p.AskName("This deletes everything in it. Type the namespace name ("+ns+
 		") to confirm, anything else keeps it: ", ns)
 	switch {
 	case err != nil:
 		return false, err
-	case !answered:
-		return false, confirm.Unanswered()
 	case !matched:
 		return false, fmt.Errorf("the name typed is not %q", ns)
 	}

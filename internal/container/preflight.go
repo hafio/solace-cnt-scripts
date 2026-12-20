@@ -49,7 +49,7 @@ func (m *Manager) Preflight(ctx context.Context) error {
 	}
 	// The engine's own message already went to stderr; the client's error adds the one line
 	// that says what to do about it, which differs by engine and rootless mode and is shared
-	// with solmq-conn-util (containercli.EngineHint).
+	// with solmq-conn-util (the shared client's engine hint).
 	m.EngineChecked = err == nil
 	return err
 }

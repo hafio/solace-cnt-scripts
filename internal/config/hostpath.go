@@ -77,7 +77,7 @@ func CheckHostPath(field, p string) error {
 	if p == "" {
 		return nil
 	}
-	// First: a host path reaches compose.Quote as a volume entry, and YAML cannot
+	// First: a host path reaches the compose file as a volume entry, and YAML cannot
 	// carry a raw byte that is not UTF-8.
 	if !utf8.ValidString(p) {
 		return fmt.Errorf("%s = %q is not valid UTF-8; re-save the env file as UTF-8", field, p)

@@ -1814,7 +1814,7 @@ func TestOperatorScale(t *testing.T) {
 	scale := func(replicas string) []string {
 		return []string{"scale", "deployment/" + operatorDeployment, "-n", "op-ns", "--replicas=" + replicas}
 	}
-	rollout := []string{"rollout", "status", operatorDeployRef, "-n", "op-ns", "--timeout=" + kube.RolloutTimeout}
+	rollout := []string{"rollout", "status", operatorDeployRef, "-n", "op-ns", fmt.Sprintf("--timeout=%ds", int(kube.DefaultRolloutTimeout.Seconds()))}
 	for _, tc := range []struct {
 		name     string
 		replicas int

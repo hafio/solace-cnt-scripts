@@ -69,8 +69,7 @@ func TestOnlyOneSectionIsAppliedFirst(t *testing.T) {
 // supportNotice is internal/cli's notice of the same name, rebuilt here because a test in
 // one package cannot import another's. TestEveryDocCarriesTheSupportNotice (internal/cli)
 // fails if docs/import.md -- rendered from this one -- ever differs from the shared form.
-var supportNotice = notice.Must("solace-util", "tool",
-	"the Solace PubSub+ Event Broker or the EventBroker Operator that it deploys and operates")
+var supportNotice = notice.Must("solace-util", "tool")
 
 func renderImportDocs() []byte {
 	var b strings.Builder

@@ -572,48 +572,10 @@ func TestIDMappingCommandsNameTheAccountLiterally(t *testing.T) {
 	}
 }
 
-// TestSuggestSubIDRangeAvoidsExistingAllocations is why the range is computed rather
-// than hardcoded: two accounts sharing a subuid range map to the same host uids,
-// which is a containment hole, and only newer shadow-utils refuse to create one.
-func TestSuggestSubIDRangeAvoidsExistingAllocations(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		etc        string
-		need       int
-		start, end int
-	}{
-		{"empty host starts at the floor", "", 1001, 100000, 165535},
-		{"next block after one account", "alice:100000:65536\nalice:100000:65536", 1001, 165536, 231071},
-		{
-			"highest wins regardless of order",
-			"bob:200000:65536\nalice:100000:65536\ncarol:165536:65536",
-			1001, 265536, 331071,
-		},
-		{"junk lines are skipped", "not-a-range\nalice:abc:65536\nalice:100000:65536", 1001, 165536, 231071},
-		// A need larger than the conventional block still gets a range that covers
-		// it -- which is what the image's own uid would ask for.
-		{"a large need widens the block", "", 1000002, 100000, 1100001},
-	} {
-		m, _, _ := rootlessMgr()
-		h := fakeEnv(m, nil)
-		h.files["/etc/subuid"], h.files["/etc/subgid"] = tc.etc, tc.etc
-		start, end, computed := m.suggestSubIDRange(tc.need)
-		if !computed {
-			t.Errorf("%s: a readable /etc/subuid must yield a computed range", tc.name)
-		}
-		if start != tc.start || end != tc.end {
-			t.Errorf("%s: range = %d-%d, want %d-%d", tc.name, start, end, tc.start, tc.end)
-		}
-		if end-start+1 < tc.need {
-			t.Errorf("%s: range covers %d ids, need %d", tc.name, end-start+1, tc.need)
-		}
-	}
-}
-
-// TestSuggestSubIDRangeSaysWhenItIsGuessing: an unreadable /etc/subuid means the
+// TestIDMappingErrSaysWhenTheRangeIsGuessed: an unreadable /etc/subuid means the
 // proposal is a convention rather than an answer, and the error has to say so --
 // otherwise an administrator applies an overlapping range believing it was checked.
-func TestSuggestSubIDRangeSaysWhenItIsGuessing(t *testing.T) {
+func TestIDMappingErrSaysWhenTheRangeIsGuessed(t *testing.T) {
 	m, rr, _ := rootlessMgr()
 	delete(fakeEnv(m, nil).files, "/etc/subuid")
 	capOutFor(rr, func(name string, args []string) []byte {

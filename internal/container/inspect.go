@@ -9,6 +9,7 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
 
 	"github.com/hafio/go-deploy-utility/output"
+	"github.com/hafio/go-deploy-utility/runner"
 	"solace/internal/config"
 )
 
@@ -161,9 +162,9 @@ func listLevel(text string) output.Level {
 // everything else is only read.
 func (m *Manager) stateRows(ctx context.Context, s inspect.Container) []stateRow {
 	rows := []stateRow{
-		{output.LevelNone, "name", inspect.Printable(s.Name)},
-		{output.LevelNone, "image", inspect.Printable(s.Image)},
-		{stateLevel(s.State.Status), "state", orUnknown(inspect.Printable(s.State.Status))},
+		{output.LevelNone, "name", runner.Printable(s.Name)},
+		{output.LevelNone, "image", runner.Printable(s.Image)},
+		{stateLevel(s.State.Status), "state", orUnknown(runner.Printable(s.State.Status))},
 	}
 	if status, configured := health(s); configured {
 		rows = append(rows, stateRow{healthLevel(s.State.Health.Status), "health", status})
@@ -184,13 +185,13 @@ func (m *Manager) stateRows(ctx context.Context, s inspect.Container) []stateRow
 		rows = append(rows, stateRow{output.LevelNone, "restarts", "(unknown: systemd did not report NRestarts)"})
 	}
 	if s.State.Running {
-		rows = append(rows, stateRow{output.LevelNone, "started", orUnknown(inspect.Printable(s.State.StartedAt))})
+		rows = append(rows, stateRow{output.LevelNone, "started", orUnknown(runner.Printable(s.State.StartedAt))})
 	} else {
 		rows = append(rows,
-			stateRow{output.LevelNone, "finished", orUnknown(inspect.Printable(s.State.FinishedAt))},
+			stateRow{output.LevelNone, "finished", orUnknown(runner.Printable(s.State.FinishedAt))},
 			stateRow{output.LevelNone, "exit code", strconv.Itoa(s.State.ExitCode)})
 		if s.State.Error != "" {
-			rows = append(rows, stateRow{output.LevelNone, "error", inspect.Printable(s.State.Error)})
+			rows = append(rows, stateRow{output.LevelNone, "error", runner.Printable(s.State.Error)})
 		}
 	}
 	return rows
@@ -220,7 +221,7 @@ func (m *Manager) reportStateAs(ctx context.Context, s inspect.Container, judged
 			mode = "rw"
 		}
 		rows = append(rows, stateRow{output.LevelNone, "mount",
-			fmt.Sprintf("%s -> %s (%s)", inspect.Printable(mt.Source), inspect.Printable(mt.Destination), mode)})
+			fmt.Sprintf("%s -> %s (%s)", runner.Printable(mt.Source), runner.Printable(mt.Destination), mode)})
 	}
 	width := 0
 	for _, row := range rows {

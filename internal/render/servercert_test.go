@@ -211,7 +211,7 @@ func TestComposeEscapesTheDollarSign(t *testing.T) {
 	// writer could double it, so the health-check command is the one value left to prove it.
 
 	// The quadlet sink must NOT be escaped this way: systemd expands '%', not '$',
-	// and quadlet.Escape already handles its own syntax.
+	// and the quadlet writer already handles its own syntax.
 	quadlet := string(mustQuadlet(t, c, c.ResolveNode(config.Primary)))
 	if strings.Contains(quadlet, "$$PORT") {
 		t.Errorf("the quadlet must not carry compose's escaping:\n%s", quadlet)

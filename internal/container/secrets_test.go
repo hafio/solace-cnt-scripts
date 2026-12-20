@@ -755,16 +755,16 @@ func TestSolaceRowsRefusesAnEngineReturnedNameBackIntoArgv(t *testing.T) {
 	sink := output.New(buf)
 
 	const img = "solace/solace-pubsub-standard:latest"
-	raw := strings.Join([]string{
-		"good-broker\t" + img + "\tUp 2 hours",
-		"also.good_1\t" + img + "\tUp 1 hour",
-		"bad;name\t" + img + "\tUp 3 hours",
-		"-leading-dash\t" + img + "\tUp 4 hours",
-		"has space\t" + img + "\tUp 5 hours",
-		"$(whoami)\t" + img + "\tUp 6 hours",
-	}, "\n")
+	listed := []containercli.Row{
+		{Name: "good-broker", Image: img, Status: "Up 2 hours"},
+		{Name: "also.good_1", Image: img, Status: "Up 1 hour"},
+		{Name: "bad;name", Image: img, Status: "Up 3 hours"},
+		{Name: "-leading-dash", Image: img, Status: "Up 4 hours"},
+		{Name: "has space", Image: img, Status: "Up 5 hours"},
+		{Name: "$(whoami)", Image: img, Status: "Up 6 hours"},
+	}
 
-	got := solaceRows(sink, containercli.ParseList(raw))
+	got := solaceRows(sink, listed)
 
 	want := []string{"good-broker", "also.good_1"}
 	if len(got) != len(want) {

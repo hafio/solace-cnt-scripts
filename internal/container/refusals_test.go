@@ -35,7 +35,7 @@ func TestPodmanClientRefusalStopsEveryPodmanStep(t *testing.T) {
 	ctx := context.Background()
 	m, rr := refusedPodman()
 	fakeEnv(m, nil)
-	if err := m.checkIDMapping(ctx, "solace"); err == nil {
+	if err := m.checkIDMapping(ctx, 1000); err == nil {
 		t.Error("checkIDMapping must fail on a refused podman.cli")
 	}
 	if m.namespaceWritable(ctx, "/opt/solace/data") {

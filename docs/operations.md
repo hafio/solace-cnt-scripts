@@ -1,12 +1,9 @@
 # Operations
 
-> [!WARNING]
-> **Not a supported Solace product.** `solace-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Event Broker
-> or the EventBroker Operator that it deploys and operates.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solace-util` was created
+> by Solace Professional Services, who support it. For help with this tool,
+> contact your Solace Professional Services representative.
 
 Running a broker after the [quick start](../README.md#quick-start): what each phase does,
 what re-deploying and removing actually change, and how to upgrade. For the complete command
@@ -978,8 +975,8 @@ not seen there: set it for the manager too.
 `loginctl` reach the user bus through `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, and
 both are unset under `sudo`, `su` and bare cron. Those describe *this invocation* rather than
 the host, so when either is empty it is derived -- `XDG_RUNTIME_DIR=/run/user/<uid>` and
-`DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus` (the shared `rootless.UserSession` rule,
-exported once per run). A value you already set is never
+`DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus` (the shared
+`rootless.Host.UserSession` rule, exported once per run). A value you already set is never
 overwritten, and the report says which half came from where:
 
 ```

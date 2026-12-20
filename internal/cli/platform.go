@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -292,10 +291,7 @@ func promptPlatform(a *App, found []config.Platform) (config.Platform, error) {
 	// An unanswered question and a reply that is no choice are both errors here: a platform
 	// guessed on the operator's behalf is exactly the decision that must not be silent. Both
 	// end with the way out for a script.
-	i, answered, err := a.prompter().Choose("This env file describes more than one platform:", names)
-	if err == nil && !answered {
-		err = confirm.Unanswered()
-	}
+	i, err := a.prompter().Choose("This env file describes more than one platform:", names)
 	if err != nil {
 		return "", fmt.Errorf("%w; pass --platform %s instead", err, config.JoinPlatforms(found))
 	}

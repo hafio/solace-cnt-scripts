@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/runner"
@@ -33,15 +34,15 @@ import (
 // offered, so "delete the namespace and take the retained data with it" cannot happen by
 // answering one prompt wrong.
 
-// namespaceOwned is what this deployment owns, for nsgate.Occupants to discount: the
+// namespaceOwned is what this deployment owns, for nsgate.Listing.Occupants to discount: the
 // broker CR, which is the root -- the operator's StatefulSets, Pods, Services and generated
 // Secrets carry ownerReferences to it, which Occupants follows -- and every Secret this
 // env file builds (ownedSecretNames), which carry none. A Secret the env file only names is
 // not owned, so it still counts.
-func (c *Cluster) namespaceOwned() []nsgate.Object {
-	owned := []nsgate.Object{{Kind: "PubSubPlusEventBroker", Name: c.Cfg.K8s.Name}}
+func (c *Cluster) namespaceOwned() []kube.Object {
+	owned := []kube.Object{{Kind: "PubSubPlusEventBroker", Name: c.Cfg.K8s.Name}}
 	for _, name := range ownedSecretNames(c.Cfg) {
-		owned = append(owned, nsgate.Object{Kind: "Secret", Name: name})
+		owned = append(owned, kube.Object{Kind: "Secret", Name: name})
 	}
 	return owned
 }

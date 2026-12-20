@@ -120,14 +120,14 @@ func TestAnExitedContainerIsAFailAndTheDetailOfAllCanBeLeftUnjudged(t *testing.T
 // the name as data.
 func TestSolaceRowsTagsEachContainerByItsStatus(t *testing.T) {
 	const img = "solace/solace-pubsub-standard:latest"
-	raw := strings.Join([]string{
-		"up\t" + img + "\tUp 2 hours (healthy)",
-		"down\t" + img + "\tExited (1) 3 hours ago",
-		"bad;name\t" + img + "\tUp 3 hours",
-	}, "\n")
+	listed := []containercli.Row{
+		{Name: "up", Image: img, Status: "Up 2 hours (healthy)"},
+		{Name: "down", Image: img, Status: "Exited (1) 3 hours ago"},
+		{Name: "bad;name", Image: img, Status: "Up 3 hours"},
+	}
 	var buf bytes.Buffer
 	var tally output.Tally
-	names := solaceRows(output.New(&buf).Counting(&tally), containercli.ParseList(raw))
+	names := solaceRows(output.New(&buf).Counting(&tally), listed)
 	if len(names) != 2 {
 		t.Fatalf("names = %v, want the two valid ones", names)
 	}

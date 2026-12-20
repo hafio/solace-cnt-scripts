@@ -28,7 +28,7 @@ func NewExec(w io.Writer, verbose bool) runner.Exec {
 	}
 	sink := output.New(w)
 	return runner.Exec{Announce: func(path string, args []string) {
-		sink.Step("exec: %s", runner.Quote(path, args...))
+		sink.Step("exec: %s", runner.DisplayQuote(path, args...))
 	}}
 }
 

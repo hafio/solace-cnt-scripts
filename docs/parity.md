@@ -1,12 +1,9 @@
 # Platform parity: solmq-conn-util and solace-util
 
-> [!WARNING]
-> **Not a supported Solace product.** `solace-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Event Broker
-> or the EventBroker Operator that it deploys and operates.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solace-util` was created
+> by Solace Professional Services, who support it. For help with this tool,
+> contact your Solace Professional Services representative.
 
 `solmq-conn-util` deploys the Solace PubSub+ Connector for IBM MQ. `solace-util` deploys the
 Solace PubSub+ Event Broker. Both drive Docker, Podman and Kubernetes with the same external
@@ -222,10 +219,10 @@ Both tools follow every rule in this section.
     `cmd/solmq-conn-util/main.go`, `cmd/solmq-conn-util/lifecycle.go`. `solace-util`:
     `internal/k8s/ops.go`, `internal/k8s/operator.go`.
 
-17. **`version` prints the support notice.** Its first line is the tool's name, its version,
-    the Go version and the platform, and the short notice follows. `README.md` and every page
-    under `docs/` carry the notice directly under the title. Both tools take the text from the
-    shared `notice`.
+17. **`version` prints the support line.** Its first line is the tool's name, its version,
+    the Go version and the platform; an empty line and `notice.Support` follow. `README.md` and
+    every page under `docs/` carry the support notice directly under the title, after any HTML
+    comments. Both tools take the text from the shared `notice`.
 
 18. **Everything printed has one look.** Both tools print through the shared `output`. A
     result line starts with a tag of one width: `[ ok ]`, `[warn]`, `[fail]`, `[info]` or

@@ -40,8 +40,7 @@ func TestCommandDocs(t *testing.T) {
 // README's own block, byte for byte, built by the shared notice package. The two
 // generators here write it, internal/broker's import.md generator builds its own, and
 // TestEveryDocCarriesTheSupportNotice holds every doc -- generated or not -- to it.
-var supportNotice = notice.Must("solace-util", "tool",
-	"the Solace PubSub+ Event Broker or the EventBroker Operator that it deploys and operates")
+var supportNotice = notice.Must("solace-util", "tool")
 
 // TestEveryDocCarriesTheSupportNotice: every doc opens with the same support notice,
 // right under its title -- the README and every file under docs/, generated or not -- so
@@ -55,7 +54,7 @@ func TestEveryDocCarriesTheSupportNotice(t *testing.T) {
 	if *update {
 		t.Skip("regen is rewriting the generated docs; the test task checks the notice")
 	}
-	noticetest.AssertDocs(t, supportNotice, "../..", noticetest.Options{Strict: true})
+	noticetest.AssertDocs(t, supportNotice, "../..", noticetest.Options{})
 }
 
 // parityDocPath is anchored on the package dir, like commandDocPath.

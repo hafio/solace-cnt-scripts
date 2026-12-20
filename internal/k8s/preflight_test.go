@@ -66,7 +66,12 @@ func TestPreflightRefusalIsARefusedError(t *testing.T) {
 // the broker namespace when p is namespaced and names none, as every probe is.
 func canIArgs(t *testing.T, c *Cluster, p rbac.Probe) []string {
 	t.Helper()
-	return rbac.CanI(nil, c.scope(p)).Argv
+	rr := fakeFrom(replies{})
+	NewCluster(rr, c.Cfg, nil, nil).canI(context.Background(), p)
+	if len(rr.Calls()) != 1 {
+		t.Fatalf("canI made %d calls, want the one probe: %+v", len(rr.Calls()), rr.Calls())
+	}
+	return rr.Calls()[0].Args()
 }
 
 // TestCanIAnswersWithoutFailing: canI is the path chooser, so it never errors -- it says

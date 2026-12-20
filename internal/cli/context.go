@@ -41,7 +41,7 @@ type App struct {
 
 	// Prompt seams, in the spirit of Manager.Resolve/Geteuid: the confirm
 	// helpers gate destructive actions on a terminal, and a test cannot supply
-	// one. Interactive nil means confirm.StdinIsTerminal and PromptIn nil means
+	// one. Interactive nil means the real terminal test and PromptIn nil means
 	// os.Stdin. Nothing user-facing sets either field; only tests do.
 	Interactive func() bool
 	PromptIn    io.Reader

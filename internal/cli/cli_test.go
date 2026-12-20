@@ -29,7 +29,7 @@ import (
 // TestMain severs the package from the real stdin for every test in it.
 //
 // A test that reaches a confirm helper without setting App.Interactive would ask the
-// default terminal test (confirm.StdinIsTerminal) about the console the suite was
+// default terminal test about the console the suite was
 // launched from, and on a developer's terminal that is a character device -- so it
 // would block there waiting for a human. Pointing stdin at an already-closed pipe makes
 // that test say "not a terminal" at once, which is exactly the unattended case every
@@ -1406,10 +1406,10 @@ func TestScriptCommandsUploadFromTheScriptsDir(t *testing.T) {
 	const p0, b0 = "dev-broker-pubsubplus-p-0", "dev-broker-pubsubplus-b-0"
 	k8sCP := func(pod string) func(string) string {
 		return func(local string) string {
-			return "+ " + runner.Quote("kubectl", "cp", "-n", "solace", local) + " " + pod + ":"
+			return "+ " + runner.DisplayQuote("kubectl", "cp", "-n", "solace", local) + " " + pod + ":"
 		}
 	}
-	dockerCP := func(local string) string { return "+ " + runner.Quote("docker", "cp", local) + " solace:" }
+	dockerCP := func(local string) string { return "+ " + runner.DisplayQuote("docker", "cp", local) + " solace:" }
 	cases := []struct {
 		name, verb, file string
 		env              func(*testing.T) string
@@ -1705,7 +1705,7 @@ func TestConfirmDeleteShortcut(t *testing.T) {
 }
 
 // TestConfirmNonTTY covers the unattended branches. Stdin is a pipe whose write end is
-// CLOSED, which the default terminal test (confirm.StdinIsTerminal) reports as not a
+// CLOSED, which the default terminal test reports as not a
 // terminal -- what an unattended run looks like. confirmDelete and confirmLayer both fail
 // at once with an error naming --no-prompt, and neither reads the pipe.
 func TestConfirmNonTTY(t *testing.T) {
@@ -3956,7 +3956,7 @@ func TestCtrManagerReadsTheRestartFlag(t *testing.T) {
 // TestCtrDeployEchoesTheProjectDirectory: the compose file goes in on stdin, and compose is
 // anchored at the env file's own directory, so relative paths resolve the same wherever
 // the tool is run from. A preview shows it, asks nothing and writes nothing. The line is
-// built with runner.Quote, as the echo builds it, because a Windows temp directory holds
+// built with runner.DisplayQuote, as the echo builds it, because a Windows temp directory holds
 // backslashes and the echo single-quotes it there.
 func TestCtrDeployEchoesTheProjectDirectory(t *testing.T) {
 	path := writeCtrStandaloneEnv(t)
@@ -3965,7 +3965,7 @@ func TestCtrDeployEchoesTheProjectDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deploy over echo: %v", err)
 	}
-	want := "+ " + runner.Quote("docker", "compose", "-f", "-", "-p", "solace-event-brokers",
+	want := "+ " + runner.DisplayQuote("docker", "compose", "-f", "-", "-p", "solace-event-brokers",
 		"--project-directory", filepath.Dir(path), "up", "-d")
 	if !strings.Contains(out, want) {
 		t.Errorf("echo should show %q:\n%s", want, out)

@@ -14,7 +14,6 @@ import (
 	"github.com/hafio/go-deploy-utility/atomicfile"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
-	"github.com/hafio/go-deploy-utility/containercli/inspect"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/rootless"
 	"github.com/hafio/go-deploy-utility/runner"
@@ -1094,7 +1093,7 @@ func (m *Manager) deployedDigest(ctx context.Context, cl *containercli.Client) s
 
 // serviceActive reports whether this host's broker unit is already active, so
 // Deploy can restart it instead of issuing a no-op start. "reloading" counts
-// (systemd.Active): the unit is running, so a changed one needs the restart. Under the
+// (systemd.UnitState.Active): the unit is running, so a changed one needs the restart. Under the
 // Echo runner no host state is probed (matching checkPodmanEUID/checkDNS) and the
 // answer is "not active", so the preview shows the plain start path.
 func (m *Manager) serviceActive(ctx context.Context) bool {
@@ -1464,7 +1463,7 @@ var brokerImageNames = []string{"solace-pubsub-standard", "solace-pubsub-enterpr
 // takes it.
 const managedByLabel = "app.kubernetes.io/managed-by=" + render.ToolName
 
-// listContainers lists every container on this host through containercli.List and
+// listContainers lists every container on this host through the client's List and
 // reads the answer. Matching is done in Go on the rows (HasName), because both engines
 // treat `--filter name=` as an unanchored regular expression. Under the Echo runner the
 // listing is asked for and nothing answers, so the result is empty.
@@ -1485,9 +1484,9 @@ func (m *Manager) listContainers(ctx context.Context) ([]containercli.Row, error
 
 // printableRow is a listing row as it reaches a table: every field is engine-supplied
 // text about a container this tool did not necessarily create, so each passes through
-// inspect.Printable first.
+// runner.Printable first.
 func printableRow(r containercli.Row) []string {
-	return []string{inspect.Printable(r.Name), inspect.Printable(r.Image), inspect.Printable(r.Status)}
+	return []string{runner.Printable(r.Name), runner.Printable(r.Image), runner.Printable(r.Status)}
 }
 
 // StatusAll lists every Solace broker container on this host, not just the one this
@@ -1687,9 +1686,6 @@ func (m *Manager) Describe(ctx context.Context) error {
 // Neither engine keeps a previous container's log, so passing it through would ask for
 // something that cannot exist.
 func (m *Manager) Logs(ctx context.Context, o runner.LogOptions) error {
-	if o.Previous {
-		return containercli.NoPrevious(containercli.Engine(m.P))
-	}
 	if err := m.Preflight(ctx); err != nil {
 		return err
 	}

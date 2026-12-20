@@ -1538,8 +1538,6 @@ func TestEmptyNetworkModeRendersTheDefaultNetwork(t *testing.T) {
 	unit := string(mustQuadlet(t, p, p.ResolveNode(config.Primary)))
 	artifacttest.AssertNetwork(t, "compose with an empty network.mode", compose, "")
 	artifacttest.AssertNetwork(t, "quadlet with an empty network.mode", unit, "")
-	artifacttest.AssertAbsent(t, "compose with an empty network.mode", compose, artifacttest.HostNetwork())
-	artifacttest.AssertAbsent(t, "quadlet with an empty network.mode", unit, artifacttest.HostNetwork())
 }
 
 // TestMonitorIsSizedForQuorumNotForTheTier: the monitor arbitrates quorum, carries

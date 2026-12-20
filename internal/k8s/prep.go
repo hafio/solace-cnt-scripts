@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 
@@ -43,7 +44,7 @@ func (c *Cluster) out() io.Writer {
 // leaves the decision to the create probe. Under the Echo runner the read is echoed and
 // answers nothing, so a preview takes the first-deploy path.
 //
-// The manifest a create applies (kube.NamespaceManifest) goes in only for a namespace that
+// The manifest a create applies (namespaceManifest) goes in only for a namespace that
 // is not there: applying it over one that exists is not the no-op it looks like -- kubectl
 // PATCHes a namespace that lacks its last-applied annotation, and that needs `patch` on
 // namespaces, which the built-in admin and edit roles do not grant.
@@ -61,7 +62,7 @@ func (c *Cluster) readNamespace(ctx context.Context, ns string) kube.NamespaceSt
 
 // missingNamespace words a failed create probe for a namespace known to be absent. The
 // namespace has to exist before anything can be deployed into it, so a refusal also says
-// who can create it, not only which grant was missing (kube.MissingNamespace). Anything
+// who can create it, not only which grant was missing (kube.Client.MissingNamespace). Anything
 // but a refusal -- no answer at all -- is returned as it is.
 func (c *Cluster) missingNamespace(ns string, err error) error {
 	var refused *rbac.RefusedError
@@ -108,12 +109,20 @@ func (c *Cluster) CreateNamespace(ctx context.Context) error {
 			return nil
 		}
 	}
-	manifest, err := kube.NamespaceManifest(ns)
+	manifest, err := namespaceManifest(c.Cfg, ns)
 	if err != nil {
 		return err
 	}
 	c.logf("creating namespace %s", ns)
 	return c.apply(ctx, manifest)
+}
+
+// namespaceManifest is the Namespace document a deploy creates, owned like every other
+// document of this broker (brokerOwner), so it carries the ownership labels. ns must be a
+// DNS-1123 label; the error is the module's problems (render.Problems), naming the value.
+func namespaceManifest(cfg *config.Config, ns string) ([]byte, error) {
+	return renderSecrets(brokerOwner(cfg), "namespace",
+		kubernetes.Namespace{Meta: kubernetes.Meta{Name: ns}})
 }
 
 // DeleteNamespace removes the broker namespace and everything left in it (111), through
@@ -410,7 +419,7 @@ func GenBroker(cfg *config.Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns, err := kube.NamespaceManifest(cfg.K8s.Namespace)
+	ns, err := namespaceManifest(cfg, cfg.K8s.Namespace)
 	if err != nil {
 		return nil, err
 	}

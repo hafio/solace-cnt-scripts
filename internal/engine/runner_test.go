@@ -99,8 +99,8 @@ func TestOnlyEnvRunnerCarriesRunEnv(t *testing.T) {
 			r    runner.Runner
 			want bool
 		}{
-			{"echo", runner.Echo{}, true},
-			{"wrapped echo", NoEnv(runner.Echo{}), true},
+			{"echo", runner.Echo{W: io.Discard}, true},
+			{"wrapped echo", NoEnv(runner.Echo{W: io.Discard}), true},
 			{"exec", runner.Exec{}, false},
 			{"wrapped exec", NoEnv(runner.Exec{}), false},
 			{"fake", &runnertest.Fake{}, false},
@@ -247,7 +247,7 @@ func TestRedirectIsSeenThrough(t *testing.T) {
 	if out, errOut := streams(NoEnv(&runnertest.Fake{})); out != io.Writer(os.Stdout) || errOut != io.Writer(os.Stderr) {
 		t.Errorf("streams without a Redirect = %v, %v; want this process's own", out, errOut)
 	}
-	if !IsEcho(NoEnv(Redirect(runner.Echo{}, &outer, &outer))) {
+	if !IsEcho(NoEnv(Redirect(runner.Echo{W: io.Discard}, &outer, &outer))) {
 		t.Error("IsEcho must see an Echo through NoEnv and Redirect")
 	}
 	if IsEcho(Redirect(&runnertest.Fake{}, &outer, &outer)) {
@@ -300,7 +300,7 @@ func TestTerminalIsThisProcessesOwn(t *testing.T) {
 // NoEnv and Redirect, so an answer asked of a previewing runner is ErrUnanswered and not an
 // empty answer; both wrappers expose the runner underneath.
 func TestWrappersNameTheRunnerTheyNarrow(t *testing.T) {
-	echo := runner.Echo{}
+	echo := runner.Echo{W: io.Discard}
 	var frame bytes.Buffer
 	for name, r := range map[string]runner.Runner{"NoEnv": NoEnv(echo), "Redirect": Redirect(echo, &frame, &frame)} {
 		u, ok := r.(interface{ Unwrap() runner.Runner })

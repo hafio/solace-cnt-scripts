@@ -71,7 +71,7 @@ func opsK8sAnswer(reply string) func(*App) {
 func opsK8sUnattended(a *App) { a.Interactive = func() bool { return false } }
 
 // opsK8sGate is the error a gate returns when nobody can be asked and --no-prompt was not
-// passed: confirm.Prompter.Gate's wording around doing, the noun phrase the gate names.
+// passed: confirm.Prompter.Confirm's wording around doing, the noun phrase the gate names.
 func opsK8sGate(doing string) string {
 	return "confirming " + doing + " interactively: stdin is not a terminal, so this prompt " +
 		"cannot be answered interactively; pass --no-prompt instead"

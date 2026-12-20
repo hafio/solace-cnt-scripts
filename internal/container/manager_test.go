@@ -163,7 +163,7 @@ func withUser(cfg *config.Config, args ...string) []string {
 // --- redeploy fixtures --------------------------------------------------------
 
 // psRow is a `ps` listing line for a running container of this deployment's image,
-// in the three-field shape containercli.List asks for.
+// in the three-field shape Client.List asks for.
 func psRow(name string) string {
 	return name + "\tsolace/solace-pubsub-standard:latest\tUp 1 hour\n"
 }
@@ -2529,9 +2529,14 @@ func TestManagerLifecycleDockerDryRun(t *testing.T) {
 
 // --- Status / Logs / CLI / Shell --------------------------------------------
 
-// listArgs is containercli.List's argv after the program, for the engine named by base.
+// listArgs is the argv after the program of the container listing the shared client asks
+// for (Client.List), the three-field shape psRow answers.
 func listArgs(running bool) []string {
-	return containercli.List([]string{"x"}, running).Argv[1:]
+	args := []string{"ps", "--all", "--no-trunc"}
+	if running {
+		args = append(args, "--filter", "status=running")
+	}
+	return append(args, "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}")
 }
 
 // statusListing answers `ps` with these rows and every other probe (the inspect that
@@ -2726,23 +2731,7 @@ func TestManagerLogsCLIShell(t *testing.T) {
 	})
 }
 
-// TestManagerLogsRefusesPrevious: neither engine keeps a previous container's log, so the
-// refusal is the shared one, names the engine, and reaches the runner as nothing.
-func TestManagerLogsRefusesPrevious(t *testing.T) {
-	for _, p := range []config.Platform{config.Docker, config.Podman} {
-		m, rr, _ := newCapMgr(ctrCfg(p, "false"), p)
-		err := m.Logs(context.Background(), runner.LogOptions{Previous: true})
-		if err == nil || !strings.Contains(err.Error(), "--previous is a kubernetes option") ||
-			!strings.Contains(strings.ToLower(err.Error()), string(p)) {
-			t.Errorf("%s Logs(previous) err = %v, want the shared refusal naming the engine", p, err)
-		}
-		if len(rr.Calls()) != 0 {
-			t.Errorf("%s: a refused option must not reach the runner:\n%+v", p, rr.Calls())
-		}
-	}
-}
-
-// TestManagerSessionNeedsAContainerName: containercli.Exec refuses an empty name, so a
+// TestManagerSessionNeedsAContainerName: Client.Exec refuses an empty name, so a
 // Manager over a config with no container name fails before it attaches anything.
 func TestManagerSessionNeedsAContainerName(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
@@ -2970,7 +2959,7 @@ func TestManagerRedeployPodmanUnchangedRestartsForRotation(t *testing.T) {
 // direction is expensive -- a false positive skips the question for a live broker, a false
 // negative asks nothing and lets compose recreate it.
 //
-// The listing is containercli.List's three-field rows, matched by containercli.HasName.
+// The listing is Client.List's three-field rows, matched by containercli.HasName.
 func TestContainerRunningMatchesNameExactly(t *testing.T) {
 	row := func(name string) string { return name + "\tsolace/solace-pubsub-standard\tUp 1 hour\n" }
 	cases := []struct {
@@ -3225,7 +3214,7 @@ func TestManagerPrepHostRootlessAsRootFailsHard(t *testing.T) {
 // --- nil Log/Out sinks fall back to discard / os.Stdout ----------------------
 
 func TestManagerNilSinks(t *testing.T) {
-	m := NewManager(runner.Echo{}, ctrCfg(config.Docker, "false"), config.Docker, nil, nil)
+	m := NewManager(runner.Echo{W: io.Discard}, ctrCfg(config.Docker, "false"), config.Docker, nil, nil)
 	m.Resolve = func(string) bool { return true }
 	if err := m.Check(context.Background()); err != nil {
 		t.Fatalf("Check with nil Log/Out should not error: %v", err)

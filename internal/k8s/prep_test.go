@@ -24,7 +24,7 @@ import (
 // missing namespace gets, which names the command to run.
 func TestKubeHelpersGuardTheCommand(t *testing.T) {
 	ctx := context.Background()
-	refusal := rbac.Check(rbac.Probe{Verb: "create", Resource: "namespaces"}, "no\n", "", nil)
+	refusal := &rbac.RefusedError{Probe: rbac.Probe{Verb: "create", Resource: "namespaces"}, Answer: "no"}
 	for _, tc := range []struct {
 		name string
 		call func(c *Cluster) error
@@ -57,14 +57,14 @@ func TestKubeHelpersGuardTheCommand(t *testing.T) {
 }
 
 // TestCreateNamespaceRefusesANamespaceThatIsNotALabel: Load refuses such a namespace
-// first; a Config that skipped Load still gets no manifest, since kube.NamespaceManifest
-// refuses the name before any apply (and the client's namespace read refuses it before it runs).
+// first; a Config that skipped Load still gets no manifest, since the Namespace
+// document refuses the name before any apply (and the client's namespace read refuses it before it runs).
 func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	rr := fakeFrom(replies{})
 	c := newCluster(rr)
 	c.Cfg.K8s.Namespace = "Bad_NS"
-	if err := c.CreateNamespace(context.Background()); err == nil || !strings.Contains(err.Error(), `"Bad_NS"`) {
-		t.Fatalf("CreateNamespace = %v, want an error naming the namespace", err)
+	if err := c.CreateNamespace(context.Background()); err == nil || !strings.Contains(err.Error(), "Namespace: name: must be a DNS label") {
+		t.Fatalf("CreateNamespace = %v, want the module's problem with the namespace name", err)
 	}
 	// The client refuses the name before the read runs, so the probe is the one call.
 	if len(rr.Calls()) != 1 || !isCanI((rr.Calls()[0]).Args()) {
@@ -73,12 +73,12 @@ func TestCreateNamespaceRefusesANamespaceThatIsNotALabel(t *testing.T) {
 }
 
 // TestGenBrokerRefusesANamespaceThatIsNotALabel: the generated stream leads with the
-// Namespace document, so a name kube.NamespaceManifest refuses yields no stream at all.
+// Namespace document, so a name the module refuses for a Namespace yields no stream at all.
 func TestGenBrokerRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	cfg := haCfg()
 	cfg.K8s.Namespace = "Bad_NS"
-	if got, err := GenBroker(cfg); err == nil || got != nil || !strings.Contains(err.Error(), `"Bad_NS"`) {
-		t.Fatalf("GenBroker = %q, %v, want no stream and an error naming the namespace", got, err)
+	if got, err := GenBroker(cfg); err == nil || got != nil || !strings.Contains(err.Error(), "Namespace: name: must be a DNS label") {
+		t.Fatalf("GenBroker = %q, %v, want no stream and the module's problem with the namespace name", got, err)
 	}
 }
 
@@ -101,8 +101,11 @@ func TestCreateNamespace(t *testing.T) {
 	if !viaRunInput(got) || got.Argv[0] != "kubectl" || !slices.Equal(got.Args(), []string{"apply", "-f", "-"}) {
 		t.Fatalf("CreateNamespace argv = %+v, want RunInput kubectl [apply -f -]", got)
 	}
-	if !strings.Contains(string(got.Stdin), "kind: Namespace") || !strings.Contains(string(got.Stdin), "name: solace") {
-		t.Errorf("CreateNamespace manifest on stdin =\n%s", string(got.Stdin))
+	for _, want := range []string{"kind: Namespace", `name: "solace"`, `"app.kubernetes.io/managed-by": "solace-util"`,
+		`"deploy.solace.com/instance": "dev-broker"`} {
+		if !strings.Contains(string(got.Stdin), want) {
+			t.Errorf("CreateNamespace manifest on stdin lacks %q:\n%s", want, string(got.Stdin))
+		}
 	}
 }
 

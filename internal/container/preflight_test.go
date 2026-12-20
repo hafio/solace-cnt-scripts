@@ -60,7 +60,7 @@ func TestPreflightRunsBeforeAnything(t *testing.T) {
 // TestPreflightFailureStopsTheDeploy: when the engine cannot be reached, Deploy
 // stops nonzero with the engine's own error passed through and one actionable hint
 // -- and runs nothing else. Without the "runs nothing" half the probe would be
-// decoration. The message is containercli.InfoError's, shared with solmq-conn-util, and
+// decoration. The message is the shared client's, shared with solmq-conn-util, and
 // the engine's own output is not repeated in it (stderr already streamed it).
 func TestPreflightFailureStopsTheDeploy(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
