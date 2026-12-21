@@ -36,8 +36,7 @@ import (
 // Where stdout is a terminal that takes escape sequences, each refresh clears the screen
 // and redraws in place, as `watch` does. That is the one escape sequence this tool
 // writes, and it is why it is sent ONLY to such a terminal: everywhere else -- a pipe, a
-// log file, Git Bash's mintty pipe, an old Windows console that refuses VT processing --
-// each report is appended under a timestamped section line instead, so the output stays
+// log file, or a terminal that refuses VT processing -- each report is appended under a timestamped section line instead, so the output stays
 // the plain ASCII the rest of the tool promises.
 //
 // A refresh that fails (an unreachable cluster or engine) is shown and the watch goes on:
@@ -132,8 +131,7 @@ func watchLabel(label string, a *App) string {
 }
 
 // canRedraw reports whether a refresh may clear the screen: stdout is a terminal that takes
-// escape sequences, which watch.CanRedraw decides (on Windows it asks the console for VT
-// processing). The App seam stands in for it.
+// escape sequences, which watch.CanRedraw decides. The App seam stands in for it.
 func (a *App) canRedraw() bool {
 	if a.Terminal != nil {
 		return a.Terminal()

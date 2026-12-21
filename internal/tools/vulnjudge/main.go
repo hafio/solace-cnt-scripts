@@ -7,7 +7,7 @@
 // else's patch schedule; `-format json` exits 0 no matter what it finds. So the
 // scripts capture the JSON and this judges it.
 //
-// Usage (see the `scan` task in scripts/dev.sh and scripts/dev.ps1):
+// Usage (see the `scan` task in scripts/dev.sh):
 //
 //	go tool govulncheck -format json ./... > scan.json
 //	go run ./internal/tools/vulnjudge scan.json
@@ -105,7 +105,7 @@ func run(args []string, out, errOut io.Writer) int {
 // separate module-, package- and symbol-level finding for the same
 // vulnerability.
 func judge(data []byte) (int, string) {
-	// PowerShell's UTF-8 writers prepend a BOM, which json.Decoder rejects.
+	// Some tools write a UTF-8 BOM, which json.Decoder rejects.
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
 
 	seen := map[string]*vuln{}

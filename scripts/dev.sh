@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/dev.sh -- build/vet/test/cov/scan/dist tasks for the `solace-util` Go CLI.
 #
-# Mirror of scripts/dev.ps1 (behaviourally identical). The USER runs this; CI
+# The USER runs this; CI
 # (.github/workflows/ci.yml and tag.yml) calls task names only, so local == CI
 # structurally. Works from any cwd. Accepts multiple tasks per invocation.
 #
@@ -30,7 +30,7 @@ VERSION="$(git -C "${REPO_ROOT}" describe --tags --dirty --always 2>/dev/null ||
 
 # Local convenience cross-compile set (`dist`). CI does not use it: tag.yml
 # matrixes over `build` with TARGET_OS/TARGET_ARCH from BUILD_TARGETS instead.
-DIST_TARGETS=(linux/amd64 linux/arm64 darwin/arm64 windows/amd64)
+DIST_TARGETS=(linux/amd64 linux/arm64 darwin/arm64)
 
 # -race needs cgo + a C compiler; on by default for `test`, disable with SOLACE_RACE=0.
 # `cov` never races: `test` is the race run, and coverage needs no second one.
@@ -80,9 +80,8 @@ log_init() {
 # One synchronous pipeline, deliberately. It used to tee into a process
 # substitution -- `tee >(sed ... >> LOGFILE)` -- which bash does NOT wait for, so
 # the dispatcher's footer could be appended to the log before the task's last lines
-# arrived, interleaving them. dev.ps1's Cap buffers and writes in order, so this is
-# also what makes the two scripts behave the same. The console loses ANSI along
-# with the log; the Go tooling here emits none.
+# arrived, interleaving them. The console loses ANSI along with the log; the Go
+# tooling here emits none.
 cap() {
   "$@" 2>&1 | sed -E $'s/\x1b\\[[0-9;?]*[a-zA-Z]//g' | tee -a "${LOGFILE}"
   return "${PIPESTATUS[0]}"
@@ -142,7 +141,6 @@ build_one() {
     LIBVER="$(go list -m -f '{{if .Replace}}devel{{else}}{{.Version}}{{end}}' github.com/hafio/go-deploy-utility 2>/dev/null || true)"
     [[ -z "${LIBVER}" ]] && LIBVER="devel"
   fi
-  [[ "${os}" == "windows" ]] && out="${out}.exe"
   mkdir -p "${DIST_DIR}"
   step "  ${os}/${arch}"
   CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
@@ -229,7 +227,7 @@ Usage: ${0##*/} <task> [task...]
 Tasks:
   tidy     go mod tidy
   vet      go vet ./...
-  build    compile -> dist/${BIN_NAME}-<os>-<arch>[.exe]; TARGET_OS/TARGET_ARCH
+  build    compile -> dist/${BIN_NAME}-<os>-<arch>; TARGET_OS/TARGET_ARCH
            pick the target, unset means host; stamps \`solace-util version\`
            from git describe (falls back to "dev")
   test     go test ${RACE_FLAG[*]:-} -count=1 ./...

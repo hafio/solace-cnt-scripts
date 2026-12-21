@@ -3,7 +3,6 @@ package cli
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -151,9 +150,6 @@ func TestOutRefusesWhatCannotBeWritten(t *testing.T) {
 		return []string{"examples", "--platform", "docker", "-o", path}
 	}
 	t.Run("a symbolic link", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symbolic links need privilege on Windows")
-		}
 		dir := t.TempDir()
 		target := filepath.Join(dir, "target.yaml")
 		if err := os.WriteFile(target, []byte("keep me\n"), 0o600); err != nil {

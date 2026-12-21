@@ -109,23 +109,6 @@ func newRootCmd(app *App) *cobra.Command {
 	// without executing it. Disabling cobra's is explicit rather than relying on it
 	// standing down for a same-named command of ours.
 	root.CompletionOptions.DisableDefaultCmd = true
-	// Cobra runs a WINDOWS-ONLY pre-exec hook that decides whether this binary was
-	// double-clicked in Explorer, so it can print "this is a command line application"
-	// instead of running. Setting the text to "" is cobra's own switch for turning that
-	// off, and it belongs off here for two independent reasons.
-	//
-	// It is wrong for this tool. `solace-util` is driven from a terminal, from scripts
-	// and from CI; the message is for a GUI user who has no console, and a tool that
-	// refuses to run because of how it was launched is a failure mode nobody here wants.
-	//
-	// And it is not free. The check walks the OS process table on every single
-	// Execute(): `syscall.Getppid` plus a snapshot scan to find the parent. A CPU
-	// profile of internal/cli put it at 37% of the whole suite -- 10.6 seconds of a
-	// 13.8-second run, and 85% of everything cobra itself did, against 1.8 seconds for
-	// the commands under test. Tests pay it once per command they run and a real
-	// invocation pays it once, so this is a startup cost for operators too, not just a
-	// test-suite one.
-	cobra.MousetrapHelpText = ""
 	// A flag pflag refuses -- unknown, or a bad value for its type -- is a usage
 	// error, not a runtime failure, and must exit 2 like every other one. Cobra
 	// resolves this hook through the nearest ancestor that sets it, so setting it

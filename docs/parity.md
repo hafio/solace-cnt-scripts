@@ -192,13 +192,13 @@ Both tools follow every rule in this section.
 
 14. **A command key names one program.** The `cli` keys (`docker`, `podman`, `kubernetes`)
     take one program: a bare name resolved through `PATH`, with no whitespace, shell or
-    control character, or an absolute path held to the host-path rule (a Windows path with a
-    space is taken). Neither starts with `-`, and the program is run directly, never through
-    a shell. A program other than the standard ones (`docker`, `podman`, `kubectl`, `oc`) is
-    named in an info line. A privilege-escalation wrapper such as `sudo` is never
-    accepted; run the tool itself under `sudo` instead. The check lives in the shared clients,
-    `containercli` and `kube`. `solmq-conn-util`: `cmd/solmq-conn-util/clients.go`.
-    `solace-util`: `internal/config/clients.go`.
+    control character, or an absolute path that starts with `/` (a space is taken; a
+    drive-letter or UNC path is refused). Neither starts with `-`, and the program is run
+    directly, never through a shell. A program other than the standard ones (`docker`,
+    `podman`, `kubectl`, `oc`) is named in an info line. A privilege-escalation wrapper such
+    as `sudo` is never accepted; run the tool itself under `sudo` instead. The check lives in
+    the shared clients, `containercli` and `kube`. `solmq-conn-util`:
+    `cmd/solmq-conn-util/clients.go`. `solace-util`: `internal/config/clients.go`.
 
 15. **A namespace is created only when absent.** Deploy reads the namespace by name, and an
     existing one needs nothing more. An absent one is created on its own, after a

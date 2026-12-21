@@ -23,7 +23,6 @@ solace-util
   auto-complete
     bash
     fish
-    powershell
     zsh
   broker
     cli
@@ -78,7 +77,6 @@ solace-util
 - [auto-complete](#solace-util-auto-complete)
   - [auto-complete bash](#solace-util-auto-complete-bash)
   - [auto-complete fish](#solace-util-auto-complete-fish)
-  - [auto-complete powershell](#solace-util-auto-complete-powershell)
   - [auto-complete zsh](#solace-util-auto-complete-zsh)
 - [broker](#solace-util-broker)
   - [broker cli](#solace-util-broker-cli)
@@ -201,8 +199,6 @@ To load it for every new shell:
   bash        solace-util auto-complete bash > /etc/bash_completion.d/solace-util
   zsh         solace-util auto-complete zsh > "${fpath[1]}/_solace-util"
   fish        solace-util auto-complete fish > ~/.config/fish/completions/solace-util.fish
-  powershell  solace-util auto-complete powershell > $HOME\solace-util.ps1
-              then add  . $HOME\solace-util.ps1  to $PROFILE
 
 Each shell's own help has the one-liner for loading into the CURRENT shell
 instead, and the prerequisites where a shell has any.
@@ -214,7 +210,7 @@ parse config or run anything.
 solace-util auto-complete
 ```
 
-Subcommands: `bash`, `fish`, `powershell`, `zsh`
+Subcommands: `bash`, `fish`, `zsh`
 
 
 ### solace-util auto-complete bash
@@ -258,34 +254,6 @@ Load for every session:
 
 ```
 solace-util auto-complete fish [flags]
-```
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--descriptions` | `false` | show the description beside each completion |
-
-
-### solace-util auto-complete powershell
-
-Print the powershell completion script
-
-Load into the current shell:
-
-  solace-util auto-complete powershell | Out-String | Invoke-Expression
-
-Load for every session. Write the script once, then dot-source it from your
-profile -- generating it once is what keeps shell start-up fast, since the
-alternative runs this binary on every new shell:
-
-  solace-util auto-complete powershell > $HOME\solace-util.ps1
-  Add-Content $PROFILE '. $HOME\solace-util.ps1'
-
-If $PROFILE does not exist yet, create it first:
-
-  New-Item -ItemType File -Force $PROFILE
-
-```
-solace-util auto-complete powershell [flags]
 ```
 
 | Flag | Default | Meaning |
@@ -601,7 +569,7 @@ Render what deploy would apply, without applying it
 Renders exactly what `broker deploy` would apply, without applying it.
 
 Kubernetes output can be piped straight to `kubectl apply -f -`; prefer
--o/--out to `>` redirection, which PowerShell corrupts.
+-o/--out to `>` redirection, which is not atomic and is shell-dependent.
 
 ```
 solace-util broker generate [flags]
@@ -1313,7 +1281,7 @@ Print the solace-util version
 Print the version this binary was built at, plus the Go toolchain and
 platform that built it -- useful to paste alongside a support request.
 
-A release binary (built by scripts/dev.sh or dev.ps1) reports the git tag
+A release binary (built by scripts/dev.sh) reports the git tag
 it shipped as, e.g. v1.2.3 -- matching the GitHub release exactly. A plain
 `go build .` with no version stamped reports "dev".
 

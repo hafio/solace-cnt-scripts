@@ -210,11 +210,10 @@ func watchInterval(a *App) (time.Duration, error) {
 // addOutFlags wires --out/-o (and the --no-prompt that answers its one question) onto a
 // command whose output is an artifact you keep rather than read.
 //
-// It exists because redirection is not portable. `broker generate > x.yaml` in Windows
-// PowerShell 5.1 re-encodes this tool's plain ASCII as UTF-16LE with a BOM, and kubectl
-// then refuses the file with an error that points at the YAML rather than at the shell --
-// the corruption happens after this process has exited, so nothing inside it can prevent
-// it. Writing the file here is the only fix, and it buys three smaller things too: the
+// It exists because redirection is not atomic and is shell-dependent. `broker generate
+// > x.yaml` leaves a truncated or half-written file when the render fails, and what the
+// shell does to the bytes is the shell's business, after this process has exited. Writing
+// the file here avoids both, and it buys three smaller things too: the
 // file appears only if the render SUCCEEDED (a shell truncates it before the command even
 // runs), the secret-bearing Kubernetes stream stays out of terminal scrollback, and the
 // file is replaced whole or not at all (a failed write leaves the previous one). Its mode

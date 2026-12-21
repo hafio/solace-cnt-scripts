@@ -14,16 +14,16 @@ row in the same change as the test.
 
 ## Running the tests
 
-Tests are run through the mirrored dev scripts, never with a bare `go test` in CI:
+Tests are run through the dev script, never with a bare `go test` in CI:
 
-| Want | Windows | Linux/macOS |
-| --- | --- | --- |
-| Run everything | `scripts\dev.ps1 test` | `./scripts/dev.sh test` |
-| Coverage profile + total | `scripts\dev.ps1 cov` | `./scripts/dev.sh cov` |
-| Build + vet + test (CI's gate) | `scripts\dev.ps1 all` | `./scripts/dev.sh all` |
+| Want | Command |
+| --- | --- |
+| Run everything | `./scripts/dev.sh test` |
+| Coverage profile + total | `./scripts/dev.sh cov` |
+| Build + vet + test (CI's gate) | `./scripts/dev.sh all` |
 
-- The `test` task runs `go test -count=1 ./...`. Race detection is on by default in `dev.sh`;
-  on `dev.ps1` it is opt-in with `SOLACE_RACE=1`. A race run defaults `GORACE` to
+- The `test` task runs `go test -count=1 ./...`. Race detection is on by default in `dev.sh`.
+  A race run defaults `GORACE` to
   `atexit_sleep_ms=0` when unset: the race detector otherwise pauses 1s before every clean
   exit. Running `go test -race` by hand without it pays that pause again.
 - `cov` writes `coverage/coverage.out` and `coverage/coverage.html` and prints the total. It
@@ -44,7 +44,7 @@ does all four; only run it after eyeballing the diff, since the committed golden
 reviewed expected output:
 
 ```
-./scripts/dev.sh regen        # or: .\scripts\dev.ps1 regen
+./scripts/dev.sh regen
 ```
 
 `regen` is deliberately absent from `all` and `full`: those gate, and a gate that rewrote
@@ -63,7 +63,7 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-101 test files, 1830 test functions. `TestMain` in `internal/cli` is not counted: it takes
+101 test files, 1829 test functions. `TestMain` in `internal/cli` is not counted: it takes
 `*testing.M`, so it is not a test, and it points `os.Stdin` at an already-closed pipe for the
 whole package. That pipe is not a terminal under the shared terminal test, so a test that
 reaches a confirm helper without injecting `App.Interactive` gets the "pass --no-prompt instead"
@@ -81,7 +81,7 @@ no result counts. `tmp`, `testdata`, `vendor` and dot or underscore directories 
 | root (`solace`) | 1 | 1 |
 | internal/k8s | 19 | 327 |
 | internal/broker | 24 | 510 |
-| internal/cli | 16 | 301 |
+| internal/cli | 16 | 300 |
 | internal/config | 19 | 276 |
 | internal/container | 12 | 254 |
 | internal/convert | 1 | 51 |
@@ -89,7 +89,7 @@ no result counts. `tmp`, `testdata`, `vendor` and dot or underscore directories 
 | internal/engine | 2 | 12 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **101** | **1830** |
+| **Total** | **101** | **1829** |
 
 
 ## Coverage
@@ -268,7 +268,7 @@ between runs would create a second authority beside the first rather than update
 
 | Test | What it covers |
 | --- | --- |
-| `TestDeriveCAName` | The derivation itself: the sanitised last directory element, an underscore, and the sanitised filename with its extension. Covers a real certificate name with spaces, a run of unsafe characters collapsing to ONE underscore (one-for-one substitution would make visibly different files look alike), legal separators like a dash being PRESERVED rather than tidied away -- collapsing across them would make a-b.pem and a_b.pem one CA name and silently merge two certificates -- the directory component keeping two identically-named certificates apart, a trailing separator, Windows separators splitting the same way on either OS, and a Windows short name whose tilde is not in the safe set. Every case also asserts the result is usable as all three of the things it has to be |
+| `TestDeriveCAName` | The derivation itself: the sanitised last directory element, an underscore, and the sanitised filename with its extension. Covers a real certificate name with spaces, a run of unsafe characters collapsing to ONE underscore (one-for-one substitution would make visibly different files look alike), legal separators like a dash being PRESERVED rather than tidied away -- collapsing across them would make a-b.pem and a_b.pem one CA name and silently merge two certificates -- the directory component keeping two identically-named certificates apart, a trailing separator, and a tilde in a file name, which is not in the safe set. Every case also asserts the result is usable as all three of the things it has to be |
 | `TestDeriveCANameShortensTheStemOnly` | Which part gives way when a name would exceed the broker's 64-character limit: the file STEM. The directory component is never dropped, because it is what disambiguates two same-named certificates, and the extension stays because it is what makes the name recognisable. The stem keeps a leading slice rather than becoming a hash, so the result still reads as the file it came from |
 | `TestDeriveCANameRefusesWhatItCannotName` | The refusals, which exist so nothing is silently dropped or silently merged: a directory or file with no usable characters, and a directory name so long nothing is left to shorten. Each error must also name the explicit `files:` entry, since that is how an operator gets past a name this cannot derive |
 | `TestMatchesCertExt` | Which files in a directory are offered to the broker. A filter rather than every file is the safe default, because a certificate directory routinely also holds a README, a private key or an editor backup -- uploading one of those as a certificate authority fails at best and installs something unintended at worst. Also covers case-insensitivity, a caller's own extension set REPLACING the default, and the dot being optional |
@@ -381,13 +381,13 @@ and the keys deliberately exempt from it.
 
 | Test | What it covers |
 | --- | --- |
-| `TestHostPathCharsetIsDerivedFromTheTokenCharset` | Why `hostPathUnsafe` is built by `strings.Map` rather than typed out: two hand-written charsets drift, and the drift is invisible until an operator hits the one character in one list and not the other. It asserts the relationship, not the contents -- widening `charset.UnsafeChars` widens the path set automatically |
-| `TestCheckHostPathAccepts` | The shapes an operator legitimately writes, including the two Windows forms a command token may not carry and an EMBEDDED tilde (`C:\Users\RUNNER~1\certs`, an 8.3 short name). A LEADING one is deliberately NOT here -- it sits in the rejects table, because `expandHomePaths` runs over every host-path key before `Validate` reaches this gate, so a `~` still arriving is a wiring failure rather than a shape anyone writes |
-| `TestCheckHostPathRejects` | Each refusal with its own reason, so a message that stops naming the cause fails here rather than confusing an operator -- and that includes all four leading-`~` shapes (`~`, `~/...`, `~\...`, `~user/...`), whose message must say the Config was not loaded from a file rather than that a tilde is disallowed in a path. That is the fail-closed half of the expansion feature: the alternative to failing is a literal `~` reaching a quadlet `Volume=` line, a compose mount source, or the `rm -rf` behind `broker remove --delete-data`. A C1 control character (U+009B, a CSI to a terminal that honours C1) is refused as a control character too, since the host-path gate reads `charset.IsControl`. An invisible formatting character (U+200B, U+202E) has its own refusal, through `charset.IsInvisible`. A byte that is not UTF-8 (`\xff`) is refused first, because a host path reaches the compose file as a volume entry and YAML cannot carry the raw byte |
-| `TestExpandHomePathsTildeForms` | Every `tilde.Expand` form through `expandHomePaths`, over an injected home-directory func: bare `~`, `~/...`, `~\...`, a non-tilde value untouched, an embedded tilde (8.3 short name) untouched; `~user`, an unresolvable home and an empty or whitespace home are refused naming the key and never showing the path, and the home is not asked for when no value starts with `~` |
-| `TestIsAbsHostPath` | The question asked for both operating systems at once, which is the point -- `filepath.IsAbs` alone answers only for the machine running the test, so one env file would be judged differently depending on where it was loaded |
-| `TestSafeDataDir` | The data directory `remove --delete-data` empties: absolute, below the file system root however it is spelled (`/`, `//`, `/opt/..`, `C:\`), and in a Windows form (a drive letter with its separator, a leading `\`) only on Windows, both answers asked on every OS |
-| `TestBaseNameSplitsOnBothSeparators` | The cross-platform agreement test. The value becomes an in-broker filename AND a Secret data key, so two answers for one env-file name two different objects rather than differing cosmetically |
+| `TestHostPathCharsetIsDerivedFromTheTokenCharset` | Why `hostPathUnsafe` is taken from `charset.UnsafeChars` rather than typed out: two hand-written charsets drift, and the drift is invisible until an operator hits the one character in one list and not the other. It asserts the relationship, not the contents -- widening `charset.UnsafeChars` widens the path set automatically |
+| `TestCheckHostPathAccepts` | The shapes an operator legitimately writes, including an EMBEDDED tilde (`/opt/backup~1/certs`). A LEADING one is deliberately NOT here -- it sits in the rejects table, because `expandHomePaths` runs over every host-path key before `Validate` reaches this gate, so a `~` still arriving is a wiring failure rather than a shape anyone writes |
+| `TestCheckHostPathRejects` | Each refusal with its own reason, so a message that stops naming the cause fails here rather than confusing an operator -- and that includes the leading-`~` shapes (`~`, `~/...`, `~user/...`), whose message must say the Config was not loaded from a file rather than that a tilde is disallowed in a path, and a backslash (`certs\tls.crt`, `C:\certs\tls.crt`, `~\certs\tls.crt`), which is refused as the escape character of a quadlet unit and a compose string. That is the fail-closed half of the expansion feature: the alternative to failing is a literal `~` reaching a quadlet `Volume=` line, a compose mount source, or the `rm -rf` behind `broker remove --delete-data`. A C1 control character (U+009B, a CSI to a terminal that honours C1) is refused as a control character too, since the host-path gate reads `charset.IsControl`. An invisible formatting character (U+200B, U+202E) has its own refusal, through `charset.IsInvisible`. A byte that is not UTF-8 (`\xff`) is refused first, because a host path reaches the compose file as a volume entry and YAML cannot carry the raw byte |
+| `TestExpandHomePathsTildeForms` | Every `tilde.Expand` form through `expandHomePaths`, over an injected home-directory func: bare `~`, `~/...`, a non-tilde value untouched, an embedded tilde untouched; `~user` (and `~\...`), an unresolvable home and an empty or whitespace home are refused naming the key and never showing the path, and the home is not asked for when no value starts with `~` |
+| `TestIsAbsHostPath` | The question asked without `filepath.IsAbs`, which answers only for the machine running the test: a leading `/` is absolute, and a drive letter, a UNC form, a leading `\` and a relative path are not |
+| `TestSafeDataDir` | The data directory `remove --delete-data` empties: absolute, below the file system root however it is spelled (`/`, `//`, `/opt/..`), and never a drive-letter or backslash form |
+| `TestBaseNameSplitsOnTheSlash` | `BaseName` splits on `/`. The value becomes an in-broker filename AND a Secret data key, so it must be the same on every host |
 | `TestHasPathSeparator` | The name-or-path question a CLI/shell script argument rests on: a bare name resolves under `broker.cliScriptsDir`, and a separator of either kind marks a path, which `cli-script`/`shell-script` refuse |
 | `TestValidateHostPathsChecksEveryPlatformsFields` | The gate fires for every field it covers, on every platform. It uses a character the path charset refuses (`$`) so a failure can only have come from `CheckHostPath`, and sets one field at a time so a message naming the wrong field is caught rather than masked by a neighbour. Covers `broker.domainCerts.dirs[0]` and `.files[ca]` alongside `cliScriptsDir`/`hostDiagnosticDir`, and `docker.dataDir`/`podman.dataDir` on their platforms |
 | `TestValidateHostPathsMatchesTheRebaseList` | The drift test between the two halves of the host-path story: a rebased field must also be gated. |
@@ -649,7 +649,7 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestErrorPaths` | Global rejections: unresolvable env file, an invalid role via `--pod` on both container and k8s leaves (`broker deploy`, `broker generate`, `broker logs`), and an unknown verb under a noun |
 | `TestK8sGenSecretsWired` | The Secret manifests render through `broker generate`, on the standalone env rather than the HA sample whose `tls.cert`/`tls.certKey` point at cert files absent from a checkout |
 | `TestGenNeverLeaksSecrets` | End-to-end: `broker generate` output on both container platforms omits the admin password, while `broker generate` carries it (it is what creates the secret) |
-| `TestGenerateWritesTheArtifactItself` | The `-o` flag's whole reason for existing. `broker generate > x.yaml` is not portable: Windows PowerShell 5.1 re-encodes this tool's plain ASCII as UTF-16LE with a BOM and kubectl then rejects the file, blaming the YAML rather than the shell. The corruption happens after the process exits, so writing the file from inside is the only fix -- and the property that matters is byte-for-byte identity between what `-o` writes and what stdout carries, asserted alongside no-BOM and no-NUL |
+| `TestGenerateWritesTheArtifactItself` | The `-o` flag's whole reason for existing. `broker generate > x.yaml` is not atomic and is shell-dependent: what the shell does to the bytes happens after the process exits, so writing the file from inside avoids it -- and the property that matters is byte-for-byte identity between what `-o` writes and what stdout carries, asserted alongside no-BOM and no-NUL |
 | `TestGenerateToFileConfirmsAnOverwrite` | The artifact is a file you keep, so replacing one is confirmed like every other destructive step. A test run has no terminal, which is the non-interactive branch: it must keep the file and name the flag that would have proceeded |
 | `TestGenerateNoPromptWithoutOutIsHarmless` | `--no-prompt` answers the overwrite question, and with no `-o` there is no file and no question. Accepted rather than refused -- a script passing it unconditionally is not making a mistake worth an exit 2, and nothing is silently skipped |
 | `TestGenerateEmitsSecretsBeforeTheCR` | End to end through the command: the Namespace, then a Secret, then the CR. The ordering half of the generate consolidation on Kubernetes. |
@@ -709,7 +709,6 @@ covered in `platform_test.go`, against fixtures written for that purpose.
 | `TestRemoveDomainCertsOverTheCLI` | `domain-certs --remove` confirms like its `server-certs`/`product-keys` siblings: `--no-prompt` runs the removal, an interactive `n` issues nothing, no terminal and no `--no-prompt` keeps the certificates, and `--apply` (the enable direction) runs unconfirmed |
 | `TestDisableDefaultVPNConfirmGate` | `default-vpn`'s newly confirmed disable direction: it stops every client connection using the VPN, so it takes the same four-way gate (`--no-prompt` shuts it down, decline changes nothing, no terminal keeps it up, `--enable` runs unconfirmed) |
 | `TestDisableDefaultUsersConfirmGate` | `default-users`' matching disable gate. `DisableDefaultUsers` reads the broker's VPN list before it can build the disable script, so the echo seam's canned empty reply means the script itself never runs either way -- the property distinguishing a confirmed run from a declined one is the upload-and-run of the `show-vpn` probe, which only a confirmed (or `--enable`) run reaches |
-| `TestMousetrapIsDisabled` | Cobra's Windows double-click guard stays off. Behaviourally it must: the hook prints "this is a command line application" and DECLINES to run when it decides the binary came from Explorer, which is not a failure mode a tool driven from terminals, scripts and CI should have. It is also the largest single cost in this package's suite -- the check walks the OS process table on every `Execute`, measured at 37% of the whole run, 10.6s of 13.8s, against 1.8s for the commands under test. Nothing else would notice it returning: every test would still pass, only slower |
 | `TestFullEnvIsOnExactlyTheCommandsThatReadTheWholeFile` | Walking the tree, exactly the seven commands that read the whole env file -- `validate`, `deploy` and `generate` on `broker` and `operator`, and the top-level `validate` -- carry `fullEnvAnnotation` |
 | `TestNeedsFullEnvTreatsNoCommandAsTheFullCheck` | `needsFullEnv(nil)` is true, the stricter check; it is true for a tagged command and false for a light one |
 | `TestUnderBrokerIsTheBrokerGroup` | `underBroker` is true for `broker` and anything under it at any depth, false for nil, the operator commands and the top-level `validate` |
@@ -753,7 +752,7 @@ and the executors -- driven through the real command tree.
 | `TestAnUnreadableContextEndsTheRunBeforeItsCommand` | A kubeconfig context that could not be read ends the command through the closing path (`remove kubernetes: the kubeconfig context could not be read: <cause>`, the hint line, exit 1) and the command is never run; a readable one runs it |
 | `TestKubePlatformLineIsOneLine` | The Kubernetes platform line is printed once, its source note first and the context after it, joined with `; ` inside one parenthesis (`from ./env.yaml; context prod`, `--platform; context prod`, `from ./env.yaml; no kubeconfig context; acting as the pod's service account`); no note and no context prints nothing; `resolvePlatform` holds the Kubernetes line for load and prints a container one at once |
 | `TestAnnounceKubeContext` | The context every kubectl call lands in is read through the client's `Pin`, named on the platform line (`:: platform: kubernetes (context <name>)`) before any prompt, and written into the run's config so every client of the run carries it: a configured `kubernetes.context` is named without running anything, otherwise `config current-context` is read from a stub `kubectl` on `PATH`; a kubeconfig with no current context says the run acts as the pod's service account and pins nothing; a `kubectl` that cannot answer is silent and unpinned; a non-Kubernetes platform names nothing |
-| `TestClusterCLILine` | The cluster command shown in a warning is the program, then the kubeconfig file (a backslash read as `/`) and context the env file names, `kubectl` by default |
+| `TestClusterCLILine` | The cluster command shown in a warning is the program, then the kubeconfig file and context the env file names, `kubectl` by default |
 | `TestDeleteNamespaceIsAKubernetesFlagOfBrokerRemove` | `--delete-namespace` is registered on `broker remove` and on no other command, and on docker and podman is a usage error naming the flag |
 | `TestConfirmHelpersNameTheirWayOut` | Every confirmation helper `--no-prompt` answers fails without a terminal with an error ending `pass --no-prompt instead`, and `--no-prompt` approves it; `confirmLayer` asks nothing without its own `--delete-*` flag |
 
@@ -834,17 +833,16 @@ because cobra calls the `bash-completion` package in two places that a host with
 that package cannot satisfy -- its own "minimal" fallback init, and the `_filedir -d`
 behind the directory directive. Two of the three drive real `bash` to prove the
 replacements agree with the shell; they are the only tests here that shell out, gated
-on `exec.LookPath("bash")` rather than on GOOS so a Windows runner carrying Git Bash
-still runs them.
+on `exec.LookPath("bash")` rather than on GOOS.
 
 | Test | What it covers |
 | --- | --- |
-| `TestCompletionScriptsGenerate` | Each of bash/zsh/fish/powershell emits its own script, matched on the line that actually binds the completer to `solace-util`, so a script that generated but wired up nothing still fails |
+| `TestCompletionScriptsGenerate` | Each of bash/zsh/fish emits its own script, matched on the line that actually binds the completer to `solace-util`, so a script that generated but wired up nothing still fails |
 | `TestCompletionDescriptionsAreOptIn` | Every shell's script lists bare names by default: it requests `__completeNoDesc`, and requests `__complete` only with `--descriptions`. Then drives that default request through `runCompleteVia` to prove it answers with names alone -- `broker` is offered and no candidate carries a tab-separated description |
 | `TestBashScriptDoesNotNeedBashCompletion` | The bash script completes on a host without the `bash-completion` package, which cobra's script needs in two places: its fallback init is only a call to `_get_comp_words_by_ref`, and the directory directive is answered with `_filedir -d`. Asserts the init positionally -- the LAST `__solace-util_init_completion` in the file is the one bash keeps, and that definition must need nothing from the package, so emitting our text first (where cobra's copy would override it) fails. `_filedir` is asserted to exist AND to sit behind a `declare -F` guard, since that name belongs to the package and a host that has it must keep its own. Also that the other three scripts are untouched |
-| `TestBashInitFallbackRejoinsSplitWords` | The replacement fills `cur`/`prev`/`words`/`cword` and rejoins what readline split on `=` and `:` -- the reason cobra passes `-n =:`, since `--platform=docker` reaches the completer as three words and leaving them split completes `--platform docker` while offering nothing for `--platform=d`. Drives real `bash`, because the emitted text says nothing about whether the shell agrees; calls the function directly, so the result turns on neither the host having `bash-completion` nor a built `solace-util` being on PATH for the `__complete` round trip. Both bash tests go through `driveBash`, which feeds the script on STDIN rather than as a `-c` argument: as one argv element Go quotes it by MSVCRT rules while Git Bash re-parses by MSYS rules, and the Windows runner then sees an unterminated quote in a script that is valid |
+| `TestBashInitFallbackRejoinsSplitWords` | The replacement fills `cur`/`prev`/`words`/`cword` and rejoins what readline split on `=` and `:` -- the reason cobra passes `-n =:`, since `--platform=docker` reaches the completer as three words and leaving them split completes `--platform docker` while offering nothing for `--platform=d`. Drives real `bash`, because the emitted text says nothing about whether the shell agrees; calls the function directly, so the result turns on neither the host having `bash-completion` nor a built `solace-util` being on PATH for the `__complete` round trip. Both bash tests go through `driveBash`, which feeds the script on STDIN rather than as a `-c` argument, which has no argv quoting round trip to get wrong |
 | `TestBashFiledirFallbackCompletesDirsOnly` | The `_filedir` stand-in answers `-d` with the directories and not the files beside them, which is all `--base-dir` and `broker copy into --dir` ask for. The fixture carries a directory whose name holds a space -- what an unquoted `$(compgen -d)` splits in half, and why the fallback reads with `readarray` -- and two files, which are what `-d` has to exclude. Drives real `bash` in a `t.TempDir()`, dropping `compopt`'s output since it refuses outside a live completion |
-| `TestCompletionNeedsAShell` | An unsupported shell, or none at all, fails loud with nothing on stdout -- the reason the parent carries a `RunE`, since cobra answers a non-runnable command by printing help to stdout and exiting 0, which would put help text into `solace-util completion tcsh > solace-util.ps1` and call it a success |
+| `TestCompletionNeedsAShell` | An unsupported shell, or none at all, fails loud with nothing on stdout -- the reason the parent carries a `RunE`, since cobra answers a non-runnable command by printing help to stdout and exiting 0, which would put help text into `solace-util completion tcsh > solace-util.bash` and call it a success |
 | `TestCompletionHelpStillWorks` | `--help` short-circuits ahead of that `RunE`, so asking how to use the command is not itself an error |
 | `TestEnvFlagCompletesEnvFiles` | `-e` is completed from the two directories `config.ResolveEnvPath` searches, by bare name: base dir first, the shadowed `env/` copy of the same name offered once, and a non-YAML file not suggested |
 | `TestEnvFlagPrefixFilters` | A partial name narrows the suggestions instead of returning every env file |
@@ -855,7 +853,7 @@ still runs them.
 | `TestNoArgsLeafOffersNoFiles` | A command built by `leaf` offers nothing, stopping cobra's filename fallback across the tree. The file-path commands (`broker copy from`/`into`, `convert`) are excluded, since a path is exactly what they take; `cli-script`/`shell-script` take a name and have their own test (`TestScriptCommandsOfferNoFiles`) |
 | `TestScriptCommandsOfferNoFiles` | `broker perform cli-script` and `shell-script` offer nothing and the no-file directive: their operand is a name in `broker.cliScriptsDir`, which completion cannot read, and the shell's working-directory listing would coach the refused form |
 | `TestFlagCompletionsRegistered` | The drift gate: every flag that should have a completion function still has one (`--interval` on both status commands among them), since a flag silently reverts to filename completion at a TAB press and no other test would notice |
-| `TestCompletionHelpKeepsTheLoadingInstructions` | The one thing this command exists to tell you, which has gone missing before: a completion script is useless without the line that loads it, and that line differs per shell in a way nobody remembers. Pins that each shell shows BOTH the current-shell one-liner and the permanent form, that each actually shows a command rather than just promising one (the powershell help said "source it from your profile" for a while without giving the line), and that the parent lists the permanent form for all four so one help screen is enough. No other completion test would notice: they drive the generator and check the SCRIPT, which is unaffected by the help around it |
+| `TestCompletionHelpKeepsTheLoadingInstructions` | The one thing this command exists to tell you, which has gone missing before: a completion script is useless without the line that loads it, and that line differs per shell in a way nobody remembers. Pins that each shell shows BOTH the current-shell one-liner and the permanent form, that each actually shows a command rather than just promising one, and that the parent lists the permanent form for all three so one help screen is enough. No other completion test would notice: they drive the generator and check the SCRIPT, which is unaffected by the help around it |
 
 ### examples_test.go
 
@@ -1094,7 +1092,7 @@ mapping, and the YAML emitter. 51 tests.
 | `TestParseSingleQuotedDollarSurvives` | The B5 regression. The name in the fixture is unassigned, which is exactly the case that vanished into `""` |
 | `TestParseMixedQuotingExpandsOnlyTheExpandableHalf` | Why literalness is tracked per SEGMENT rather than per word: in `a'$b'"$B"` the single-quoted half stays literal even though `B` is a real assigned variable, while the double-quoted half still expands. A per-word flag could not express this |
 | `TestParseArrayElementsPreserveQuoting` | The array body is a SECOND, separate call site from the scalar path (`tokenizeSegments` + per-word expand in `parse()`), so it gets its own coverage rather than being assumed to follow |
-| `TestParseDoubleQuotedBackslashEscapes` | The other route to the same secret loss, which the single-quote fix alone did not close. Inside double quotes bash honours a backslash before exactly `` $ ` " \ `` and leaves it literal before anything else; stripping it unconditionally turned `"\$SECRET"` into an expandable `$SECRET` (truncating it even when the name IS assigned -- one subtest pins that) and quietly ate the separators in `"C:\Users\me"`. An escaped character becomes its own literal segment, so it can never reach the substitution |
+| `TestParseDoubleQuotedBackslashEscapes` | The other route to the same secret loss, which the single-quote fix alone did not close. Inside double quotes bash honours a backslash before exactly `` $ ` " \ `` and leaves it literal before anything else; stripping it unconditionally turned `"\$SECRET"` into an expandable `$SECRET` (truncating it even when the name IS assigned -- one subtest pins that) and quietly ate the backslashes in `"a\b\c"`. An escaped character becomes its own literal segment, so it can never reach the substitution |
 | `TestConvertUserPasswordsBecomeAdditionalUsers` | The one bash variable with no like-for-like key: `SOLBK_USR_PASS` becomes structured `semp.additionalUsers` entries with the least-privileged `accessLevel: none` plus a warning naming that choice, malformed entries are dropped with a warning naming their POSITION and never their text (a malformed entry is most likely a bare password), and `Convert` re-validating its own output proves the emitted level is a legal one; the list's dash sits at the `additionalUsers` key's indent, and the warning names `semp.additionalUsers` (never `admin.additionalUsers`) |
 | `TestConvertAdminUserIsDroppedOnEveryPlatform` | The one admin field that is not portable: `SOLBK_ADM_USER` is emitted only for docker/podman, and on a k8s target is dropped with a warning naming why (`validateK8s` refuses any non-`admin` value), stays out of the generic unmapped list because it is still read, and leaves a document that validates -- no "will not load as-is". A source that already said `admin` warns about nothing |
 | `TestConvertAdminSecretAlias` | `SOLBK_ADM_SECRET` is an accepted alias of `SOLBK_USR_SECRET` (hand-maintained env files used it): with no admin password the alias alone, an agreeing pair, and a disagreeing pair (the canonical `SOLBK_USR_SECRET` wins, with a warning) map to `kubernetes.secrets.credentials.existing`; with a password the alias is the name reported as staying behind |
@@ -1227,7 +1225,7 @@ fixture itself.
 | `TestParseBlocksNestedSubBlockOwnsBothExits` | Block boundaries come from INDENTATION, never from matching `exit`: the fixture's message-vpn block (index 7) nests `authentication`/`authorization`, each closed by its own `exit` one level deeper than the outer message-vpn's own -- an exit-matching parser would stop at the first nested `exit` and produce two or three objects instead of one |
 | `TestParseBlocksMissingEndTerminatorRefused` | `"! END"` is the only evidence a capture is complete (`show current-config` writes to stdout, and a truncated transfer is still valid CLI), so its absence is a loud refusal naming `END`, never a partial parse that looks like success |
 | `TestParseBlocksIndentedLineWithNoOpenerRefused` | An indented line with no preceding opener means the capture began mid-block (truncated or hand-edited); refusing beats silently dropping the orphaned attributes |
-| `TestParseBlocksCRLFMatchesLF` | A capture crossing a Windows host (`\r\n`) parses identically to one that did not -- asserted rather than assumed, since this repo has a standing problem with fixtures flipping line endings |
+| `TestParseBlocksCRLFMatchesLF` | A capture with `\r\n` line endings parses identically to one with `\n` -- asserted rather than assumed, since this repo has a standing problem with fixtures flipping line endings |
 
 ### broker_test.go
 
@@ -1894,7 +1892,7 @@ The ops in `config_ops.go` that had no test of their own: `ExecShellScript`, the
 | Test | What it covers |
 | --- | --- |
 | `TestExecShellScriptUploadsRunsWithBashAndRemovesIt` | `ExecShellScript` end to end: streamed from disk to the jail root (never cliscripts, where the Solace CLI would read it), run as `bash <file>` with no stop-on-error skeleton, output shown in full, the uploaded file removed afterwards, and the run announced before it starts |
-| `TestExecShellScriptNamesTheRemoteFileByBaseNameOnEitherSeparator` | One env file names one in-broker file whichever OS drives the run: a Windows path, a POSIX path and a bare name all land at the base name, and the local path travels to the upload untouched |
+| `TestExecShellScriptNamesTheRemoteFileByBaseName` | One env file names one in-broker file whichever OS drives the run: an absolute path, a relative path and a bare name all land at the base name, and the local path travels to the upload untouched |
 | `TestExecShellScriptRefusesAnUnsafeNameBeforeUploading` | The injection boundary on the remote filename: a space, a shell metacharacter, a `..` or an empty base name is refused before anything is uploaded, exec'd or removed |
 | `TestExecShellScriptUploadFailureRunsNothing` | A failed upload stops there: the error names the script and keeps the cause, and nothing is run |
 | `TestExecShellScriptFailureIsTheProcessExitStatusAndStillCleansUp` | A script that dies partway fails with its own exit status wrapped, the output it produced is still shown, and the uploaded file is still removed -- it may carry whatever the operator put in it |
@@ -2653,7 +2651,7 @@ hard limits can bind.
 | `TestMissingControllers` | The set arithmetic alone: order does not matter, extras are fine, and an empty value means nothing is delegated |
 | `TestCheckLimitsRootlessReportsTheSoftLimitWithoutGating` | Only a hard limit can bind: any process raises its own soft limit up to its hard one without privilege, and podman sets the container's from the artifact. So a low soft limit is reported and passes |
 | `TestCheckLimitsPrivilegedSkipsTheUserManager` | Docker and rootful podman run a privileged engine, so there is no user manager in the path to ask about |
-| `TestCheckLimitsSkipsWithoutPosixRlimits` | Windows has no POSIX rlimits, no shell to read them with, and an engine whose kernel is inside a VM -- one honest skip row, and nothing probed |
+| `TestCheckLimitsSkipsWithoutPosixRlimits` | A host with no effective uid (-1) has no POSIX rlimits, no shell to read them with, and an engine whose kernel may be inside a VM -- one honest skip row, and nothing probed |
 | `TestLimitsCheckAssertsWhatTheArtifactAsks` | Why the thresholds are constants in `internal/config` rather than literals in the check: a check asserting something the artifact does not ask for would pass while the broker started under-provisioned. Both rendered artifacts are searched for the same numbers |
 
 ### transport_test.go
@@ -2940,7 +2938,7 @@ The dev-only judge the `scan` task pipes govulncheck JSON through. 11 tests.
 | `TestJudge` | The core policy: a called vulnerability with a fix exits 1, one with no released fix warns and exits 0, and uncalled findings are ignored |
 | `TestJudgeModuleFixHint` | A fixable module vulnerability advises `go get <module>@<version>` rather than a toolchain bump |
 | `TestJudgeNoFindings` | A clean scan exits 0 with the no-vulnerabilities message |
-| `TestJudgeTolerantOfBOM` | A UTF-8 BOM (what PowerShell's encoders emit) does not break decoding |
+| `TestJudgeTolerantOfBOM` | A UTF-8 BOM (what some encoders emit) does not break decoding |
 | `TestJudgeMalformedInput` | Truncated or non-JSON input exits 2 with a malformed-JSON message rather than reporting success |
 | `TestJudgeEmptyTrace` | a finding with zero trace frames is folded into the 'uncalled' bucket instead of panicking on Trace[0] a few lines later |
 | `TestJudgeSortsFixableByID` | report ordering across two fixable vulns given out of ID order is deterministic (map iteration order can't leak through) and also reaches plural()'s multi-count branch ("2 vulnerabilities") |
@@ -3079,7 +3077,7 @@ Override them on the struct after construction:
 | Seam | Default | Where |
 | --- | --- | --- |
 | `Manager.Resolve` | `net.LookupHost` | internal/container -- DNS probes in `Check`/`PrepHost` |
-| `Manager.Geteuid` | `os.Geteuid` | internal/container -- the executor-side rootless/rootful guard (returns -1 on Windows, which skips it) |
+| `Manager.Geteuid` | `os.Geteuid` | internal/container -- the executor-side rootless/rootful guard (returns -1 where the host has no effective uid, which skips it) |
 | `App.Geteuid` | `nil` (`os.Geteuid`) | internal/cli -- the euid `prepare` hands `container.GuardPodmanEUID`. A test driving a podman command through a NON-Echo runner must set it, or the outcome depends on which account runs the suite |
 | `App.Sleep` | `nil` (a real timer that Ctrl-C cancels) | internal/cli -- waits one `--watch` interval, or ends the watch by returning an error; a test counts refreshes and stops after N without waiting |
 | `App.Terminal` | `nil` (stdout is a terminal that takes escape sequences) | internal/cli -- whether a `--watch` refresh clears the screen or appends; a test's stdout is a pipe, so it says which it wants |

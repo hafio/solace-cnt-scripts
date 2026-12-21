@@ -3,7 +3,6 @@ package cli
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -130,9 +129,6 @@ func TestAnnounceKubeContext(t *testing.T) {
 		}
 	})
 	t.Run("the current context is read from kubectl", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("the stub is a shell script")
-		}
 		dir := t.TempDir()
 		stub := "#!/bin/sh\nif [ \"$1\" = config ] && [ \"$2\" = current-context ]; then echo prod-cluster; fi\n"
 		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
@@ -153,9 +149,6 @@ func TestAnnounceKubeContext(t *testing.T) {
 		}
 	})
 	t.Run("a kubeconfig with no current context says so and pins nothing", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("the stub is a shell script")
-		}
 		dir := t.TempDir()
 		stub := "#!/bin/sh\necho 'error: current-context is not set' >&2\nexit 1\n"
 		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
@@ -178,9 +171,6 @@ func TestAnnounceKubeContext(t *testing.T) {
 		}
 	})
 	t.Run("a kubectl that cannot answer stops the run and pins nothing", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("the stub is a shell script")
-		}
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatalf("write stub: %v", err)
@@ -251,9 +241,9 @@ func TestClusterCLILine(t *testing.T) {
 		t.Errorf("default = %q, want kubectl", got)
 	}
 	cfg.K8s.CLI = "oc"
-	cfg.K8s.ContextFile = `C:\kube\config`
+	cfg.K8s.ContextFile = "/kube/config"
 	cfg.K8s.Context = "prod"
-	if got, want := clusterCLILine(cfg), "oc --kubeconfig C:/kube/config --context prod"; got != want {
+	if got, want := clusterCLILine(cfg), "oc --kubeconfig /kube/config --context prod"; got != want {
 		t.Errorf("line = %q, want %q", got, want)
 	}
 }

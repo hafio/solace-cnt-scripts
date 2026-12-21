@@ -5,6 +5,8 @@
 > by Solace Professional Services, who support it. For help with this tool,
 > contact your Solace Professional Services representative.
 
+Supported hosts: Linux and macOS.
+
 A single Go binary that deploys and operates Solace PubSub+ Event Brokers on
 Kubernetes, Docker, or Podman. You describe the broker once in a YAML env file and drive
 the whole lifecycle through one standardized command tree:
@@ -86,7 +88,6 @@ Supported by Solace Professional Services only
 source <(solace-util auto-complete bash)                               # bash
 source <(solace-util auto-complete zsh)                                # zsh
 solace-util auto-complete fish | source                                # fish
-solace-util auto-complete powershell | Out-String | Invoke-Expression  # PowerShell
 ```
 
 To load it for every new shell, write it where that shell looks:
@@ -104,17 +105,6 @@ your `~/.bashrc` instead -- it needs nothing but bash:
 ```
 echo 'source <(solace-util auto-complete bash)' >> ~/.bashrc
 ```
-
-PowerShell has no such directory, so write the script once and dot-source it from your
-profile -- generating it once is what keeps shell start-up fast, since the alternative
-runs this binary on every new shell:
-
-```powershell
-solace-util auto-complete powershell > $HOME\solace-util.ps1
-Add-Content $PROFILE '. $HOME\solace-util.ps1'
-```
-
-If `$PROFILE` does not exist yet, `New-Item -ItemType File -Force $PROFILE` creates it.
 
 `solace-util auto-complete` on its own prints all of this, and each shell's own `--help`
 adds whatever that shell needs first (zsh wants `compinit` enabled; bash needs nothing).

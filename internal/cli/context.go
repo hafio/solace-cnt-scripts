@@ -331,14 +331,14 @@ func (a *App) announceKubeContext() {
 
 // clusterCLILine is the cluster command as an operator types it: the program, then
 // --kubeconfig and --context when the kubernetes block sets them, so a command shown in a
-// warning reaches the same cluster. A backslash in the context file reads as '/'.
+// warning reaches the same cluster.
 func clusterCLILine(cfg *config.Config) string {
 	line := cfg.K8s.CLI
 	if line == "" {
 		line = "kubectl"
 	}
 	if cfg.K8s.ContextFile != "" {
-		line += " --kubeconfig " + strings.ReplaceAll(cfg.K8s.ContextFile, `\`, "/")
+		line += " --kubeconfig " + cfg.K8s.ContextFile
 	}
 	if cfg.K8s.Context != "" {
 		line += " --context " + cfg.K8s.Context

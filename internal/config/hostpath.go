@@ -5,7 +5,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -23,45 +22,27 @@ import (
 // argument of an os.ReadFile on this machine. Neither ever reaches a shell, so the
 // hazard is not injection; it is that a `$` in a compose scalar is interpolated by
 // compose, and a `:` in an unquoted quadlet directive changes where the field
-// splits. So the two charsets differ, and they differ in one direction only: a
-// path admits three characters a token refuses.
-//
-// The set is DERIVED from charset.UnsafeChars by removal rather than typed out again,
-// which is what stops the two drifting apart when one is edited.
+// splits. So the host-path rules are their own, and they are built on the token set:
+// the set is taken from charset.UnsafeChars rather than typed out again, which is what
+// stops the two drifting apart when one is edited.
 // TestHostPathCharsetIsDerivedFromTheTokenCharset pins the derivation itself.
 //
-// One character is removed: the backslash, because `C:\certs\tls.crt` is a
-// legitimate host path on a Windows machine authoring or running this tool. Forcing
-// forward slashes there would be a rule with no purpose: the value is never argv[0],
-// so the bare-name rule that motivates the token ban does not apply.
+// The set is charset.UnsafeChars as it is: a backslash is refused in a path too, as the escape
+// character of a quadlet unit and of a compose quoted string, so a path is written with
+// forward slashes.
 //
-// The tilde is not removed here, because the token charset does not carry it: a command
-// token's tilde is refused POSITIONALLY (the shared token check refuses a leading one
-// and admits an embedded one), which is the rule host paths already used. That is what
-// lets an 8.3 short name through -- `C:\Users\RUNNER~1\...` is what a GitHub Windows
-// runner really hands out.
+// The tilde is not in charset.UnsafeChars: a command token's tilde is refused
+// POSITIONALLY (the shared token check refuses a leading one and admits an embedded
+// one), which is the rule host paths already used. A directory or file name may hold an
+// embedded tilde (`backup~1/x`).
 //
 // A colon needs no removal: charset.UnsafeChars never contained one, because
 // `--server=https://host:6443` is a legitimate command token. It is called out here
-// because a colon in a host path is NOT harmless the way a backslash is -- both
-// container artifacts write a mount as `source:target:options`, so a drive-letter
-// path adds a field the engine did not expect. That is a rendering problem rather
-// than a charset one, and it is handled where the mount line is written.
-var hostPathUnsafe = strings.Map(func(r rune) rune {
-	if strings.ContainsRune(hostPathAdmits, r) {
-		return -1
-	}
-	return r
-}, charset.UnsafeChars)
-
-// hostPathAdmits are the token-charset characters a host path is allowed to carry.
-// Named so the test can assert the relationship against one definition instead of
-// repeating the list.
-//
-// It is just the backslash. The tilde is not in charset.UnsafeChars at all -- a command
-// token's tilde is refused POSITIONALLY (the shared token check refuses a leading one, admits an 8.3
-// short name's embedded one) -- so there is nothing to remove here.
-const hostPathAdmits = `\`
+// because a colon in a host path is NOT harmless -- both container artifacts write a
+// mount as `source:target:options`, so a colon adds a field the engine did not expect.
+// That is a rendering problem rather than a charset one, and it is handled where the
+// mount line is written.
+var hostPathUnsafe = charset.UnsafeChars
 
 // CheckHostPath is the single definition of what a host filesystem path may be in
 // an env file. It runs on the value AS WRITTEN, before any base-directory
@@ -113,9 +94,8 @@ func CheckHostPath(field, p string) error {
 	// `broker remove --delete-data`, each of which would silently act on a
 	// directory named `~` instead. The message therefore names the field.
 	//
-	// An EMBEDDED tilde is untouched, here and in tilde.Expand: `C:/Users/RUNNER~1/`
-	// is an 8.3 short name and a perfectly ordinary path, and it is what expansion
-	// itself produces on such a machine.
+	// An EMBEDDED tilde is untouched, here and in tilde.Expand: `backup~1/x` is a
+	// perfectly ordinary path.
 	if strings.HasPrefix(p, "~") {
 		return fmt.Errorf("%s = %q still starts with '~', which no later step expands: it would be written "+
 			"verbatim into a mount line or handed to a file operation, naming a directory literally called "+
@@ -126,77 +106,31 @@ func CheckHostPath(field, p string) error {
 	return nil
 }
 
-// IsAbsHostPath reports whether p is already absolute for SOME host, not for the
-// machine currently running. filepath.IsAbs answers only for this OS, so on Linux
-// it calls `C:/certs/tls.crt` relative and on Windows it calls `/opt/solace/data`
-// relative -- and both of those are absolute where they will actually be used. An
-// env file authored on one OS and run on the other is ordinary here, so the
-// question has to be asked for both.
-// It deliberately does NOT consult filepath.IsAbs. That would make the answer
-// depend on the machine running, which is the opposite of this function's purpose:
-// on Windows filepath.IsAbs("1:/certs") is true, because its volume-name check
-// accepts any character before the colon, so the same env file would be rebased on
-// Linux and left alone on Windows. Every shape filepath.IsAbs recognises is covered
-// explicitly below -- a leading separator (posix roots and UNC alike) and a real
-// drive letter -- so nothing is lost by answering it here.
+// IsAbsHostPath reports whether p is absolute: it starts with '/'. It deliberately does
+// NOT consult filepath.IsAbs, so the answer does not depend on the machine running.
 func IsAbsHostPath(p string) bool {
-	if p == "" {
-		return false
-	}
-	if isPathSep(p[0]) {
-		return true
-	}
-	// A drive-letter root: C:\ or C:/, and the bare C: form, which names a
-	// volume-relative path rather than a truly absolute one but is not something to
-	// rebase either. The letter is checked: `1:/certs` is not a drive.
-	if len(p) >= 2 && p[1] == ':' {
-		c := p[0]
-		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-	}
-	return false
+	return strings.HasPrefix(p, "/")
 }
 
 // SafeDataDir reports whether dir may be a container's data directory: the host side of
 // a bind mount, and what `remove --delete-data` empties with find on this machine. It is
-// an absolute path, so it cannot start with '-'; it is not a file system root, however it
-// is spelled (/, //, /a/.., C:\); and it takes a Windows form -- a drive letter or a
-// leading '\' -- only on Windows. Elsewhere a:x and \x are relative names, which
-// IsAbsHostPath, built for an env file read on either OS, still calls absolute.
-func SafeDataDir(dir string) bool { return safeDataDir(dir, runtime.GOOS == "windows") }
-
-// safeDataDir is SafeDataDir with the OS as an argument, so both answers are testable on
-// either.
-func safeDataDir(dir string, windows bool) bool {
-	if !IsAbsHostPath(dir) || strings.HasPrefix(dir, "-") {
+// an absolute path, so it cannot start with '-', and it is not a file system root,
+// however that is spelled (/, //, /a/..).
+func SafeDataDir(dir string) bool {
+	if !IsAbsHostPath(dir) {
 		return false
 	}
-	rest := dir
-	if len(dir) >= 2 && dir[1] == ':' {
-		// IsAbsHostPath checked the letter. C: alone, or C:x, is relative to the drive's
-		// current directory.
-		if !windows || len(dir) == 2 || !isPathSep(dir[2]) {
-			return false
-		}
-		rest = dir[2:]
-	} else if dir[0] != '/' && !windows {
-		return false
-	}
-	return path.Clean(strings.ReplaceAll(rest, `\`, "/")) != "/"
+	return path.Clean(dir) != "/"
 }
 
-// BaseName returns the last element of a path, splitting on BOTH separators
-// regardless of the OS running.
+// BaseName returns the last element of a path, splitting on '/'.
 //
-// filepath.Base is OS-dependent and path.Base only ever splits on '/', so an env
-// file authored on Windows with `certs\tls.crt` produced `certs\tls.crt` as the
-// "basename" on Linux and `tls.crt` on Windows -- for the same env file. That
-// basename is used as an in-broker filename and as a Secret data key, so the two
-// answers are not cosmetically different, they name different objects. Three
-// separate rules for this existed in the tree before this helper: path.Base in the
-// copy-from paths, filepath.Base in the CLI-script upload, and a hand-rolled
-// strings.ContainsAny(file, "/\\") in two command files.
+// filepath.Base is OS-dependent, so the answer is made here once. That basename is used
+// as an in-broker filename and as a Secret data key, so it must be the same for the same
+// env file everywhere. A backslash is not a separator: a host path never holds one
+// (CheckHostPath refuses it).
 func BaseName(p string) string {
-	if i := strings.LastIndexAny(p, charset.PathSeparators); i >= 0 {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
 		return p[i+1:]
 	}
 	return p
@@ -206,17 +140,10 @@ func BaseName(p string) string {
 // separator. It is the question "did the operator give me a name or a path?",
 // which `broker perform cli-script` and `shell-script` answer by refusing a path
 // outright -- a name, resolved under broker.cliScriptsDir, is the only form they
-// take -- and it must answer the same way on both operating systems for the same
-// env file.
+// take. A backslash counts too, so a name never holds one.
 func HasPathSeparator(p string) bool {
 	return strings.ContainsAny(p, charset.PathSeparators)
 }
-
-// isPathSep is the same question about ONE byte, for the callers examining a known
-// position rather than searching. Both read the separator set from the one constant
-// (charset.PathSeparators), so a path rule and a command rule cannot come to
-// disagree about what a separator is.
-func isPathSep(b byte) bool { return strings.IndexByte(charset.PathSeparators, b) >= 0 }
 
 // BaseDir is the directory of the env file this Config was loaded from, or empty
 // for a Config that never went through Load. Exported for error messages and for
@@ -288,9 +215,8 @@ func (c *Config) rebaseHostPaths() {
 }
 
 // hostPath joins one relative path onto the base directory, leaving an empty or
-// already-absolute value alone. IsAbsHostPath rather than filepath.IsAbs, because
-// an env file authored on Windows and run on Linux (or the reverse) is ordinary
-// here and `C:/certs/tls.crt` must not be joined onto anything.
+// already-absolute value alone. IsAbsHostPath rather than filepath.IsAbs, so the answer
+// does not depend on the machine running.
 func (c *Config) hostPath(p string) string {
 	if p == "" || IsAbsHostPath(p) {
 		return p

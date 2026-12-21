@@ -28,8 +28,8 @@ import (
 // host at all.
 //
 // Three cases pass without asking: docker, which has no rootless mode in this
-// schema; the Echo runner, whose preview reaches no host; and a platform with no
-// POSIX euid (Windows returns -1), where there is nothing to compare against and
+// schema; the Echo runner, whose preview reaches no host; and a host with no
+// effective uid (-1), where there is nothing to compare against and
 // the artifact still has to render (Decide keeps the setting for it).
 func GuardPodmanEUID(cfg *config.Config, p config.Platform, r runner.Runner, euid int) error {
 	if p != config.Podman {

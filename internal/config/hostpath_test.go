@@ -10,57 +10,41 @@ import (
 )
 
 // TestHostPathCharsetIsDerivedFromTheTokenCharset is the reason hostPathUnsafe is
-// built by strings.Map rather than typed out: two hand-written charsets drift, and
-// the drift is invisible until an operator hits the one character that is in one
-// list and not the other. This asserts the relationship, not the contents -- adding
+// taken from charset.UnsafeChars rather than typed out: two hand-written charsets
+// drift, and the drift is invisible until an operator hits the one character that is in
+// one list and not the other. This asserts the relationship, not the contents -- adding
 // a character to charset.UnsafeChars must widen the path set too, automatically.
 func TestHostPathCharsetIsDerivedFromTheTokenCharset(t *testing.T) {
-	for _, r := range hostPathAdmits {
-		if strings.ContainsRune(hostPathUnsafe, r) {
-			t.Errorf("hostPathUnsafe must not contain %q: a host path is not argv, and this character is "+
-				"legitimate in one (Windows separator, 8.3 short name)", string(r))
-		}
-		// Each admitted character must actually be in the set it is removed FROM,
-		// or the removal is decoration. A colon belongs in neither list: the token
-		// charset never refused one, so "admitting" it here would assert nothing.
-		if !strings.ContainsRune(charset.UnsafeChars, r) {
-			t.Errorf("hostPathAdmits lists %q, but charset.UnsafeChars does not refuse it, so removing it is a "+
-				"no-op that makes the derivation look stricter than it is", string(r))
-		}
-	}
-	// Everything the token charset refuses and the path charset is not explicitly
-	// forgiven must still be refused. This is the half that catches a new character
-	// added to charset.UnsafeChars alone.
 	for _, r := range charset.UnsafeChars {
-		if strings.ContainsRune(hostPathAdmits, r) {
-			continue
-		}
 		if !strings.ContainsRune(hostPathUnsafe, r) {
-			t.Errorf("charset.UnsafeChars contains %q but hostPathUnsafe does not, and it is not one of the "+
-				"deliberately admitted characters: the two sets have drifted", string(r))
+			t.Errorf("charset.UnsafeChars contains %q but hostPathUnsafe does not: the two sets have "+
+				"drifted", string(r))
 		}
 	}
-	if len(hostPathUnsafe) != len(charset.UnsafeChars)-len(hostPathAdmits) {
-		t.Errorf("hostPathUnsafe has %d characters, want %d (the token set minus exactly %q)",
-			len(hostPathUnsafe), len(charset.UnsafeChars)-len(hostPathAdmits), hostPathAdmits)
+	if len(hostPathUnsafe) != len(charset.UnsafeChars) {
+		t.Errorf("hostPathUnsafe has %d characters, want %d (the token set)",
+			len(hostPathUnsafe), len(charset.UnsafeChars))
 	}
 	// A colon passes both gates, and that is deliberate rather than an oversight:
-	// it is legitimate in a command token (`--server=https://host:6443`) and in a
-	// Windows path (`C:\certs`). What a colon does to a mount LINE is a rendering
-	// problem, handled where the line is written, not here.
+	// it is legitimate in a command token (`--server=https://host:6443`). What a colon
+	// does to a mount LINE is a rendering problem, handled where the line is written,
+	// not here.
 	if strings.ContainsRune(hostPathUnsafe, ':') || strings.ContainsRune(charset.UnsafeChars, ':') {
-		t.Error("neither charset should refuse ':': it is legitimate in a flag value and in a Windows path")
+		t.Error("neither charset should refuse ':': it is legitimate in a flag value")
 	}
 	// The dollar sign is the one worth naming individually: compose interpolates it
 	// across the whole document, including a volume source.
 	if !strings.ContainsRune(hostPathUnsafe, '$') {
 		t.Error("hostPathUnsafe must refuse '$': compose interpolates it in a volume source")
 	}
+	// So is the backslash: the escape character of a quadlet unit and a compose string.
+	if !strings.ContainsRune(hostPathUnsafe, '\\') {
+		t.Error("hostPathUnsafe must refuse a backslash: it is the escape character of a quadlet unit")
+	}
 }
 
 // TestCheckHostPathAccepts covers the shapes an operator legitimately writes,
-// including the two Windows forms that a command token may not carry and an
-// EMBEDDED tilde. A LEADING one is not here: it belongs to
+// including an EMBEDDED tilde. A LEADING one is not here: it belongs to
 // TestCheckHostPathRejects, because expandHomePaths runs over every host-path key
 // BEFORE Validate reaches this gate, so a `~` still arriving is a wiring failure
 // rather than a shape an operator writes (hostpath.go states the argument).
@@ -69,9 +53,7 @@ func TestCheckHostPathAccepts(t *testing.T) {
 		"",                        // empty is a per-field question, not this one
 		"certs/tls.crt",           // relative, the common case
 		"/opt/solace/data",        // absolute posix
-		`C:\certs\tls.crt`,        // absolute windows, backslash and colon
-		"C:/certs/tls.crt",        // absolute windows, forward slashes
-		`C:\Users\RUNNER~1\certs`, // 8.3 short name: tilde, not leading
+		"/opt/backup~1/certs",     // embedded tilde, not leading
 		"../shared/certs/tls.crt", // above the env file
 		"diag-configs",            // a bare directory name
 		"a.b_c-d/e.pem",           // punctuation a name grammar would refuse
@@ -96,6 +78,9 @@ func TestCheckHostPathRejects(t *testing.T) {
 		{"certs/a*.crt", "compose file or quadlet unit"},
 		{"certs/`cmd`.crt", "compose file or quadlet unit"},
 		{"my certs/tls.crt", "source:target:options"},
+		// A backslash is the escape character of a quadlet unit and a compose string.
+		{`certs\tls.crt`, "compose file or quadlet unit"},
+		{`C:\certs\tls.crt`, "compose file or quadlet unit"},
 		// U+00A0, a non-breaking space: unicode.IsSpace, but NOT a control
 		// character (charset.IsControl is C0, DEL and C1 less NEL) and not a Cf formatting character. It is the case that proves
 		// the whitespace branch handles more than the ASCII space. Written as an
@@ -120,7 +105,7 @@ func TestCheckHostPathRejects(t *testing.T) {
 		// message has to say, rather than "a tilde is not allowed in a path".
 		{"~", "not loaded from a file"},
 		{"~/certs/tls.crt", "not loaded from a file"},
-		{`~\certs\tls.crt`, "not loaded from a file"},
+		{`~\certs\tls.crt`, "compose file or quadlet unit"}, // the backslash is refused first
 		// The unsupported ~user form is refused BY NAME at expand time
 		// (TestExpandHomePathsTildeForms); reaching this gate it is just another leading tilde.
 		{"~bob/certs", "not loaded from a file"},
@@ -166,14 +151,8 @@ func TestExpandHomePathsTildeForms(t *testing.T) {
 		{"certs/tls.crt", "certs/tls.crt"}, // no leading tilde: untouched
 		{"~", "/home/op"},                  // bare tilde
 		{"~/certs/tls.crt", "/home/op/certs/tls.crt"},
-		// The backslash form, normalised to forward slashes -- and this row asserts
-		// the SAME answer on both operating systems, which is the whole point of it.
-		// The env file is authored on one OS and run on the other routinely, so one
-		// answer is the requirement.
-		{`~\certs\tls.crt`, "/home/op/certs/tls.crt"},
-		// An embedded tilde -- an 8.3 short name -- is not a LEADING one and must
-		// survive completely untouched, backslashes included.
-		{`C:\Users\RUNNER~1\AppData\Local\Temp`, `C:\Users\RUNNER~1\AppData\Local\Temp`},
+		// An embedded tilde is not a LEADING one and must survive completely untouched.
+		{"/opt/backup~1/certs", "/opt/backup~1/certs"},
 	}
 	for _, tc := range accept {
 		got, err := expandOne(tc.in, home)
@@ -200,6 +179,9 @@ func TestExpandHomePathsTildeForms(t *testing.T) {
 		_, err := expandOne("~bob/certs", home)
 		if err == nil {
 			t.Fatal("~bob/certs must be refused: this tool has no notion of another account's home")
+		}
+		if _, err := expandOne(`~\certs`, home); err == nil || !strings.Contains(err.Error(), "another account's home") {
+			t.Errorf("a backslash after the tilde = %v, want the ~user refusal", err)
 		}
 		for _, want := range []string{"tls.cert", "another account's home"} {
 			if !strings.Contains(err.Error(), want) {
@@ -236,9 +218,9 @@ func TestExpandHomePathsTildeForms(t *testing.T) {
 	})
 
 	t.Run("a home directory containing whitespace is refused", func(t *testing.T) {
-		// The real-world case: a Windows home like C:\Users\John Smith. The expanded
+		// The real-world case: a home like /home/John Smith. The expanded
 		// value would reach a compose/quadlet mount line this tool cannot delimit.
-		spaced := func() (string, error) { return `C:\Users\John Smith`, nil }
+		spaced := func() (string, error) { return "/home/John Smith", nil }
 		_, err := expandOne("~/secret-dir", spaced)
 		if err == nil {
 			t.Fatal("an expanded value containing whitespace must be refused")
@@ -254,20 +236,16 @@ func TestExpandHomePathsTildeForms(t *testing.T) {
 	})
 }
 
-// TestIsAbsHostPath asks the question for both operating systems at once, which is
-// the point: filepath.IsAbs alone answers only for the machine running the test, so
-// the same env file would be judged differently depending on where it was loaded.
+// TestIsAbsHostPath pins the question without filepath.IsAbs, which answers only for the
+// machine running the test.
 func TestIsAbsHostPath(t *testing.T) {
 	for _, p := range []string{
 		"/opt/solace/data",
-		`\\server\share\certs`,
-		`C:\certs`,
-		"C:/certs",
-		"c:/certs",
-		"Z:/data",
+		"//server/share",
+		"/",
 	} {
 		if !IsAbsHostPath(p) {
-			t.Errorf("IsAbsHostPath(%q) = false, want true regardless of host OS", p)
+			t.Errorf("IsAbsHostPath(%q) = false, want true", p)
 		}
 	}
 	for _, p := range []string{
@@ -276,7 +254,10 @@ func TestIsAbsHostPath(t *testing.T) {
 		"certs",
 		"../certs",
 		"./certs",
-		"1:/certs", // not a drive letter
+		"1:/certs",
+		"C:/certs",
+		`C:\certs`,
+		`\opt\data`,
 	} {
 		if IsAbsHostPath(p) {
 			t.Errorf("IsAbsHostPath(%q) = true, want false", p)
@@ -285,59 +266,45 @@ func TestIsAbsHostPath(t *testing.T) {
 }
 
 // TestSafeDataDir: the data directory remove --delete-data empties with find is an
-// absolute path below the file system root however that is spelled, and takes a Windows
-// form -- a drive letter with its separator, a leading '\' -- only on Windows. Both
-// answers are asked on every OS through safeDataDir.
+// absolute path below the file system root, however that is spelled.
 func TestSafeDataDir(t *testing.T) {
 	for _, tc := range []struct {
-		dir            string
-		linux, windows bool
+		dir  string
+		want bool
 	}{
-		{"/opt/solace/data", true, true},
-		{"/srv/a/../data", true, true},
-		{"/", false, false},
-		{"//", false, false},
-		{"/opt/..", false, false},
-		{"/./", false, false},
-		{"", false, false},
-		{"data/solace", false, false},
-		{"-delete", false, false},
-		{"a:x", false, false},
-		{"C:", false, false},
-		{"C:/", false, false},
-		{`C:\`, false, false},
-		{`\`, false, false},
-		{`C:\solace\data`, false, true},
-		{"C:/solace/data", false, true},
-		{`\opt\data`, false, true},
-		{`\\server\share\data`, false, true},
+		{"/opt/solace/data", true},
+		{"/srv/a/../data", true},
+		{"/", false},
+		{"//", false},
+		{"/opt/..", false},
+		{"/./", false},
+		{"", false},
+		{"data/solace", false},
+		{"-delete", false},
+		{"a:x", false},
+		{"C:", false},
+		{"C:/", false},
+		{`C:\`, false},
+		{`\`, false},
+		{`C:\solace\data`, false},
+		{"C:/solace/data", false},
+		{`\opt\data`, false},
 	} {
-		if got := safeDataDir(tc.dir, false); got != tc.linux {
-			t.Errorf("safeDataDir(%q) off Windows = %v, want %v", tc.dir, got, tc.linux)
+		if got := SafeDataDir(tc.dir); got != tc.want {
+			t.Errorf("SafeDataDir(%q) = %v, want %v", tc.dir, got, tc.want)
 		}
-		if got := safeDataDir(tc.dir, true); got != tc.windows {
-			t.Errorf("safeDataDir(%q) on Windows = %v, want %v", tc.dir, got, tc.windows)
-		}
-	}
-	if SafeDataDir("/") || !SafeDataDir("/opt/solace/data") {
-		t.Error("SafeDataDir must refuse / and accept /opt/solace/data on every OS")
 	}
 }
 
-// TestBaseNameSplitsOnBothSeparators is the cross-platform agreement test. The
-// value it returns becomes an in-broker filename and a Secret data key, so two
-// answers for one env file name two different objects rather than differing
-// cosmetically.
-func TestBaseNameSplitsOnBothSeparators(t *testing.T) {
+// TestBaseNameSplitsOnTheSlash pins BaseName. The value it returns becomes an
+// in-broker filename and a Secret data key, so it must be the same on every host.
+func TestBaseNameSplitsOnTheSlash(t *testing.T) {
 	cases := map[string]string{
-		"certs/tls.crt":       "tls.crt",
-		`certs\tls.crt`:       "tls.crt",
-		`C:\certs\tls.crt`:    "tls.crt",
-		"/opt/certs/ca.pem":   "ca.pem",
-		"tls.crt":             "tls.crt",
-		"":                    "",
-		`mixed/sep\file.p12`:  "file.p12",
-		`trailing/backslash\`: "",
+		"certs/tls.crt":     "tls.crt",
+		"/opt/certs/ca.pem": "ca.pem",
+		"tls.crt":           "tls.crt",
+		"":                  "",
+		"trailing/slash/":   "",
 	}
 	for in, want := range cases {
 		if got := BaseName(in); got != want {
@@ -351,7 +318,7 @@ func TestBaseNameSplitsOnBothSeparators(t *testing.T) {
 // shell-script siblings): a bare name resolves under broker.cliScriptsDir, and a
 // separator of either kind marks a path, which those commands refuse.
 func TestHasPathSeparator(t *testing.T) {
-	for _, p := range []string{"a/b", `a\b`, "/abs", `C:\x`, "./x"} {
+	for _, p := range []string{"a/b", `a\b`, "/abs", "./x"} {
 		if !HasPathSeparator(p) {
 			t.Errorf("HasPathSeparator(%q) = false, want true", p)
 		}
@@ -944,11 +911,10 @@ func setContainerName(c *Config, p Platform, name string) {
 // It drives the REAL os.UserHomeDir rather than the injectable seam, because the seam is
 // unexported and Load builds its own Config -- and because the seam is exactly what this
 // test must not use: the thing under test is that Load calls the expansion at all.
-// os.UserHomeDir reads HOME on unix and USERPROFILE on Windows, so both are set.
+// os.UserHomeDir reads HOME.
 func TestLoadExpandsATildeThroughTheWholePipeline(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
 
 	path := writeTempYAML(t, `redundancy:
   enabled: "false"
@@ -972,11 +938,7 @@ kubernetes:
 		t.Fatalf("Load: %v", err)
 	}
 	// HasPrefix, not Contains: the question is whether the LEADING tilde survived, and
-	// only a leading one was ever going to be expanded. Contains asked a different
-	// question and got a false answer for it on a Windows GitHub runner, where the home
-	// directory this test sets is a t.TempDir under `C:\Users\RUNNER~1\...` -- an 8.3
-	// short name whose own tilde is embedded. The expansion had worked perfectly and the
-	// assertion failed on the substring it introduced. That is the same leading-vs-
+	// only a leading one was ever going to be expanded. That is the same leading-vs-
 	// everywhere-else line tilde.Expand and CheckHostPath are both built around, so the
 	// test has to draw it too.
 	if strings.HasPrefix(c.Broker.CLIScriptsDir, "~") {

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1778,7 +1777,7 @@ func TestManagerDeployPodmanWritesUnit(t *testing.T) {
 	cfg := ctrCfg(config.Podman, "false")
 	cfg.Podman.QuadletDir = dir
 	// Match this process's euid so the rootless/rootful guard passes on any host
-	// (on Windows Geteuid()<0 and the guard is skipped entirely).
+	// (where Geteuid()<0 the guard is skipped entirely).
 	if os.Geteuid() != 0 {
 		cfg.Podman.Rootful = false
 		cfg.Podman.SystemctlUser = "--user"
@@ -3261,9 +3260,6 @@ func TestWriteArtifactReplacesAnOlderFileAtOwnerOnly(t *testing.T) {
 // TestWriteArtifactRefusesASymbolicLink: a link at the target is refused, never written
 // through, and what it points at is left alone; the error names what was being written.
 func TestWriteArtifactRefusesASymbolicLink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symbolic links need privilege on Windows")
-	}
 	m, _, _ := newCapMgr(ctrCfg(config.Podman, "false"), config.Podman)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.conf")

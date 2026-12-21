@@ -738,8 +738,8 @@ func TestCheckLimitsSessionRowsAreRootlessOnly(t *testing.T) {
 
 // --- gating ------------------------------------------------------------------
 
-// TestCheckLimitsSkipsWithoutPosixRlimits: Windows has no POSIX rlimits, no shell
-// to read them with, and an engine whose kernel is inside a VM.
+// TestCheckLimitsSkipsWithoutPosixRlimits: a host with no effective uid (-1) has no
+// POSIX rlimits, no shell to read them with, and an engine whose kernel may be inside a VM.
 func TestCheckLimitsSkipsWithoutPosixRlimits(t *testing.T) {
 	m, rr, buf := limitsMgr(t, config.Docker, false, healthyNrOpen)
 	m.Geteuid = func() int { return -1 }

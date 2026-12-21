@@ -168,7 +168,7 @@ func newBrokerRemoveCmd(app *App) *cobra.Command {
 
 const brokerGenerateLong = "Renders exactly what `broker deploy` would apply, without applying it.\n\n" +
 	"Kubernetes output can be piped straight to `kubectl apply -f -`; prefer\n" +
-	"-o/--out to `>` redirection, which PowerShell corrupts."
+	"-o/--out to `>` redirection, which is not atomic and is shell-dependent."
 
 func newBrokerGenerateCmd(app *App) *cobra.Command {
 	c := closedIfOut(wireExec(app, fullEnv(renderOnly(&cobra.Command{

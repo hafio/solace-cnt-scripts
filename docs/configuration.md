@@ -115,12 +115,12 @@ Two fields deliberately do **not** follow the rule:
 | `<docker\|podman>.dataDir` | **Required absolute** instead. It is the host side of a bind mount *and* what `broker remove --delete-data` empties (the directory itself stays), so quietly changing which directory that points at is not a fix. The starters already satisfy it: docker's `/opt/solace/data`, and podman's `~/solace/data`, which expands at load and sits where a rootless deploy can create it |
 | `kubernetes.contextFile`, `replication.sites[].via.kubernetes.contextFile` | Expanded (a leading `~`) but never rebased: the cluster CLI reads it as `--kubeconfig`, relative to the directory you run the command from |
 
-Host paths are also **character-checked**, and the rule is deliberately looser than the one
-for the [client keys](#the-client-keys-are-executable-content): a path may carry a
-backslash and a colon, because `C:\certs\tls.crt` is a real path and a command token has no
-business carrying either. (A tilde is not part of that difference: both sides admit an
-embedded one -- an 8.3 short name such as `C:\Users\RUNNER~1\...` -- and both expand a leading
-one, see below.) What
+Host paths are also **character-checked**, with the same character set as the
+[client keys](#the-client-keys-are-executable-content). A backslash is refused: it is the
+escape character of a quadlet unit and a compose string, so write a path with forward
+slashes. A colon is not refused here (what it does to a mount line is decided where the line
+is written). A tilde is handled alike on both sides: an embedded one is admitted and a
+leading one is expanded, see below. What
 a path may **not** carry is a `$` or a shell metacharacter (both container artifacts write
 these values verbatim, and compose interpolates `$` across the whole document), whitespace
 (a mount is written `source:target:options` on one line, so a space cannot be delimited), or
@@ -129,12 +129,11 @@ re-save the env file as UTF-8). The check runs on the value as you wrote it, bef
 resolution.
 
 **A leading `~` expands to your own home directory, in every path key, `kubernetes.contextFile`
-included.** `~`, or `~/...`, or `~\...`, expands to `os.UserHomeDir()` -- the home directory of
+included.** `~`, or `~/...`, expands to `os.UserHomeDir()` -- the home directory of
 whoever is **running this tool** -- before the relative-path rule above ever sees it, so the
 expanded value is already absolute and is never joined onto the env file's directory. A tilde
-anywhere else in the value is left alone, which is what keeps an 8.3 short name like
-`C:\Users\RUNNER~1\...` working. `~someoneelse/...` (another user's home) is not supported and
-is refused by name rather than guessed at. An unresolvable home directory is an error naming
+anywhere else in the value is left alone. `~someoneelse/...` (another user's home) is not
+supported and is refused by name rather than guessed at. An unresolvable home directory is an error naming
 the field, and so is a home directory whose own path carries whitespace or a character the
 value's destination cannot carry.
 
@@ -238,7 +237,7 @@ Common optional knobs:
 | `<docker\|podman>.imagePullPolicy` | `missing` | When the engine pulls the image, written to the compose file or the quadlet unit. docker: `always`, `missing`, `never`, `daily`, `weekly` or `if_not_present`; podman: `always`, `missing`, `never` or `newer` |
 | `<docker\|podman>.runAs` | `1000001:0` (docker, rootful podman); `1000:0` (rootless podman) | The `uid:gid` the container runs as, numbers only. The word `default` says the same as leaving it out: this tool's default, which is `1000001:0` on docker and rootful podman and `1000:0` on rootless podman. |
 | `<docker\|podman>.readOnlyRoot` | `false` | `true` or `false`. This tool supports no read-only root file system, so `true` is refused at load by every command, naming the key: remove it or set `false` |
-| `<docker\|podman>.dataDir` | `/opt/solace/data` | **Absolute** host directory bind-mounted as the broker's data, below the file system root (`/` is refused, however it is spelled), and in a Windows form (a drive letter, a leading `\`) only on Windows, and held to the grammar of the file that carries it (compose for docker, the quadlet unit for podman): a `:` after the root, and on podman whitespace, `$`, a quote or a backtick, are refused; also what `broker remove --delete-data` empties (the directory itself stays). See [above](#relative-paths-resolve-against-the-env-file-not-the-current-directory) |
+| `<docker\|podman>.dataDir` | `/opt/solace/data` | **Absolute** host directory bind-mounted as the broker's data, below the file system root (`/` is refused, however it is spelled), never in a drive-letter or backslash form, and held to the grammar of the file that carries it (compose for docker, the quadlet unit for podman): a `:` after the root, and on podman whitespace, `$`, a quote or a backtick, are refused; also what `broker remove --delete-data` empties (the directory itself stays). See [above](#relative-paths-resolve-against-the-env-file-not-the-current-directory) |
 | `<docker\|podman>.healthCheck.enabled` | `false` | Adds an engine health check polling the broker's own `/health-check/readiness` on port 5550 every 5s, so `docker ps` and podman's auto-restart see readiness rather than liveness. Needs broker **10.26 or later** and a version-numbered `image.tag`; set `healthCheck.cmd` to supply your own probe instead (which skips the version check). A custom probe runs inside the container under `no-new-privileges`, so it cannot use `su`, `sudo` or a setuid helper -- see [What the broker cannot gain](operations.md#what-the-broker-cannot-gain). It may not have an empty argument, a control or invisible character, or a byte that is not valid UTF-8; on **podman** a token may not hold whitespace or a shell character either (load refuses it, naming `podman.healthCheck`), because the unit carries the probe as one command line. Its `interval`, `timeout` and `startPeriod` are **whole seconds** (`5s`, `1m30s`; `1.5s` and `500ms` are refused): `startPeriod` may be `0s`, the other two must be above zero, and `retries` is 1 or more. Container-only by design -- on Kubernetes the operator already probes the pods |
 | `kubernetes.secrets.tls.existing` | -- | Name of a TLS Secret that already exists. Naming it **is** what enables the CR's TLS block when this file holds no certificate; with `tls.cert`/`tls.certKey` set the Secret is built by this tool as `<kubernetes.name>-tls` and naming one as well is an error -- see [Bring your own TLS Secret](#bring-your-own-tls-secret). The cert/key files themselves stay platform-neutral under `tls.*` |
 | `tls.cert` / `tls.certKey` | -- | The server certificate and its private key, as two separate host files. **Inseparable on every platform**: setting one without the other is refused at load, in both directions. On docker and podman the broker reads the certificate as ONE file containing the key, the certificate, then the `tls.cas` chain, and this tool builds that file from them. Kubernetes takes them as two keys in a Secret and lets the operator assemble them -- a Secret carrying only `tls.crt` is one the broker cannot start a listener over |
@@ -669,13 +668,11 @@ command line built from the keys is accepted only when:
    backslash, no backtick, and none of `$ ; | & < > ( ) * ? [ ] { } # !`. Nothing is ever
    passed through a shell, so these are not injections -- but tokens end up in logs and in
    the `-v/--verbose` exec trace, and a token you cannot see is one you cannot
-   review. A backslash in `contextFile` is written as `/` on the command line, which the
-   cluster CLI reads the same on Windows.
+   review. A backslash in `contextFile` is refused.
 2. **A leading `~` is expanded, not refused** -- in `contextFile`, to the home directory of
    whoever runs the tool, exactly as in a
    [path key](#relative-paths-resolve-against-the-env-file-not-the-current-directory).
-   A tilde anywhere else in a token is an ordinary character (an 8.3 short name such as
-   `C:/Users/RUNNER~1/.kube/config` is what expansion itself produces on Windows), and a `~`
+   A tilde anywhere else in a token is an ordinary character, and a `~`
    that is still leading when the program is run is refused -- nothing downstream would
    expand it. A `cli` key is never expanded.
 3. **The program is one token: a bare name or an absolute path.** A `cli` key names a single
@@ -707,7 +704,7 @@ own arguments. Nothing is approved: a client key that breaks the rules fails at 
 `doas`, `su`, `pkexec`, `run0`, `runuser`, `sg`, `systemd-run`, `machinectl`, `setpriv`,
 `capsh`, `unshare`, `nsenter`, `chroot`, `gosu`, `su-exec`, `setuidgid`, `s6-setuidgid`,
 `chpst`, `runas` and `gsudo` are refused, in any casing (`Sudo` and `SUDO.exe` too --
-Windows and a default macOS filesystem resolve those to the same binary). This is not a
+a default macOS filesystem resolves those to the same binary). This is not a
 ban on running as root -- rootful podman needs it. It is about *where* you elevate. A
 program in front of the engine would elevate every command this tool issues, for the whole
 life of an env file, so the privilege belongs to one invocation you chose:

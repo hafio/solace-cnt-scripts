@@ -32,7 +32,7 @@ func newVersionCmd() *cobra.Command {
 		Short: "Print the solace-util version",
 		Long: "Print the version this binary was built at, plus the Go toolchain and\n" +
 			"platform that built it -- useful to paste alongside a support request.\n\n" +
-			"A release binary (built by scripts/dev.sh or dev.ps1) reports the git tag\n" +
+			"A release binary (built by scripts/dev.sh) reports the git tag\n" +
 			"it shipped as, e.g. v1.2.3 -- matching the GitHub release exactly. A plain\n" +
 			"`go build .` with no version stamped reports \"dev\".\n\n" +
 			"The version line is followed by a blank line and a one-line support notice.",

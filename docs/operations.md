@@ -667,11 +667,10 @@ paths that name them.
 
 **`--watch` keeps the report on screen.** `broker status` (with or without `--all` and
 `--detail`) and `operator status` take `--watch`, which re-runs the same report every
-`--interval` (default `5s`, at least `1s`, at most `1h`) until Ctrl-C. On a terminal each refresh clears
-the screen and redraws under a header naming the command, the interval and the time; on
-Windows the console is first asked to interpret the escape sequence, and an old console
-that refuses falls back to appending. Piped or redirected -- into a log, through `tee`, or
-under Git Bash, whose terminal is a pipe -- nothing is cleared: each report is appended under
+`--interval` (default `5s`, at least `1s`, at most `1h`) until Ctrl-C. On a terminal each
+refresh clears the screen and redraws under a header naming the command, the interval and the
+time; a terminal that refuses the escape sequence falls back to appending. Piped or
+redirected -- into a log or through `tee` -- nothing is cleared: each report is appended under
 its own timestamped `===` line, so the output stays plain text. A refresh that fails, such
 as an unreachable cluster or engine, prints its error on stderr and the watch carries on;
 the screen clears before each read, so it stays blank for as long as the read takes. The loop
@@ -1205,11 +1204,9 @@ solace-util broker generate -e dev.yaml --platform podman          # the quadlet
 purpose: an artifact you meant to inspect and a cluster you meant to change should not be
 one typo apart.
 
-**Use `-o/--out` rather than `>` to keep the artifact.** Shell redirection is not portable:
-Windows PowerShell 5.1 re-encodes this tool's plain ASCII output as UTF-16LE with a BOM, and
-`kubectl apply` then rejects the file with an error that points at the YAML rather than at
-the shell. The re-encoding happens after the command has exited, so nothing inside it can
-prevent it -- `-o` sidesteps the shell entirely:
+**Use `-o/--out` rather than `>` to keep the artifact.** Shell redirection is not atomic
+and is shell-dependent: what the shell does to the bytes happens after the command has
+exited, so nothing inside it can prevent it -- `-o` sidesteps the shell entirely:
 
 ```
 solace-util broker generate -e dev.yaml -o solace.yaml

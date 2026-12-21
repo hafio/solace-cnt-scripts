@@ -31,9 +31,7 @@ func newCompletionCmd() *cobra.Command {
 			"To load it for every new shell:\n\n" +
 			"  bash        solace-util auto-complete bash > /etc/bash_completion.d/solace-util\n" +
 			"  zsh         solace-util auto-complete zsh > \"${fpath[1]}/_solace-util\"\n" +
-			"  fish        solace-util auto-complete fish > ~/.config/fish/completions/solace-util.fish\n" +
-			"  powershell  solace-util auto-complete powershell > $HOME\\solace-util.ps1\n" +
-			"              then add  . $HOME\\solace-util.ps1  to $PROFILE\n\n" +
+			"  fish        solace-util auto-complete fish > ~/.config/fish/completions/solace-util.fish\n\n" +
 			"Each shell's own help has the one-liner for loading into the CURRENT shell\n" +
 			"instead, and the prerequisites where a shell has any.\n\n" +
 			"Completion never reads the env file, so it stays inert -- a TAB press cannot\n" +
@@ -42,12 +40,12 @@ func newCompletionCmd() *cobra.Command {
 		ValidArgsFunction: cobra.NoFileCompletions,
 		// A parent with no RunE is not Runnable, and cobra answers a non-runnable
 		// command by printing help to STDOUT and exiting 0 -- so `solace-util completion
-		// tcsh > solace-util.ps1` would write the help text into the profile script and
+		// tcsh > solace-util.bash` would write the help text into the profile script and
 		// report success. Being runnable is what lets NoArgs reject the unknown shell
 		// instead, and makes the bare command say what to pass. `--help` is unaffected:
 		// the help flag short-circuits ahead of both.
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return exitcode.Usagef("%s needs a shell: bash, zsh, fish, or powershell", cmd.CommandPath())
+			return exitcode.Usagef("%s needs a shell: bash, zsh, or fish", cmd.CommandPath())
 		},
 	}
 	c.AddCommand(
@@ -85,22 +83,6 @@ func newCompletionCmd() *cobra.Command {
 				"  solace-util auto-complete fish > ~/.config/fish/completions/solace-util.fish",
 			func(root *cobra.Command, w io.Writer, desc bool) error {
 				return root.GenFishCompletion(w, desc)
-			}),
-		completionShell("powershell",
-			"Load into the current shell:\n\n"+
-				"  solace-util auto-complete powershell | Out-String | Invoke-Expression\n\n"+
-				"Load for every session. Write the script once, then dot-source it from your\n"+
-				"profile -- generating it once is what keeps shell start-up fast, since the\n"+
-				"alternative runs this binary on every new shell:\n\n"+
-				"  solace-util auto-complete powershell > $HOME\\solace-util.ps1\n"+
-				"  Add-Content $PROFILE '. $HOME\\solace-util.ps1'\n\n"+
-				"If $PROFILE does not exist yet, create it first:\n\n"+
-				"  New-Item -ItemType File -Force $PROFILE",
-			func(root *cobra.Command, w io.Writer, desc bool) error {
-				if !desc {
-					return root.GenPowerShellCompletion(w)
-				}
-				return root.GenPowerShellCompletionWithDesc(w)
 			}),
 	)
 	return c

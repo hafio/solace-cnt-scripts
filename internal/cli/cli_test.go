@@ -589,7 +589,6 @@ func TestTreeStructure(t *testing.T) {
 		"solace-util convert",
 		"solace-util examples",
 		"solace-util auto-complete",
-		"solace-util auto-complete powershell",
 		"solace-util version",
 	}
 	for _, want := range wantLeaves {
@@ -1353,8 +1352,7 @@ func TestResolveScriptPath(t *testing.T) {
 		{"subfolder", dir, "sub/setup.cli", "not a path", false},
 		{"parent", dir, "../setup.cli", "not a path", false},
 		{"absolute path of a file the folder holds", dir, setupPath, "not a path", false},
-		{"windows separator", dir, `.\setup.cli`, "not a path", false},
-		{"windows drive path", dir, `C:\setup.cli`, "not a path", false},
+		{"backslash separator", dir, `.\setup.cli`, "not a path", false},
 		{"a name the folder lacks", dir, "missing.cli", `"missing.cli" is not in broker.cliScriptsDir`, true},
 		{"a folder that does not exist", filepath.Join(dir, "no-such-folder"), "setup.cli", "does not exist -- create it", true},
 		{"dot", dir, ".", "not a regular file", false},
@@ -1482,7 +1480,7 @@ func TestScriptCommandsRefuseBeforeAnythingRuns(t *testing.T) {
 				cases := []refusal{
 					{"a path", "sub/dir/x.cli", "not a path", nil},
 					{"dot slash on a file the folder holds", "./present.cli", "not a path", nil},
-					{"windows separator", `.\present.cli`, "not a path", nil},
+					{"backslash separator", `.\present.cli`, "not a path", nil},
 					{"the absolute path of a file the folder holds", present, "not a path", nil},
 					{"a name only the working directory holds", "here.cli",
 						`"here.cli" is not in broker.cliScriptsDir (` + folder + ")", nil},
@@ -2610,8 +2608,8 @@ func runLeader(t *testing.T, platform config.Platform, host, showRD, answer stri
 			// No interface addresses, so detection rests on the name alone and not on how
 			// the machine running the suite is numbered.
 			a.LocalAddrs = func() (map[string]bool, error) { return nil, nil }
-			// podman's euid guard is not what these tests are about; -1 skips it, as on
-			// Windows, instead of letting the account running the suite decide.
+			// podman's euid guard is not what these tests are about; -1 skips it
+			// (no effective uid), instead of letting the account running the suite decide.
 			a.Geteuid = func() int { return -1 }
 			a.Interactive = func() bool { return true }
 			a.PromptIn = exportconfigReadCounter{Reader: strings.NewReader(answer), n: &res.reads}
@@ -3308,8 +3306,7 @@ func TestConvertWriteError(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "missing-subdir", "out.yaml")
 	_, err := runRoot(t, []string{"convert", src, "-o", dst})
 	// atomicfile formats the path with %q, so the expectation is built the same way:
-	// a raw path would match on Linux and never on Windows, where %q escapes every
-	// separator.
+	// a raw path would not match when it holds a character %q escapes.
 	for _, want := range []string{fmt.Sprintf("for %q", dst), "does not exist"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("convert -o (missing parent dir) err = %v, want it to contain %s", err, want)
@@ -3956,8 +3953,8 @@ func TestCtrManagerReadsTheRestartFlag(t *testing.T) {
 // TestCtrDeployEchoesTheProjectDirectory: the compose file goes in on stdin, and compose is
 // anchored at the env file's own directory, so relative paths resolve the same wherever
 // the tool is run from. A preview shows it, asks nothing and writes nothing. The line is
-// built with runner.DisplayQuote, as the echo builds it, because a Windows temp directory holds
-// backslashes and the echo single-quotes it there.
+// built with runner.DisplayQuote, as the echo builds it, because the echo quotes a directory that holds
+// special characters.
 func TestCtrDeployEchoesTheProjectDirectory(t *testing.T) {
 	path := writeCtrStandaloneEnv(t)
 	out, err := runRootWith(t, []string{"broker", "deploy", "--platform", "docker", "--env", path},
@@ -4178,11 +4175,6 @@ func fakeBinaryOnPath(t *testing.T, base string) (name, path string) {
 	// `config current-context` answers a context, as a kubeconfig with one does, so a run that
 	// pins to the current context goes on.
 	file, body, mode := base, "#!/bin/sh\nif [ \"$1\" = config ]; then echo test-context; fi\nexit 0\n", os.FileMode(0o755)
-	if runtime.GOOS == "windows" {
-		// LookPath resolves a bare name through PATHEXT, which includes .BAT -- the
-		// same assumption engine's TestResolveRefusesCurrentDirectory makes.
-		file, body, mode = base+".bat", "@echo off\r\nexit /b 0\r\n", 0o666
-	}
 	path = filepath.Join(dir, file)
 	if err := os.WriteFile(path, []byte(body), mode); err != nil {
 		t.Fatalf("write fake binary: %v", err)
@@ -4788,12 +4780,10 @@ func TestConfigureServerCertsRefusesASecretItDoesNotOwn(t *testing.T) {
 
 // TestGenerateWritesTheArtifactItself covers the flag's whole reason for existing.
 //
-// `broker generate > x.yaml` is not portable: Windows PowerShell 5.1 re-encodes this
-// tool's plain ASCII as UTF-16LE with a BOM, and kubectl then rejects the file with an
-// error pointing at the YAML rather than at the shell. The corruption happens after this
-// process exits, so nothing inside it can prevent it -- writing the file here is the only
-// fix. The property that matters is therefore byte-for-byte identity between what -o
-// writes and what stdout carries, on every platform.
+// `broker generate > x.yaml` is not atomic and is shell-dependent: what the shell does
+// to the bytes happens after this process exits, so nothing inside it can prevent it --
+// writing the file here avoids it. The property that matters is therefore byte-for-byte
+// identity between what -o writes and what stdout carries.
 func TestGenerateWritesTheArtifactItself(t *testing.T) {
 	env := writeStandaloneEnv(t)
 	path := filepath.Join(t.TempDir(), "solace.yaml")
@@ -4869,32 +4859,6 @@ func TestGenerateNoPromptWithoutOutIsHarmless(t *testing.T) {
 	}
 	if !strings.Contains(out, "kind: \"PubSubPlusEventBroker\"") {
 		t.Errorf("the artifact must still reach stdout:\n%s", out)
-	}
-}
-
-// TestMousetrapIsDisabled pins that cobra's Windows double-click guard stays off.
-//
-// It is a behavioural property first: cobra's pre-exec hook decides whether the binary
-// was launched from Explorer and, if so, prints "this is a command line application" and
-// declines to run. This tool is driven from terminals, scripts and CI, and refusing to
-// work because of how the process was started is not a failure mode it should have.
-//
-// It is also the single largest cost in this package's own test suite. The hook walks the
-// OS process table on every Execute() -- Getppid plus a snapshot scan for the parent --
-// and a CPU profile measured it at 37% of the whole run, 10.6s of 13.8s, against 1.8s for
-// the commands actually under test. Nothing else would notice it coming back: every test
-// would still pass, just slower, which is exactly the kind of regression that survives.
-func TestMousetrapIsDisabled(t *testing.T) {
-	// Built rather than read from the package variable directly, because building the
-	// root is what sets it -- a future refactor that moved the assignment out of
-	// newRootCmd would leave the variable at its default in a real run.
-	cobra.MousetrapHelpText = "put back by this test"
-	_ = newRootCmd(&App{})
-	if cobra.MousetrapHelpText != "" {
-		t.Errorf("cobra.MousetrapHelpText = %q, want empty so the Explorer check is skipped: "+
-			"it costs a process-table walk on every Execute and would refuse to run a "+
-			"double-clicked binary that should simply work",
-			cobra.MousetrapHelpText)
 	}
 }
 

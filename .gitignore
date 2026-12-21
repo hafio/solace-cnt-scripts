@@ -11,7 +11,7 @@ docker-podman/docker-compose.yml
 docker-podman/env/*
 !docker-podman/env/sample
 
-# Go build / dev tooling (scripts/dev.sh|dev.ps1)
+# Go build / dev tooling (scripts/dev.sh)
 /dist/
 /coverage/
 coverage.out
@@ -19,7 +19,6 @@ coverage.html
 scripts/logs/
 # root-built binary from `go build .`
 /solace-util
-/solace-util.exe
 bash/*
 solace-repl*
 env.yaml
@@ -37,8 +36,6 @@ semp
 # each machine regenerates its own (the skill writes it in step 1)
 graphify-out/.graphify_python
 graphify-out/cache
-# Windows-host Docker capture helper, removed 2026-09-16; ignored so it cannot return
-/capture-docker.ps1
 
 # Configuration exports (`broker perform export-config`). A real capture carries the
 # broker's aes-password values and every other configured secret in encrypted form --

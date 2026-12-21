@@ -21,13 +21,16 @@ go build -o solace-util .
 Through the dev scripts, which is what CI and the release pipeline use:
 
 ```
-scripts/dev.ps1 build      # Windows -- the host's target
 ./scripts/dev.sh build     # Linux/macOS
 ```
 
-`build` emits `dist/solace-util-<os>-<arch>` (Windows gets a `.exe` suffix). `TARGET_OS` and
-`TARGET_ARCH` pick the target; unset means the host. `dist` cross-compiles all four release
-targets -- linux/amd64, linux/arm64, darwin/arm64, windows/amd64 -- in one go. Both build
+Supported hosts are Linux and macOS. The repo carries no `dev.ps1`, and `ci.yml` runs
+`ubuntu-24.04` only. This differs from the init-devops templates, which carry a Windows leg
+and a `dev.ps1` mirror; the workflows are edited copies.
+
+`build` emits `dist/solace-util-<os>-<arch>`. `TARGET_OS` and `TARGET_ARCH` pick the target;
+unset means the host. `dist` cross-compiles all three release targets -- linux/amd64,
+linux/arm64, darwin/arm64 -- in one go. The build runs
 with `CGO_ENABLED=0 -trimpath` and `-ldflags '-s -w -X <a> -X <b>'`, where `<a>` is
 `solace/internal/cli.version=<version>` and `<b>` is
 `github.com/hafio/go-deploy-utility/internal/libver.value=<libver>`.
@@ -83,26 +86,26 @@ holds the contract, with the module's `exitcodetest` rows beside it.
 
 ## Dev script tasks
 
-`scripts/dev.ps1` and `scripts/dev.sh` are behaviourally identical and own every
-build/test/scan command. The workflows call task names only, so local runs match CI:
+`scripts/dev.sh` owns every build/test/scan command. The workflows call task names only, so
+local runs match CI:
 
 | Task | Does |
 | --- | --- |
 | `tidy` | `go mod tidy` |
 | `vet` | `go vet ./...` |
-| `build` | Compile -> `dist/solace-util-<os>-<arch>[.exe]`. See [Build](#build) above |
-| `test` | `go test -count=1 ./...` (race on by default on `dev.sh`; opt-in on `dev.ps1` with `SOLACE_RACE=1`). A race run defaults `GORACE` to `atexit_sleep_ms=0` when it is unset, since the race detector's 1s pause before every clean exit -- every test binary, and every helper child `internal/engine` re-runs -- was most of the wall time |
+| `build` | Compile -> `dist/solace-util-<os>-<arch>`. See [Build](#build) above |
+| `test` | `go test -count=1 ./...` (race on by default; `SOLACE_RACE=0` turns it off). A race run defaults `GORACE` to `atexit_sleep_ms=0` when it is unset, since the race detector's 1s pause before every clean exit -- every test binary, and every helper child `internal/engine` re-runs -- was most of the wall time |
 | `regen` | Rewrite the committed goldens -- see [Goldens](#goldens). Deliberately **outside** `all`/`full`, since a gate must not rewrite what it compares against |
-| `cov` | Coverage profile -> `coverage/coverage.html` + `.out`, prints the total. Never races, on either script: `test` is the race run, so `cov` does not repeat it just to collect coverage, and the total does not depend on the cover mode |
+| `cov` | Coverage profile -> `coverage/coverage.html` + `.out`, prints the total. Never races: `test` is the race run, so `cov` does not repeat it just to collect coverage, and the total does not depend on the cover mode |
 | `scan` | `go tool govulncheck -format json` (version pinned in `go.mod`/`go.sum`), judged by [internal/tools/vulnjudge](../internal/tools/vulnjudge) -- **fatal** on a fixable vulnerability this module calls, **warns and passes** on one with no released fix. Raw stream kept at `scripts/logs/scan.json` |
-| `dist` | Local convenience: cross-compile all four release targets into `dist/`. Also accepted as `binaries` |
+| `dist` | Local convenience: cross-compile all three release targets into `dist/`. Also accepted as `binaries` |
 | `graphify` | Refresh `graphify-out/`. Local only; skipped when `CI` is set |
 | `all` | `build vet test` -- the fast inner loop; CI runs `all scan` |
 | `full` | `all` + `cov scan graphify` -- the pre-tag sweep |
 
 ## Gates
 
-Run the local gate with `scripts/dev.ps1 all scan` (or `./scripts/dev.sh all scan`), and
+Run the local gate with `./scripts/dev.sh all scan`, and
 `full` before tagging. Per-task logs land in `scripts/logs/<task>.log`, each closing with a
 `<timestamp> | <task> | <duration>s | OK|FAILED` footer; coverage HTML in
 `coverage/coverage.html`.
@@ -135,7 +138,7 @@ while any of them is stale. `regen` is the one task that rewrites them, through 
 | the `GEN` block of [../solace-yaml-generator.html](../solace-yaml-generator.html) | `TestGeneratorPageEmbedsTheCLI` in [internal/k8s/generatorpage_test.go](../internal/k8s/generatorpage_test.go), from the embedded operator bundle and `config.ApplyDefaults`. Only the block between its `BEGIN GENERATED` and `END GENERATED` lines is rewritten; the rest of the page is hand-written -- see [The env-file generator page](#the-env-file-generator-page) |
 
 `regen` walks `./internal/examples ./internal/cli ./internal/convert ./internal/render
-./internal/k8s ./internal/broker` in that order (both scripts' `task_regen`/`Task-regen`).
+./internal/k8s ./internal/broker` in that order (`task_regen`).
 Only the first position is load-bearing, for the reason in the row above; `./internal/broker`
 is last because nothing downstream depends on it -- unlike
 `env/sample.yaml`, `docs/import.md` is generated straight from `sections.go`, so nothing else's
@@ -222,7 +225,7 @@ re-run the gate.
 ## Releases
 
 [.github/workflows/tag.yml](../.github/workflows/tag.yml) is the only automatic pipeline:
-pushing a `v*` tag runs the gates on Ubuntu and Windows, cross-compiles the targets in the
+pushing a `v*` tag runs the gates on Ubuntu, cross-compiles the targets in the
 `BUILD_TARGETS` repo variable, and creates a GitHub release with the binaries and
 `SHA256SUMS.txt` -- only if everything passed.
 [.github/workflows/ci.yml](../.github/workflows/ci.yml) runs the gates and is reused by the
@@ -253,7 +256,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | `env/` | Config files. `sample.yaml` is generated -- edit `internal/examples/assets/full.yaml`. |
 | `solace-yaml-generator.html` | The browser env-file generator; its `GEN` block is generated (see [The env-file generator page](#the-env-file-generator-page)). |
 | `docs/` | [commands.md](commands.md) -- generated CLI reference; [abbreviation.md](abbreviation.md) -- generated glossary of every short form; [configuration.md](configuration.md) -- the env file; [operations.md](operations.md) -- day-2 procedures; [developer.md](developer.md) -- this file; [test.md](test.md) -- the catalogue of every test; [container-security.md](container-security.md) -- the container security rules and how each platform expresses them; [import.md](import.md) -- generated: what `import-config` applies and skips; [parity.md](parity.md) -- the Docker, Podman and Kubernetes contract shared with the sibling solmq-conn-util. |
-| `scripts/` | `dev.ps1` / `dev.sh` developer tooling. |
+| `scripts/` | `dev.sh` developer tooling. |
 | `graphify-out/` | Persistent knowledge graph of the repo. Rebuild with the `graphify` task. |
 
 ## The env file in code

@@ -73,13 +73,12 @@ func TestExecShellScriptUploadsRunsWithBashAndRemovesIt(t *testing.T) {
 	}
 }
 
-// TestExecShellScriptNamesTheRemoteFileByBaseNameOnEitherSeparator proves one env file
-// names one in-broker file whichever OS drives the run. filepath.Base is OS-dependent, so
-// a path written with `\` would have produced two different broker filenames for the same
-// input; config.BaseName splits on both. The local path itself travels untouched, because
+// TestExecShellScriptNamesTheRemoteFileByBaseName proves one env file
+// names one in-broker file whichever OS drives the run. filepath.Base is OS-dependent;
+// config.BaseName splits on '/'. The local path itself travels untouched, because
 // that is the file the host really has.
-func TestExecShellScriptNamesTheRemoteFileByBaseNameOnEitherSeparator(t *testing.T) {
-	for _, local := range []string{`C:\ops\job.sh`, "/opt/ops/job.sh", "job.sh"} {
+func TestExecShellScriptNamesTheRemoteFileByBaseName(t *testing.T) {
+	for _, local := range []string{"/opt/ops/job.sh", "ops/job.sh", "job.sh"} {
 		ft := &fakeTransport{}
 		o, _ := newTestOps(t, &config.Config{}, ft)
 		if err := o.ExecShellScript(context.Background(), config.Primary, local); err != nil {

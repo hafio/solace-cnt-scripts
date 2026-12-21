@@ -63,14 +63,7 @@ func TestDeriveCAName(t *testing.T) {
 			want: "prod-cas_root.crt",
 		},
 		{
-			name: "windows separators split the same way",
-			dir:  `C:\certs\prod-cas`, file: "root.crt",
-			want: "prod-cas_root.crt",
-			why: "an env file written on Windows and run on Linux is ordinary here, so the " +
-				"split cannot depend on the OS running",
-		},
-		{
-			name: "a windows short name keeps its tilde",
+			name: "a tilde in a file name collapses",
 			dir:  "/opt/certs", file: "DIGICE~1.CRT",
 			want: "certs_DIGICE_1.CRT",
 			why:  "a tilde is not in the safe set, so it collapses like any other unsafe character",
@@ -186,7 +179,7 @@ func TestMatchesCertExt(t *testing.T) {
 		{file: "README.md", want: false, why: "the reason the filter exists"},
 		{file: "root.key", want: false, why: "a private key must never be offered as a CA"},
 		{file: "root.crt.bak", want: false, why: "an editor backup is not a certificate"},
-		{file: "root.CRT", want: true, why: "a certificate from a Windows tool is as likely to be upper case"},
+		{file: "root.CRT", want: true, why: "a certificate is as likely to be upper case"},
 		{file: "root.der", exts: []string{"der"}, want: true, why: "a caller's own set, dot omitted"},
 		{file: "root.der", exts: []string{".der"}, want: true, why: "and with the dot written"},
 		{file: "root.crt", exts: []string{"der"}, want: false, why: "a caller's set REPLACES the default"},

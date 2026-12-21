@@ -304,8 +304,8 @@ func tokenizeSegments(s string) [][]segment {
 			// " and \, and leaves it LITERAL before anything else. Both halves
 			// matter -- stripping it unconditionally breaks two things:
 			//
-			//   - "C:\Users\me" lost its separators, silently corrupting any
-			//     Windows path a legacy env file happened to double-quote;
+			//   - "a\b\c" lost its backslashes, silently corrupting any
+			//     value a legacy env file happened to double-quote with one;
 			//   - "\$SECRET" produced a bare $SECRET in an expandable segment,
 			//     so expand() substituted it and truncated the value -- the same
 			//     silent secret loss the single-quote fix above exists to stop.

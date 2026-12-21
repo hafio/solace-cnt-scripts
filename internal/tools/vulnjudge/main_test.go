@@ -99,8 +99,8 @@ func TestJudgeNoFindings(t *testing.T) {
 	}
 }
 
-// A UTF-8 BOM is what PowerShell's encoders emit; json.Decoder rejects it, so
-// the scan task would fail on Windows for no real reason.
+// A UTF-8 BOM is what some encoders emit; json.Decoder rejects it, so
+// the scan task would fail for no real reason.
 func TestJudgeTolerantOfBOM(t *testing.T) {
 	data := append([]byte("\xef\xbb\xbf"), load(t, "uncalled_only.json")...)
 	if code, report := judge(data); code != 0 {

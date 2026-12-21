@@ -31,8 +31,7 @@ const sampleFixture = "../../env/sample.yaml"
 //
 // They exist because Load now rebases a relative host path onto the env file's own
 // directory, so the real values are <checkout>/env/certs/tls.crt -- machine-specific
-// AND OS-specific, which a byte-compared golden can never hold. Without this the
-// same test writes C:\Users\...\env\certs\tls.crt here and /home/runner/... in CI.
+// AND user-specific, which a byte-compared golden can never hold.
 //
 // Absolute and posix-shaped on purpose: absolute is what the rebase produces for
 // every real deployment, and posix is the only shape that means anything in these

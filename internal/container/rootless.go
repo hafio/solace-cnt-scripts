@@ -18,8 +18,8 @@ import (
 // nearestWritableScript walks up from the configured data directory to the first
 // path that exists, prints it, and reports whether it is writable. The walk is in
 // the shell rather than in Go because the value is a path on the Linux host the
-// broker runs on: this tool is routinely driven from Windows, where an os.Stat of
-// "/opt/solace/data" answers a question about the wrong filesystem.
+// broker runs on: the engine host is not always the machine running this tool, so
+// an os.Stat of "/opt/solace/data" could answer a question about the wrong filesystem.
 //
 // stdout is the directory it settled on -- captured even when the test fails, so
 // the refusal can name the directory whose ownership is actually wrong.
@@ -54,7 +54,7 @@ func (m *Manager) checkPodmanHost(ctx context.Context, fix bool) error {
 	}
 	euid := m.Geteuid()
 	if euid < 0 {
-		// Windows: no meaningful euid, and therefore no rootless podman to probe.
+		// -1 where the host has no effective uid, and therefore no rootless podman to probe.
 		r.KVRowAt(output.LevelSkip, reportKeyWidth, "podman host", "skipped (no POSIX euid here)")
 		return nil
 	}

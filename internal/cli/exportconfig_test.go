@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -455,16 +454,12 @@ func TestExportConfigWithOutWritesFileAndReportsOnStdout(t *testing.T) {
 	if len(body) == 0 {
 		t.Fatal("export-config --out wrote an empty file")
 	}
-	if runtime.GOOS != "windows" {
-		// Windows has no POSIX permission bits to compare, so the assertion is
-		// meaningless there -- the repo's other file-mode checks skip it the same way.
-		info, statErr := os.Stat(outFile)
-		if statErr != nil {
-			t.Fatalf("stat %s: %v", outFile, statErr)
-		}
-		if perm, want := info.Mode().Perm(), filetest.UmaskMode(t); perm != want {
-			t.Errorf("export-config --out file mode = %04o, want %04o (the umask's)", perm, want)
-		}
+	info, statErr := os.Stat(outFile)
+	if statErr != nil {
+		t.Fatalf("stat %s: %v", outFile, statErr)
+	}
+	if perm, want := info.Mode().Perm(), filetest.UmaskMode(t); perm != want {
+		t.Errorf("export-config --out file mode = %04o, want %04o (the umask's)", perm, want)
 	}
 }
 
@@ -535,12 +530,7 @@ func TestExportConfigOutOverwriteGate(t *testing.T) {
 	// so its mode is not cosmetic. It takes the umask's mode, as a shell redirect
 	// does, and never the mode of the file it replaces: here an owner-only file is
 	// replaced and the new one must not keep its mode unless the umask says so.
-	// POSIX only: Windows file permissions are ACL-based, so the assertion has
-	// nothing to check.
 	t.Run("an overwritten artifact takes the umask's mode", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("file modes are not POSIX bits on Windows")
-		}
 		if err := os.WriteFile(outFile, []byte("PLACEHOLDER"), 0o600); err != nil {
 			t.Fatalf("reseed an owner-only --out file: %v", err)
 		}

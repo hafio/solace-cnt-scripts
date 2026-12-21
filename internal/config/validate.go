@@ -1496,8 +1496,7 @@ func validDataDir(key, dir string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("%s.dataDir must be an absolute path below the file system root (the value is not shown; "+
-		"a drive letter or a leading '\\' only on Windows): it is the host side of a bind mount, and it is what "+
+	return fmt.Errorf("%s.dataDir must be an absolute path below the file system root (the value is not shown): it is the host side of a bind mount, and it is what "+
 		"`remove broker --delete-data` empties -- a relative value would be read by podman as a named volume, "+
 		"and a root or relative one would leave a recursive delete pointing at the whole file system or at "+
 		"whatever directory the command was run from (e.g. /opt/solace/data)", key)

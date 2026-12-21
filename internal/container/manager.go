@@ -58,8 +58,8 @@ type Manager struct {
 	// Check/PrepHost DNS probes are testable. NewManager sets the default.
 	Resolve func(host string) bool
 	// Geteuid reports this process's effective uid; a seam over os.Geteuid so the
-	// podman rootless/rootful guard is testable off a POSIX host (Windows returns
-	// -1). NewManager sets the default.
+	// podman rootless/rootful guard is testable where the host has no
+	// effective uid (-1). NewManager sets the default.
 	Geteuid func() int
 	// Host is what the host reads go through: the sub-id files, /proc/self/limits, the
 	// runtime directory, the account lookup and the environment, none of which starts a
@@ -1378,7 +1378,7 @@ func (m *Manager) purgeData(ctx context.Context) error {
 	// system. Nothing has run yet.
 	if !config.SafeDataDir(dir) {
 		return fmt.Errorf("%s.dataDir %q cannot be cleared: it must be an absolute path below the file system root "+
-			"that does not start with '-' (a drive letter only on Windows).\n"+
+			"that does not start with '-'.\n"+
 			"  Set %s.dataDir to the full path of the data directory, e.g. /opt/solace/data",
 			m.P, dir, m.P)
 	}

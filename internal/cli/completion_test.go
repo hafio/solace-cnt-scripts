@@ -55,7 +55,6 @@ func TestCompletionScriptsGenerate(t *testing.T) {
 		{"bash", "__start_solace-util"},
 		{"zsh", "#compdef solace-util"},
 		{"fish", "complete -c solace-util"},
-		{"powershell", "Register-ArgumentCompleter -CommandName 'solace-util'"},
 	} {
 		t.Run(tc.shell, func(t *testing.T) {
 			out, err := runRoot(t, []string{"auto-complete", tc.shell})
@@ -110,8 +109,8 @@ func TestBashScriptDoesNotNeedBashCompletion(t *testing.T) {
 			"that has that package must keep its version rather than this cut-down one")
 	}
 
-	// Scoped to bash: the other three generators are cobra's, untouched.
-	for _, shell := range []string{"zsh", "fish", "powershell"} {
+	// Scoped to bash: the other two generators are cobra's, untouched.
+	for _, shell := range []string{"zsh", "fish"} {
 		other, err := runRoot(t, []string{"auto-complete", shell})
 		if err != nil {
 			t.Fatalf("completion %s: %v", shell, err)
@@ -136,13 +135,10 @@ func TestBashScriptDoesNotNeedBashCompletion(t *testing.T) {
 // It calls the function directly rather than pressing TAB, so the result does not depend
 // on whether the host has bash-completion (__start_solace-util would prefer the real
 // _init_completion) nor on a built binary named solace-util being on PATH for the
-// `${words[0]} __complete` round trip. Gated on bash being present rather than on GOOS:
-// where a Windows runner has Git Bash, this is worth running there too.
+// `${words[0]} __complete` round trip. Gated on bash being present rather than on GOOS.
 // driveBash runs the generated script plus a driving snippet under bash, on STDIN
 // rather than as a `-c` argument. The script is multi-line and full of quotes, and
-// as one argv element Go quotes it by MSVCRT rules while Git Bash re-parses by MSYS
-// rules -- the two disagree and the Windows runner sees an unterminated quote in a
-// script that is valid. stdin has no such round-trip.
+// stdin has no argv quoting round-trip to get wrong.
 //
 // Returns stdout alone so the exact comparisons below are not polluted, and folds
 // stderr into the error, which is where bash reports a syntax error.
@@ -242,7 +238,7 @@ printf '%s\n' "${COMPREPLY[@]}"
 // __complete, which is the only externally visible difference in the script -- so
 // the default request is also driven, to prove it answers with names alone.
 func TestCompletionDescriptionsAreOptIn(t *testing.T) {
-	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+	for _, shell := range []string{"bash", "zsh", "fish"} {
 		t.Run(shell, func(t *testing.T) {
 			plain, err := runRoot(t, []string{"auto-complete", shell})
 			if err != nil {
@@ -276,7 +272,7 @@ func TestCompletionDescriptionsAreOptIn(t *testing.T) {
 // TestCompletionNeedsAShell: an unsupported shell, or none at all, fails loud with
 // nothing on stdout. This is why the parent carries a RunE: cobra answers a
 // non-runnable command by printing help to stdout and exiting 0, which would put
-// the help text into `solace-util completion tcsh > solace-util.ps1` and call it a success.
+// the help text into `solace-util completion tcsh > solace-util.bash` and call it a success.
 func TestCompletionNeedsAShell(t *testing.T) {
 	for _, args := range [][]string{{"auto-complete", "tcsh"}, {"auto-complete"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -554,7 +550,7 @@ func TestFlagCompletionsRegistered(t *testing.T) {
 // A completion script is useless on its own: its whole value is the line you paste to load
 // it, and the line differs per shell in a way nobody remembers. So both halves have to be
 // in the help -- the one-liner for the CURRENT shell, and the permanent form for every new
-// shell -- and the parent has to carry the permanent form for all four, so `auto-complete`
+// shell -- and the parent has to carry the permanent form for all three, so `auto-complete`
 // on its own is enough without drilling into each subcommand.
 //
 // Nothing else would notice their removal: every other completion test drives the
@@ -577,7 +573,6 @@ func TestCompletionHelpKeepsTheLoadingInstructions(t *testing.T) {
 		"/etc/bash_completion.d/solace-util",
 		"_solace-util",
 		"~/.config/fish/completions/solace-util.fish",
-		"$PROFILE",
 	} {
 		if !strings.Contains(comp.Long, want) {
 			t.Errorf("`auto-complete` help does not say how to load permanently for one of the\n"+
@@ -598,14 +593,14 @@ func TestCompletionHelpKeepsTheLoadingInstructions(t *testing.T) {
 				sub.Name(), sub.Long)
 		}
 		// A heading promising a command, with no command under it, is worse than no
-		// heading: the powershell help said "source it from your profile" for a while
-		// and never gave the line to put there.
+		// heading: a help that says "source it from your profile" has to give the line
+		// to put there.
 		if !strings.Contains(sub.Long, "solace-util auto-complete "+sub.Name()) {
 			t.Errorf("`auto-complete %s` help explains loading without showing the command:\n%s",
 				sub.Name(), sub.Long)
 		}
 	}
-	if shells != 4 {
-		t.Errorf("auto-complete offers %d shells, want 4 (bash, zsh, fish, powershell)", shells)
+	if shells != 3 {
+		t.Errorf("auto-complete offers %d shells, want 3 (bash, zsh, fish)", shells)
 	}
 }

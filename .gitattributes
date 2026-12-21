@@ -1,8 +1,7 @@
 # Line endings: LF in the repository AND in every working tree.
 #
-# Without this, a fresh clone on Windows (core.autocrlf=true, the Git for
-# Windows default, including on GitHub's windows runners) converts text files
-# to CRLF on checkout, and two things break:
+# Without this, a checkout that converts line ends (core.autocrlf=true) turns
+# text files into CRLF, and two things break:
 #
 #   - internal/k8s/assets/*.tmpl and internal/{k8s,render}/testdata/*.golden
 #     gain \r, so renders no longer match the LF strings the tests assert on

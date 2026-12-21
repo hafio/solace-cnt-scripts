@@ -1029,14 +1029,14 @@ func TestParseArrayElementsPreserveQuoting(t *testing.T) {
 //
 // Stripping it unconditionally, as the tokenizer used to, broke both halves --
 // "\$SECRET" became an expandable $SECRET and truncated the same way B5 did,
-// and "C:\Users\me" quietly lost its separators. An escaped character is
+// and "a\b\c" quietly lost its backslashes. An escaped character is
 // emitted as its own literal segment, so it can never reach the substitution.
 func TestParseDoubleQuotedBackslashEscapes(t *testing.T) {
 	for _, tc := range []struct{ name, src, key, want string }{
 		{"escaped dollar stays literal", `S="\$s3cret"` + "\n", "S", "$s3cret"},
 		{"escaped dollar survives even when the name IS assigned",
 			"s3cret=\"leaked\"\n" + `S="\$s3cret"` + "\n", "S", "$s3cret"},
-		{"a backslash before anything else is kept", `P="C:\Users\me"` + "\n", "P", `C:\Users\me`},
+		{"a backslash before anything else is kept", `P="a\b\c"` + "\n", "P", `a\b\c`},
 		{"an escaped quote still closes nothing", `Q="a\"b"` + "\n", "Q", `a"b`},
 		{"an escaped backslash collapses to one", `B="a\\b"` + "\n", "B", `a\b`},
 		{"an unescaped reference still expands", "N=\"v\"\n" + `E="$N"` + "\n", "E", "v"},

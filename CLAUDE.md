@@ -109,57 +109,11 @@ it -- cobra's `Find` for a command, `config.ParseRole`, `config.ParsePlatform`, 
 shorthand. The shared module's `abbrev` package owns the RULES and each package declares its own words. One rule
 CLI-wide: abbreviations work everywhere, completion teaches the canonical spelling.
 
-**Cobra's Windows Explorer check stays off** (`cobra.MousetrapHelpText = ""` in `newRootCmd`).
-Left on it declines to run when it thinks the binary was double-clicked, and it walks the OS
-process table on every `Execute`. `TestMousetrapIsDisabled` pins it, because nothing else would
-notice it coming back -- every test would still pass, just slower.
-
-## Security invariants
-
-**Config text must not be able to choose what executes.** The client keys -- `kubernetes.cli`,
-`context` and `contextFile`; `docker.cli`, `compose` and `context`; `podman.cli`; and each
-`replication.sites[].via.kubernetes` `cli`, `context` and `contextFile` -- are held to the shared
-module's client rules, enforced **twice from that one definition**: at load (the module's check,
-`kube.Config.Check` for a site), and again when each client is built from them (`kube.New`,
-`containercli.New`, `podman.New`). A `cli` is any single program, a bare name or an absolute path,
-run directly and never through a shell; a privilege-escalation wrapper (sudo, doas, pkexec, run0,
-nsenter, runuser, chroot and the rest) is refused, and the tool prints an info line when the
-program is not the standard one. No flag, schema key or env var approves a binary.
-Executors are handed a `*config.Config` directly and **must not assume `config.Load` ran** --
-if you add one, build its client from the keys, which checks them again.
-
-**A value written into an artifact as-is is held to its sink's grammar at load.** A quadlet
-unit and every YAML sink (compose, the CR, the operator bundle) are line-structured, so an
-unchecked value carrying a newline adds keys of its own -- a `[Service]` `ExecStartPre=`, a
-`cap_add:`, a second `---` manifest. Either quote it at the sink or check it in
-`internal/config/artifactvalues.go` (or beside the field's other rules), with the injection
-cases in the test. A new schema field that reaches an artifact does neither by default.
-
-**An unknown key is a typo.** No key is kept in the schema only to refuse it by name: a file
-carrying an unknown key fails strict decoding, and the decoder's hint names
-docs/configuration.md.
-
-**Home expansion is one rule: a LEADING `~` resolves everywhere, an EMBEDDED one is an ordinary
-character everywhere.** It is one pass, `expandHomePaths`, which runs the shared
-`tilde.Expand` over every path key inside `Load`, after `ApplyDefaults` and **before** the
-check, because a guard polices the value that will actually be used. A `~user` form, and a
-home directory that cannot be resolved or holds whitespace, are refused. A surviving leading
-`~` reaching a guard means a field is missing from the pass' list.
-
-**A custom `UnmarshalYAML` takes over decoding for the whole struct it is declared on, and
-`dec.KnownFields(true)` never reaches inside it.** Any block that declares one must
-re-implement that strictness by hand or it becomes open passthrough, where a typo decodes clean
-and leaves the real field at zero. `internal/config/scaling.go` is the worked example.
-
-**Secrets ride stdin, never argv, and are never echoed back.** Reports say `set`/`MISSING`.
-
-## Output and prompts
-
 **One package owns every stdout and stderr shape** (the shared module's `output`), so a convention
 cannot drift per call site. Two voices, split by stream: **stderr narrates, stdout reports.** A
 stderr line is `    :: <step>` or `[tag] <msg>` (`ok`, `warn`, `fail`, `info`, `skip`) and never both. stdout carries report bodies --
-`Section`, `KVBlock`, `KVRow`, `Table`. Plain ASCII, no ANSI colour: these lines are read in
-PowerShell 5.1, captured into dev-script logs, and grepped. The one escape sequence is
+`Section`, `KVBlock`, `KVRow`, `Table`. Plain ASCII, no ANSI colour: these lines are captured
+into dev-script logs and grepped. The one escape sequence is
 `--watch`'s screen clear (`internal/cli/watch.go`), and it is sent only to a terminal that
 takes it -- piped or redirected, a watch appends plain text instead.
 
@@ -210,7 +164,7 @@ You do not run the gates. Hand over the invocation and continue from the output 
 | Docker and Podman internals | [docs/operations.md](docs/operations.md) | `internal/container`, `internal/render` |
 | Docker, Podman and Kubernetes parity with the sibling solmq-conn-util | [docs/parity.md](docs/parity.md) | `internal/container`, `internal/k8s`, `internal/engine` |
 | Converting a bash env file | [docs/configuration.md](docs/configuration.md) | `internal/convert` |
-| Build, dev-script tasks, releases | [docs/developer.md](docs/developer.md) | `scripts/dev.sh`, `scripts/dev.ps1` |
+| Build, dev-script tasks, releases | [docs/developer.md](docs/developer.md) | `scripts/dev.sh` |
 
 Those packages carry their reasoning in their own file-level comments, which is where a design
 decision belongs once it is implemented. Record a new one there, not here.

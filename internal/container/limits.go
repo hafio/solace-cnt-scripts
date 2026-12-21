@@ -92,8 +92,8 @@ func (m *Manager) checkLimits(ctx context.Context, fix bool) error {
 		return nil
 	}
 	if m.Geteuid() < 0 {
-		// Windows: no POSIX rlimits, no shell to read them with, and an engine whose
-		// kernel is inside a VM this process cannot see.
+		// -1 where the host has no effective uid: no POSIX rlimits, no shell to read them
+		// with, and an engine whose kernel may be inside a VM this process cannot see.
 		r.KVRowAt(output.LevelSkip, reportKeyWidth, "limits", "skipped (no POSIX rlimits here)")
 		return nil
 	}
@@ -388,8 +388,8 @@ func (m *Manager) sessionCoreLimit() (int, error) {
 }
 
 // hostLimit reads one number out of a shell probe. Through a shell for the reason
-// nearestWritableScript uses one: /proc is a path on the LINUX host, and this tool
-// is routinely driven from Windows.
+// nearestWritableScript uses one: /proc is a path on the LINUX host, which is not
+// always the machine running this tool.
 func (m *Manager) hostLimit(ctx context.Context, script string) (int, error) {
 	out, err := engine.Output(ctx, m.R, runner.Cmd{Argv: []string{"sh", "-c", script}})
 	if err != nil {

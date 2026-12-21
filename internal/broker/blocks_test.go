@@ -411,8 +411,8 @@ configure
 	}
 }
 
-// TestParseBlocksCRLFMatchesLF pins that a capture crossing a Windows host
-// (\r\n line endings) parses identically to one that did not: splitLines
+// TestParseBlocksCRLFMatchesLF pins that a capture with \r\n line endings
+// parses identically to one with \n: splitLines
 // strips a trailing \r from every line for exactly this reason, and this repo
 // has a standing problem with fixtures flipping line endings, so it is
 // asserted here rather than assumed.

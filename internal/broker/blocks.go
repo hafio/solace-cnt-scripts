@@ -192,8 +192,8 @@ func ParseBlocks(out []byte) (*Capture, error) {
 	return c, nil
 }
 
-// splitLines splits on \n and strips a trailing \r, so a capture that crossed a
-// Windows host parses identically to one that did not.
+// splitLines splits on \n and strips a trailing \r, so a capture with \r\n line
+// ends parses identically to one with \n.
 func splitLines(out []byte) []string {
 	raw := strings.Split(string(out), "\n")
 	lines := make([]string, len(raw))

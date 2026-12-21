@@ -5,7 +5,7 @@ name: Tag
 #
 #   git tag v1.2.3 && git push origin v1.2.3
 #     -> plan     resolve the project shape once
-#     -> gates    build vet test cov scan, ubuntu + windows
+#     -> gates    build vet test cov scan, ubuntu
 #     -> image    multi-arch build, push to GHCR, trivy gate   (if shipping)
 #     -> binaries cross-compile per BUILD_TARGETS              (if shipping)
 #     -> release  created last, with artifacts, checksums, digest

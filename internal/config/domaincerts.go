@@ -147,14 +147,13 @@ func splitCAExt(name string) (stem, ext string) {
 	return name[:i], name[i:]
 }
 
-// lastPathElement returns the final component of a directory path, splitting on BOTH
-// separators and ignoring any trailing one.
+// lastPathElement returns the final component of a directory path, splitting on '/' and
+// ignoring any trailing one.
 //
 // It does not use filepath.Base, for the reason BaseName records: filepath is
-// OS-dependent, and an env file written on Windows and run on Linux is ordinary here,
-// so `C:\certs\prod-cas\` must yield `prod-cas` on either machine.
+// OS-dependent, so `/certs/prod-cas/` must yield `prod-cas` on every machine.
 func lastPathElement(dir string) string {
-	d := strings.TrimRight(strings.ReplaceAll(dir, "\\", "/"), "/")
+	d := strings.TrimRight(dir, "/")
 	if d == "" {
 		return ""
 	}
@@ -174,8 +173,7 @@ var defaultCertExts = []string{".cer", ".crt", ".pem"}
 // MatchesCertExt reports whether file carries one of exts, compared case-insensitively
 // and tolerating whether the caller wrote the leading dot.
 //
-// Case-insensitive because a certificate handed over by a Windows tool is as likely to
-// be `.CER` as `.cer`, and refusing it would be a papercut with no security value --
+// Case-insensitive because a certificate is as likely to be `.CER` as `.cer`, and refusing it would be a papercut with no security value --
 // the extension decides only whether this tool OFFERS the file to the broker, and the
 // broker validates the content either way.
 func MatchesCertExt(file string, exts []string) bool {

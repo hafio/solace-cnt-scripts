@@ -128,17 +128,9 @@ func TestResolveDomainCertsDuplicateAcrossDirs(t *testing.T) {
 	if err == nil {
 		t.Fatal("two dirs sharing a last element must collide on a shared filename")
 	}
-	// Two things make the expected text less obvious than it looks, and both are
-	// about running the same suite on Windows and on Linux.
-	//
-	// filepath.Join, not a literal forward-slash string: the resolver joins the dir
-	// and filename with filepath.Join, whose separator is OS-native.
-	//
-	// And %q, because that is how this repo renders a path in an error everywhere
-	// (see `read tls CA %q` in internal/broker/config_ops.go). On Windows that
-	// DOUBLES each backslash in the rendered message, so a raw substring built from
-	// filepath.Join would never match there -- the assertion has to quote the same
-	// way the message does rather than compare against the bare path.
+	// The expected text is built with filepath.Join, as the resolver joins the dir and
+	// filename, and quoted with %q, because that is how this repo renders a path in an
+	// error everywhere (see `read tls CA %q` in internal/broker/config_ops.go).
 	for _, want := range []string{
 		fmt.Sprintf("%q", filepath.Join("/site-a/prod-cas", "ca.pem")),
 		fmt.Sprintf("%q", filepath.Join("/site-b/prod-cas", "ca.pem")),

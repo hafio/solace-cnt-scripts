@@ -243,10 +243,9 @@ func (o *Ops) eachRole(ctx context.Context, roles []config.Role, name, doing, bo
 // on a later line to recover from an earlier failure will stop instead of running
 // to the end -- the full transcript (shown either way) says where.
 func (o *Ops) ExecCLI(ctx context.Context, role config.Role, localPath string) error {
-	// config.BaseName, not filepath.Base: filepath.Base is OS-dependent, so an env
-	// file written on Windows with `cli\setup.cli` yielded "setup.cli" there and the
-	// whole string on Linux. That name becomes the in-broker filename, so the two
-	// answers named two different files for one env file.
+	// config.BaseName, not filepath.Base: filepath.Base is OS-dependent, so one
+	// env file could name two different files on two hosts. That name becomes the
+	// in-broker filename.
 	name := config.BaseName(localPath)
 	if err := validName("cli script filename", name); err != nil {
 		return err
