@@ -863,7 +863,7 @@ func TestCtrWiredDryRun(t *testing.T) {
 		// The host prerequisites are folded into deploy now, so the mkdir/chown that
 		// `prepare host` used to issue must show up on the deploy path itself.
 		{"docker deploy makes the data dir", []string{"broker", "deploy", "--pod", "primary", "--platform", "docker"}, "+ mkdir -p"},
-		{"docker deploy owns the data dir", []string{"broker", "deploy", "--pod", "primary", "--platform", "docker"}, "+ chown"},
+		{"docker deploy owns the data dir", []string{"broker", "deploy", "--pod", "primary", "--platform", "docker"}, "--entrypoint chown"},
 		{"docker deploy broker primary", []string{"broker", "deploy", "--pod", "primary", "--platform", "docker"}, "+ docker compose"},
 		{"podman deploy broker primary", []string{"broker", "deploy", "--pod", "primary", "--platform", "podman"}, "+ systemctl --user daemon-reload"},
 		{"docker remove broker", []string{"broker", "remove", "--no-prompt", "--platform", "docker"}, "+ docker compose"},
@@ -3831,12 +3831,14 @@ func ctrRedeployApp(t *testing.T, p config.Platform) (*App, *container.Manager, 
 }
 
 // hostPrepCall is the first recorded call that is part of the host preparation of a deploy
-// (mkdir, chmod, chown, podman unshare, loginctl enable-linger, a registry login), or "" when
+// (mkdir, chmod, chown, a container run on the data directory, podman unshare, loginctl
+// enable-linger, a registry login), or "" when
 // there is none: what a refused redeploy question must not have run.
 func hostPrepCall(rr *runnertest.Fake) string {
 	for _, c := range rr.Calls() {
 		if c.Name() == "mkdir" || c.Name() == "chmod" || c.Name() == "chown" ||
-			c.Has("unshare") || c.Has("enable-linger") || slices.Contains(c.Args(), "login") {
+			slices.Contains(c.Args(), "run") || c.Has("unshare") || c.Has("enable-linger") ||
+			slices.Contains(c.Args(), "login") {
 			return c.Name() + " " + strings.Join(c.Args(), " ")
 		}
 	}

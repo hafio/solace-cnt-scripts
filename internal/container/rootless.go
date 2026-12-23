@@ -393,8 +393,14 @@ func (m *Manager) namespaceWritable(ctx context.Context, dir string) bool {
 //
 // It ports the guidance the legacy bash carried (002-host-prep.sh) and the Go port
 // dropped: dataDir defaults under /opt, which no unprivileged user can write to,
-// and that default does not change when deploying rootless.
+// and that default does not change when deploying rootless. On docker only the create is
+// this user's: the owner is set in a container (ownDockerDataDir), so the directory has to
+// exist and may belong to anyone.
 func (m *Manager) dataDirHint(dir string) string {
+	if m.P == config.Docker {
+		return fmt.Sprintf("\n  Set docker.dataDir to a directory you can create (~/solace/data, say), "+
+			"or ask an administrator to create %s once; deploy sets its owner itself", dir)
+	}
 	if !m.rootlessPodman() {
 		return ""
 	}

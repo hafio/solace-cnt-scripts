@@ -78,7 +78,7 @@ func containerSpec(c *config.Config, id config.NodeIdentity, p config.Platform) 
 	s.HostName = id.Hostname
 	s.ShmSize = config.ContainerShmSize
 	s.Ulimits = limits
-	s.Mounts = []workload.Mount{{Source: cb.DataDir, Target: dataMount, Writable: true, Relabel: workload.RelabelPrivate}}
+	s.Mounts = []workload.Mount{{Source: cb.DataDir, Target: DataMount, Writable: true, Relabel: workload.RelabelPrivate}}
 	return s, nil
 }
 

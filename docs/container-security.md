@@ -151,7 +151,13 @@ configuration should say this next to the suggestion.
 
 The same identity governs the data directory: chown it to the run user on every deploy, and
 under rootless podman (the default here) do it inside the namespace (`podman unshare chown`), since
-the host-side owner is a subuid nobody can become.
+the host-side owner is a subuid nobody can become. On docker this tool does it in a short-lived
+container of the broker image, so the user needs the docker group and not root. That container
+runs `chown` as uid 0 with every capability dropped but `CHOWN`, no network, a read-only root and
+no-new-privileges, and mounts only the data directory. SELinux separation is off for it
+(`label=disable`), because relabelling the directory would take it from a broker that is running
+on it. `broker remove --delete-data` uses the same container with no capability at all, running
+as `docker.runAs`.
 
 ### 4. Bind only non-root ports
 

@@ -802,7 +802,7 @@ func hostChange(rr *runnertest.Fake) string {
 	for _, c := range rr.Calls() {
 		line := c.Name() + " " + strings.Join(c.Args(), " ")
 		switch {
-		case c.Name() == "mkdir", c.Name() == "chmod", c.Name() == "chown":
+		case c.Name() == "mkdir", c.Name() == "chmod", c.Name() == "chown", slices.Contains(c.Args(), "run"):
 			return line
 		case slices.Contains(c.Args(), "unshare") && (slices.Contains(c.Args(), "chmod") || slices.Contains(c.Args(), "chown")):
 			return line
@@ -883,8 +883,8 @@ func TestAHostPreparationThatFailsStopsTheDeployBeforeItsFirstWrite(t *testing.T
 
 // TestADeclinedRedeployLeavesTheHostAsItWas: the redeploy question comes before the host is
 // changed. A "no", a question that cannot be asked (no terminal, no --no-prompt) and a Manager
-// with no Confirm all leave the host exactly as it was -- no mkdir, chmod, chown, no podman
-// unshare, no loginctl enable-linger, no registry login, no secret created or removed, no unit
+// with no Confirm all leave the host exactly as it was -- no mkdir, chmod, chown, no container
+// run on the data directory, no podman unshare, no loginctl enable-linger, no registry login, no secret created or removed, no unit
 // written, no compose up -- on docker, rootful podman and rootless podman (whose linger is OFF
 // here, so a preparation that ran would repair it). A yes prepares the host only after the
 // question was asked, and does so before the first write.
@@ -2243,14 +2243,17 @@ func TestManagerDeleteDockerPurgeClearsDataDir(t *testing.T) {
 		t.Errorf("Delete should compose down:\n%+v", rr.Calls())
 	}
 	// The CONTENTS go, the directory stays: removing it would throw away the
-	// ownership and mode prep established, which on a rootless host only
-	// `podman unshare` can put back.
-	if !hasCall(rr, "find", []string{"/opt/solace/data", "-mindepth", "1", "-delete"}) {
-		t.Errorf("purge should clear the data dir (rootful/docker):\n%+v", rr.Calls())
+	// ownership prep established. The work is the broker user's, in a container with no
+	// capability, since this user may not touch the broker's files on the host.
+	want := dataDirRun("missing", []string{"--user", "0:0"}, "sh", "-c",
+		"ls -A /var/lib/solace >/dev/null && "+
+			"rm -rf -- /var/lib/solace/.[!.]* /var/lib/solace/..?* /var/lib/solace/*")
+	if !hasCall(rr, "docker", want) {
+		t.Errorf("purge should clear the data dir in a container, want %v:\n%+v", want, rr.Calls())
 	}
 	for _, c := range rr.Calls() {
-		if c.Name() == "rm" {
-			t.Errorf("purge must not remove the directory itself: %s %v", c.Name(), c.Args())
+		if c.Name() != "docker" {
+			t.Errorf("purge on docker must run nothing on the host itself: %s %v", c.Name(), c.Args())
 		}
 	}
 }
@@ -2258,7 +2261,7 @@ func TestManagerDeleteDockerPurgeClearsDataDir(t *testing.T) {
 // TestManagerDeletePurgeRefusesUnsafeDataDir: purgeData re-checks the data dir and does
 // not trust config load. A relative value, a `-delete` value (which find would read
 // as an expression and empty the current directory) and the file system root however
-// it is spelled are refused naming docker.dataDir, and no find runs.
+// it is spelled are refused naming docker.dataDir, and neither find nor a container runs.
 func TestManagerDeletePurgeRefusesUnsafeDataDir(t *testing.T) {
 	for _, dir := range []string{"data/solace", "-delete", "", "/", "//", "/opt/.."} {
 		cfg := ctrCfg(config.Docker, "false")
@@ -2269,8 +2272,8 @@ func TestManagerDeletePurgeRefusesUnsafeDataDir(t *testing.T) {
 			t.Errorf("dataDir %q: want a docker.dataDir refusal, got %v", dir, err)
 		}
 		for _, c := range rr.Calls() {
-			if c.Name() == "find" {
-				t.Errorf("dataDir %q: find must not run: %s %v", dir, c.Name(), c.Args())
+			if c.Name() == "find" || slices.Contains(c.Args(), "run") {
+				t.Errorf("dataDir %q: nothing may be emptied: %s %v", dir, c.Name(), c.Args())
 			}
 		}
 	}
@@ -2307,8 +2310,10 @@ func TestManagerDeleteDockerContainerStillThereFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "container "+m.name()+" is still on this host") {
 		t.Fatalf("Delete with the container still listed = %v, want the still-there error", err)
 	}
-	if hasCall(rr, "find", []string{"/opt/solace/data", "-mindepth", "1", "-delete"}) {
-		t.Errorf("the data directory must not be emptied under a container that is still there:\n%+v", rr.Calls())
+	for _, c := range rr.Calls() {
+		if slices.Contains(c.Args(), "run") {
+			t.Errorf("the data directory must not be emptied under a container that is still there: %v", c.Args())
+		}
 	}
 
 	m, rr, _ = newCapMgr(cfg, config.Docker)
@@ -2768,10 +2773,19 @@ func TestManagerPrepHostMkdirError(t *testing.T) {
 }
 
 func TestManagerPrepHostChownError(t *testing.T) {
-	m, rr, _ := newCapMgr(ctrCfg(config.Docker, "false"), config.Docker)
-	capFail(rr, failOn("chown"))
-	if err := m.PrepHost(context.Background()); err == nil {
-		t.Fatal("PrepHost should propagate a chown failure")
+	for _, p := range []config.Platform{config.Docker, config.Podman} {
+		m, rr, _ := newCapMgr(ctrCfg(p, "false"), p)
+		m.Geteuid = func() int { return 0 } // rootful podman (the ctrCfg default) requires root
+		capFail(rr, failOn("chown"))
+		err := m.PrepHost(context.Background())
+		if err == nil {
+			t.Fatalf("%s: PrepHost should propagate a chown failure", p)
+		}
+		for _, want := range []string{"/opt/solace/data", m.Cfg.ContainerBlock(p).RunAs} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the error must name %q, got: %v", p, want, err)
+			}
+		}
 	}
 }
 
@@ -3108,9 +3122,13 @@ func TestManagerDeleteDockerComposeDownError(t *testing.T) {
 func TestManagerDeletePurgeError(t *testing.T) {
 	cfg := ctrCfg(config.Docker, "false")
 	m, rr, _ := newCapMgr(cfg, config.Docker)
-	capFail(rr, failOn("-mindepth")) // targets only the purge find, not compose down
-	if err := m.Delete(context.Background(), true); err == nil {
+	capFail(rr, failOn("rm -rf")) // targets only the purge container, not compose down
+	err := m.Delete(context.Background(), true)
+	if err == nil {
 		t.Fatal("Delete --purge should propagate a data-dir rm failure")
+	}
+	if !strings.Contains(err.Error(), "was not emptied") || !strings.Contains(err.Error(), "/opt/solace/data") {
+		t.Errorf("the error must say what is left, and where, got: %v", err)
 	}
 }
 

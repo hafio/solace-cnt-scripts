@@ -63,7 +63,7 @@ test may point at it -- a fresh CI checkout has no such files.
 
 ## Summary
 
-101 test files, 1829 test functions. `TestMain` in `internal/cli` is not counted: it takes
+102 test files, 1835 test functions. `TestMain` in `internal/cli` is not counted: it takes
 `*testing.M`, so it is not a test, and it points `os.Stdin` at an already-closed pipe for the
 whole package. That pipe is not a terminal under the shared terminal test, so a test that
 reaches a confirm helper without injecting `App.Interactive` gets the "pass --no-prompt instead"
@@ -83,13 +83,13 @@ no result counts. `tmp`, `testdata`, `vendor` and dot or underscore directories 
 | internal/broker | 24 | 510 |
 | internal/cli | 16 | 300 |
 | internal/config | 19 | 276 |
-| internal/container | 12 | 254 |
+| internal/container | 13 | 260 |
 | internal/convert | 1 | 51 |
 | internal/render | 5 | 77 |
 | internal/engine | 2 | 12 |
 | internal/tools/vulnjudge | 1 | 11 |
 | internal/examples | 1 | 10 |
-| **Total** | **101** | **1829** |
+| **Total** | **102** | **1835** |
 
 
 ## Coverage
@@ -2391,7 +2391,18 @@ host rlimit ceilings every engine is bounded by. The engine commands are built b
 shared module's `containercli` (and `containercli/inspect`, `podman`), whose tests carry
 the argv and decode pins; these pin what the manager makes of them -- above all the
 redeploy order, compare then ask then write.
-236 tests across 11 files.
+260 tests across 13 files.
+
+### datadir_test.go
+
+| Test | Validates |
+| --- | --- |
+| `TestPrepHostOwnsTheDockerDataDirInAContainer` | On docker the data directory gets its owner from a short-lived container of the broker image, with `CHOWN` as its one capability -- the whole argv is asserted -- after the mkdir and the registry login, and no `chown` runs on the host, so a user in the docker group needs no root |
+| `TestDockerDataDirContainerPullPolicy` | `docker.imagePullPolicy: never` is passed on as `--pull never`; every other word pulls only a missing image here and leaves its own pull to compose |
+| `TestDockerDataDirContainerNeverWidens` | Neither data-directory container is privileged, joins a host namespace, relabels the directory or adds a capability other than `CHOWN`, and the purge one adds none |
+| `TestDeleteDockerPurgeNeedsTheImageBeforeItRemovesAnything` | `remove --delete-data` on docker without `image.name` or `image.tag` is refused before anything is removed; a remove that keeps the data does not ask for them |
+| `TestDockerDataDirContainerRefusedClient` | A `docker.cli` the module refuses fails both steps before a container runs |
+| `TestBindMountQuotesAsCSV` | The `--mount` value is one CSV record: a comma or a quote in the path is quoted and adds no field |
 
 ### refusals_test.go
 
@@ -2485,8 +2496,8 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerDeletePodmanRemovesSecrets` | Delete removes every secret `createPodmanSecrets` loaded into podman's own store (the same `render.ContainerSecrets` list), so they do not outlive a `broker remove --delete-data`; a failing credential removal warns rather than failing a teardown that otherwise succeeded (the certificate is the exception, `TestCertSecretRemovalFailureIsFatal`) |
 | `TestManagerDeletePodmanPurgeRootless` | Rootless purge EMPTIES the data dir through `podman unshare find -mindepth 1 -delete` -- the contents belong to a subuid, so clearing them needs the namespace the chown used -- and asserts no `rm -rf` of the directory itself |
 | `TestManagerDeleteDockerComposeDown` | Delete runs `compose -f - --project-directory . down` with the teardown file on stdin (no file on disk to find): it names the project and the one service and declares nothing, so `down` interpolates nothing, needs no secret defined, and the compose child gets no environment |
-| `TestManagerDeleteDockerPurgeClearsDataDir` | Delete runs `compose down` and, with purge, EMPTIES the data dir with `find -mindepth 1 -delete` -- asserting both that the contents go and that no `rm` removes the directory, which would throw away the ownership and mode prep established |
-| `TestManagerDeletePurgeRefusesUnsafeDataDir` | `Delete` with purge refuses a relative, `-delete`, empty or file-system-root `docker.dataDir` before any `find` runs, naming the key |
+| `TestManagerDeleteDockerPurgeClearsDataDir` | Delete runs `compose down` and, with purge, EMPTIES the data dir in a container of the broker image that runs as `docker.runAs` with no capability -- asserting its whole argv, whose `rm` names the contents and never the directory, and that nothing runs on the host itself |
+| `TestManagerDeletePurgeRefusesUnsafeDataDir` | `Delete` with purge refuses a relative, `-delete`, empty or file-system-root `docker.dataDir` before any `find` or container runs, naming the key |
 | `TestManagerDeleteDockerNeedsNoComposeFile` | No compose file is looked for and there is no stop/rm fallback: Delete is `compose down` with the file rendered for the run on stdin, and no stop/rm |
 | `TestManagerDeleteDockerContainerStillThereFails` | After `compose down` the engine is asked whether the container is gone: one still listed fails the remove with the data directory untouched, and an unreadable listing fails it |
 | `TestManagerLifecyclePodmanSystemctl` | `Start`/`Stop`/`Restart` on podman drive `systemctl {start\|stop\|restart} <name>.service` rather than the engine directly, since the quadlet unit owns the container's lifecycle -- covered rootful and rootless, since only rootless prepends `--user` |
@@ -2517,7 +2528,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerSessionNeedsAContainerName` | `Client.Exec` refuses an empty name, so a Manager over a config with no container name attaches nothing |
 | `TestManagerCheckEngineError` | A failing engine check (`info`) fails `Check` and is its only call: nothing is probed after an engine that does not answer |
 | `TestManagerPrepHostMkdirError` | A mkdir failure propagates |
-| `TestManagerPrepHostChownError` | A chown failure propagates |
+| `TestManagerPrepHostChownError` | A chown failure propagates, in docker's container and on the host for rootful podman, naming the directory and the owner |
 | `TestManagerPrepHostRootlessUnshareChownError` | A rootless `unshare chown` failure propagates |
 | `TestManagerDeployPodmanMkdirError` | An uncreatable quadlet dir fails deploy |
 | `TestManagerDeployPodmanWriteUnitError` | An unwritable unit path fails deploy |
@@ -2528,7 +2539,7 @@ The read-only engine probe, and the child-environment hygiene it shares with
 | `TestManagerDeletePodmanDaemonReloadError` | A daemon-reload failure during delete propagates |
 | `TestManagerDeletePodmanRemoveUnitError` | An unremovable unit path fails delete |
 | `TestManagerDeleteDockerComposeDownError` | A `compose down` failure propagates |
-| `TestManagerDeletePurgeError` | A failing data-dir clear under `--purge` propagates; the injection targets the purge `find` alone, not `compose down` |
+| `TestManagerDeletePurgeError` | A failing data-dir clear under `--purge` propagates; the injection targets the purge container alone, not `compose down`, and the error says the directory was not emptied |
 | `TestManagerStatusPodmanUnitInactiveTolerated` | An inactive unit warns but status still lists the containers |
 | `TestStatusListingCarriesNoPortsColumn` | The property the template exists for, asserted on the argv rather than on engine output no test can produce: the listing asks for `--all --no-trunc` and NAMES/IMAGE/STATUS and never Ports |
 | `TestGuardPodmanEUID` | The ONE definition of the invariant -- the same function `cli.prepare` runs before any podman command, `rootless.Decide(euid, podman.rootful, "podman.rootful")` -- across root without `rootful` (refused), `rootful` as non-root (refused), rootless as non-root and `rootful` as root (pass), plus the cases that pass without asking: a non-POSIX euid keeps the setting (both ways), docker is never guarded, and the Echo runner reaches no host |
@@ -2599,7 +2610,7 @@ how the first version of `TestCheckPodmanHostHealthyReportsEveryRow` failed.
 | `TestCheckPodmanHostReportsEveryFailureInOnePass` | What `validate`'s own help promises, and why the errors are joined rather than returned at the first: two broken rows both survive into the error |
 | `TestPrepHostRefusesBeforeTouchingTheHost` | The integration of the read-only property: an unready host stops prep with no `mkdir`, `chmod`, `chown` or `unshare` having run. The data-dir row's own `podman unshare sh -c 'test -w ...'` probe is excluded by name, since it reads rather than changes. The unready row is deliberately the DATA DIR rather than linger, since linger is the one thing prep repairs and using it would assert the opposite |
 | `TestPrepHostMkdirFailureExplainsRootless` | The guidance a failed mkdir gives for a rootless host is unreachable in practice, so this covers the race where ownership changes between the check and the create |
-| `TestPrepHostMkdirHintIsRootlessOnly` | Rootful podman and docker create the directory as root, so the rootless advice would be wrong there |
+| `TestPrepHostMkdirHintIsRootlessOnly` | Rootful podman creates the directory as root and docker needs it only to exist, so the rootless advice would be wrong there; docker's own hint names `docker.dataDir` |
 | `TestCheckReportsDNSAndPodmanHostTogether` | The one-pass promise at the `Check` level: DNS, the podman readiness rows and the host ceiling are all broken at once, and every cause survives into the joined error |
 
 ### limits_test.go
@@ -3037,6 +3048,7 @@ new fake.
 | internal/cli | `renderAbbrevDocs`, `treeShorthands` (abbrevdoc_test.go) | Renders `docs/abbreviation.md` from the command/role/platform sets plus every single-letter flag in the tree. Shares commanddoc_test.go's `-update` flag, so one `regen` rewrites both goldens |
 | internal/container | `capFake`, `capOutFor`, `capOutOver`, `capOut`, `capOutErr`, `capOutFail`, `capFail`, `failOn`, `wantCall`, the `via*` predicates (transport_test.go) | A plain `*runnertest.Fake` scripted in layers: `capFake` answers every call with nothing and success, and each `cap*` helper wraps its Script and changes only its own part -- `capOutFor`/`capOutOver`/`capOut` what a captured read says, `capOutErr`/`capOutFail` the error beside it, `capFail` the error of a streamed call or an attached session. The last layer for a part wins, as the last assignment to a field did. `failOn("info")` errors with `runnertest.Exit` (status 1) and is how a failed engine preflight is injected; `capOutFail` exists because the blanket `capOutErr` cannot single out one of two probes in the same call. A recorded call is a `runnertest.Call` read through `Calls`, `Last`, `Name`, `Args`, `Stdin` and `Env` (the `Cmd.Env` of the call, which is how the docker secret path is asserted); `wantCall` is the command a transport test expects. The kind of a call is a predicate on that call, one line each over `Call.Captured`, `Call.Streamed`, `Call.Attach`, `Stdin` and `Env`: `viaAttach` for an attached session; `viaRunEnv` (a streamed stdout with `Env`), `viaRunInput` (with `Stdin`) and `viaRun` for a streamed one; `viaOutputInput` (with `Stdin`) and `viaOutput` for a captured one. A streamed call is one whose stdout is `os.Stdout` as the call was made (`runnertest.Call.Streamed`). Captured answers are written to the stdout writer passed in; `podmanHost`, `podmanHostFrom` and `dockerHost` layer a host's probes. `unitProgram` answers systemd's reading of the unit's program with `systemdtest.UnitProgram`'s `/usr/bin/podman` unless a layer's answer already holds an `ExecStart=` line |
 | internal/container | `containsStr`, `maskedKeys` (manager_test.go) | Exact-match lookup in a captured environment, and `runner.MaskEnv` for failure messages -- a test diagnostic must not print a secret either |
+| internal/container | `dataDirRun` (datadir_test.go) | The argv of the short-lived container that works on the docker data directory, with the posture every such container has; the caller names what it is granted and what it runs |
 | internal/container | `newEchoMgr`, `newCapMgr`, `ctrCfg` (manager_test.go) | Manager over dry-run Echo, or over the capturing runner for real file writes. `ctrCfg` leaves `podman.baseDir` unset, since deploy and remove delete a file under it; the clean-up tests point it at a `t.TempDir()`. `Manager.Confirm` is the injectable restart prompt (nil declines, which is what a non-interactive run must do) and `Manager.Restart` is the `--restart` pre-approval |
 | internal/container | `psRow`, `dockerHost`, `deployDigest`, `composeUp`, `composeUpArgs` (manager_test.go) | The docker redeploy fixtures: a `Client.List`-shaped `ps` row, a runner that answers the running probe and the `container inspect` label, the digest a deploy of a config would set (so a test can make the running label equal it, or not), the captured compose `up` call, and its argv (`-f -`, no project directory of its own for a `Config` built in code) |
 | internal/container | `podmanHost`, `podmanHostVersion`, `secretCreateArgs`, `secretDataArgs`, `wroteSecret` (manager_test.go) | The podman redeploy fixtures: a runner that answers `systemctl is-active`, `podman version` (5.2.0 unless chosen) and each secret's stored value for `secret inspect --showsecret`, the unlabelled `secret create` and read-back argv, and whether a secret was written |

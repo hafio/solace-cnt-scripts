@@ -599,6 +599,15 @@ deployed, the question about a running broker whose artifact or secrets changed,
 the preparation and the writes, so a "no", or no terminal, leaves the host as it was: no
 directory made, no limit raised, no login made.
 
+**Docker needs no root.** A user in the docker group can deploy and remove a broker. The one
+thing asked of the host is that `docker.dataDir` exists or can be created by that user: the
+default, `/opt/solace/data`, needs an administrator to create it once. Its owner is then set to
+`docker.runAs` in a short-lived container of the broker image, after the registry login, and
+`broker remove --delete-data` empties it the same way, as `docker.runAs`. So the image is pulled
+before the running broker is touched, and a wrong `image.tag` stops the deploy there; with
+`docker.imagePullPolicy: never` the image has to be on the host already. What that container may
+do is in [container-security.md](container-security.md#3-run-as-a-non-root-identity).
+
 **The compose project name is declared, not derived.** The generated compose file carries a
 top-level `name:`. It is `docker.projectName` (default `solace-event-brokers`). Without it,
 compose names the project after the *directory* the file happens to sit in, so generating the
@@ -1358,7 +1367,10 @@ The directory itself **stays**; only its contents go. Prep gave it an ownership 
 the next deploy depends on -- on a rootless host a subuid mapping only `podman unshare` can
 restore -- and it may sit under a parent this user cannot write to, so re-creating it is not
 always possible. What the flag promises is that the broker's data is gone, not the mount
-point.
+point. On docker the emptying runs in a container of the broker image, so `--delete-data` there
+needs `image.name` and `image.tag` in the env file; without them it is refused before anything is
+removed. It runs as `docker.runAs`, so a file another user put in the directory may be refused:
+the removal then fails, saying that the broker is gone and the directory is not empty.
 
 Two more properties hold on every path:
 

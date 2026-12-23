@@ -51,7 +51,8 @@ import (
 
 // In-container paths the broker image expects.
 const (
-	dataMount = "/var/lib/solace"
+	// DataMount is where the broker keeps its data, and so where the data directory goes.
+	DataMount = "/var/lib/solace"
 	certMount = "/mnt/certs/server/tls.pem"
 	// secretMount is where THIS TOOL tells both engines to put a file-backed
 	// secret. Deliberately not /run/secrets, which is where each engine would put

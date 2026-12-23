@@ -556,14 +556,23 @@ func (m *Manager) PrepHost(ctx context.Context) error {
 		if _, err := pc.Unshare(ctx, "chown", cb.RunAs, cb.DataDir); err != nil {
 			return fmt.Errorf("chown data dir %q (rootless): %w%s", cb.DataDir, err, m.dataDirHint(cb.DataDir))
 		}
-	} else if err := engine.Run(ctx, m.R, runner.Cmd{Argv: []string{"chown", cb.RunAs, cb.DataDir}}); err != nil {
-		return fmt.Errorf("chown data dir %q to %q: %w", cb.DataDir, cb.RunAs, err)
+	} else if m.P != config.Docker {
+		if err := engine.Run(ctx, m.R, runner.Cmd{Argv: []string{"chown", cb.RunAs, cb.DataDir}}); err != nil {
+			return fmt.Errorf("chown data dir %q to %q: %w", cb.DataDir, cb.RunAs, err)
+		}
 	}
 
 	if err := m.checkDNS(ctx); err != nil {
 		return err
 	}
-	return m.registryLogin(ctx)
+	if err := m.registryLogin(ctx); err != nil {
+		return err
+	}
+	if m.P == config.Docker {
+		// After the login: the container that does it may be the first pull of the image.
+		return m.ownDockerDataDir(ctx)
+	}
+	return nil
 }
 
 // registryLogin authenticates this host to the image registry when credentials are
@@ -1158,6 +1167,11 @@ func (m *Manager) Delete(ctx context.Context, purge bool) error {
 	if err := m.Preflight(ctx); err != nil {
 		return err
 	}
+	if purge && m.P == config.Docker {
+		if err := m.checkDockerPurge(); err != nil {
+			return err
+		}
+	}
 	var err error
 	if m.P == config.Podman {
 		err = m.deletePodman(ctx)
@@ -1367,9 +1381,10 @@ func (m *Manager) deleteDocker(ctx context.Context) error {
 // user. What --delete-data promises is that the broker's data is gone, not that
 // the mount point is.
 //
-// find rather than a shell glob: `rm -rf dir/*` misses dotfiles, and the
+// On podman, find rather than a shell glob: `rm -rf dir/*` misses dotfiles, and the
 // alternatives that do not need two more patterns need a shell. -delete implies
-// -depth, so a non-empty subdirectory goes with its contents.
+// -depth, so a non-empty subdirectory goes with its contents. On docker the work is done in
+// a container (emptyDockerDataDir).
 func (m *Manager) purgeData(ctx context.Context) error {
 	dir := m.Cfg.ContainerBlock(m.P).DataDir
 	// Checked again here, not trusted from config load: a value of `-delete` would be
@@ -1383,6 +1398,9 @@ func (m *Manager) purgeData(ctx context.Context) error {
 			m.P, dir, m.P)
 	}
 	m.logf("clearing data directory %s", dir)
+	if m.P == config.Docker {
+		return m.emptyDockerDataDir(ctx)
+	}
 	// dir is absolute and not '-'-led, so it starts with a separator or a drive
 	// letter and find reads it as the start path, never as an option or expression.
 	args := []string{dir, "-mindepth", "1", "-delete"}

@@ -954,8 +954,9 @@ func TestPrepHostMkdirFailureExplainsRootless(t *testing.T) {
 	}
 }
 
-// TestPrepHostMkdirHintIsRootlessOnly: rootful podman and docker create the
-// directory as root, so the rootless advice would be wrong there.
+// TestPrepHostMkdirHintIsRootlessOnly: rootful podman creates the directory as root, and
+// docker needs it only to exist, so the rootless advice would be wrong there. Docker has a
+// hint of its own, naming its key.
 func TestPrepHostMkdirHintIsRootlessOnly(t *testing.T) {
 	for _, p := range []config.Platform{config.Podman, config.Docker} {
 		cfg := ctrCfg(p, "false")
@@ -976,6 +977,12 @@ func TestPrepHostMkdirHintIsRootlessOnly(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "rootless deploy runs as this user") {
 			t.Errorf("%s: the rootless hint must not appear on a privileged create: %v", p, err)
+		}
+		if strings.Contains(err.Error(), "podman.dataDir") {
+			t.Errorf("%s: the rootless hint names podman.dataDir and must not appear here: %v", p, err)
+		}
+		if got := strings.Contains(err.Error(), "docker.dataDir"); got != (p == config.Docker) {
+			t.Errorf("%s: names docker.dataDir = %v, want it on docker only: %v", p, got, err)
 		}
 	}
 }
